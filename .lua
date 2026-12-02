@@ -930,6 +930,30 @@ local function rankText(r)
 	return r and ("#" .. tostring(r)) or "Unranked"
 end
 
+-- Start rank scanning automatically and rescan when game UI panels appear.
+task.spawn(function()
+	task.wait(3)
+	scanRanks()
+end)
+
+task.spawn(function()
+	local pg = player:WaitForChild("PlayerGui", 20)
+	if not pg then return end
+	local queued = false
+	pg.DescendantAdded:Connect(function(inst)
+		if not (inst:IsA("ScreenGui") or inst:IsA("Frame") or inst:IsA("ScrollingFrame")) then
+			return
+		end
+		if queued then return end
+		queued = true
+		task.delay(2, function()
+			queued = false
+			scanRanks()
+		end)
+	end)
+end)
+
+
 -- Automatic pet reader (client-replicated data only).
 -- PS99's authoritative inventory is server-side; this scanner does not invoke
 -- undocumented remotes or claim access to data the client has not received.
@@ -1021,7 +1045,7 @@ local function getPets()
     end
 
     if total == 0 then
-        return "No replicated pet inventory data detected. PS99 may keep inventory server-side.", 0, {}, {}
+        return "No pet inventory data replicated to this client. Full PS99 inventory cannot be read from this view.", 0, {}, {}
     end
 
     local parts = {}
@@ -2036,7 +2060,7 @@ UI.infoUptime = addInfoRow(cServer, "Uptime (script)")
 local cRoster = newCard(pInfo, "Players in this server")
 UI.rosterLabel = addText(cRoster, "Loading player list...", C.text)
 
-local cPets = newCard(pInfo, "Auto-scanned Pets (client-visible data)")
+local cPets = newCard(pInfo, "Auto-scanned Pets (client-visible data only)")
 UI.petsLabel = addText(cPets, "Auto-scanning...", C.text)
 local petsBtn = addButton(cPets, "Refresh pets")
 
@@ -2314,7 +2338,7 @@ end
 
 local hookToggle = addSwitch(cHook, "Enable Webhook alerts", false, function(on)
     webhookEnabled = on
-    webhookStatus.Text = on and "Auto-scanning client-visible pet data. PS99 inventory access depends on replication." or "Webhook alerts OFF."
+    webhookStatus.Text = on and "Auto-scanning replicated pet objects only. Full inventory requires a supported game data source." or "Webhook alerts OFF."
 end)
 addSwitch(cHook, "Huge", true, function(on) webhookKinds.Huge = on end)
 addSwitch(cHook, "Titanic", true, function(on) webhookKinds.Titanic = on end)
@@ -2484,7 +2508,7 @@ local function tickSecond()
 		UI.refreshPets()
 	end
 	local now = os.time()
-	if now - Rank.lastScan >= 60 and (Rank.lastScan > 0 or up >= 5) then
+	if now - Rank.lastScan >= 20 and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
 	end
 
