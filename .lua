@@ -1,16 +1,16 @@
 --[[
-    HoangNamCuToHub v5
-    Tab Move  : Fly (CFrame based) + Player Speed (WalkSpeed lock + CFrame speed)
-    Tab Visual: Super Optimize (FPS boost), Delete Map (hide map), Clear Terrain, FPS counter
-    Tab Info  : Game name, Roblox username, uptime, Stop Script button
-    Red x button hides the menu and shows a floating "HN" button (tap it to reopen).
-    Stop Script (Info tab) fully stops the script and restores everything.
-    Everything is client side and uses standard Roblox APIs, so it works on Delta
-    and other executors.
+    HoangNamCuToHub v6  -  HN FIX LAG
+    Tabs: Main | Info | Server | Rank | Optimize | Settings
+      Main     : Fly, Speed (WalkSpeed lock / CFrame), Anti AFK
+      Info     : player info, game, players in server, ping, FPS, uptime, equipped pets
+      Server   : Hop to a low-player server, Rejoin server
+      Rank     : Event Leaderboard + Top Clan rank (Unranked if not in the top), Points/h
+      Optimize : max lag reduction (every option can be restored), White/Black screen with stats
+      Settings : Stop Script (stops everything and restores the game)
+    Everything is client side and uses standard Roblox APIs (works on Delta and other executors).
     Controls:
-      PC     : F = toggle Fly | RightShift = show/hide menu
-               WASD = move | Space/E = up | Q/Ctrl = down
-      Mobile : joystick to move, hold the Up / Down buttons in the menu
+      PC     : F = Fly | RightShift = show/hide menu | Space/E up | Q/Ctrl down
+      Mobile : "-" hides the menu and shows the floating HN button (tap it to reopen)
 ]]
 
 local Players = game:GetService("Players")
@@ -20,6 +20,10 @@ local StarterGui = game:GetService("StarterGui")
 local TweenService = game:GetService("TweenService")
 local Lighting = game:GetService("Lighting")
 local MarketplaceService = game:GetService("MarketplaceService")
+local TeleportService = game:GetService("TeleportService")
+local HttpService = game:GetService("HttpService")
+local VirtualUser = game:GetService("VirtualUser")
+local Stats = game:GetService("Stats")
 
 local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
@@ -34,7 +38,7 @@ pcall(function()
 end)
 
 ------------------------------------------------------------------
--- State
+-- State / helpers
 ------------------------------------------------------------------
 local State = {
 	Fly = false,
@@ -56,9 +60,6 @@ end
 
 local cleanup -- defined at the bottom (full stop of the script)
 
-------------------------------------------------------------------
--- Helpers
-------------------------------------------------------------------
 local function getHum()
 	local c = player.Character
 	return c and c:FindFirstChildOfClass("Humanoid")
@@ -100,8 +101,63 @@ local function getGuiParent()
 	return player:WaitForChild("PlayerGui")
 end
 
+local function httpGet(url)
+	local ok, res = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if ok and type(res) == "string" and res ~= "" then
+		return res
+	end
+	local req = request or http_request or (syn and syn.request)
+	if req then
+		local ok2, r = pcall(req, { Url = url, Method = "GET" })
+		if ok2 and type(r) == "table" and (r.Body or r.body) then
+			return r.Body or r.body
+		end
+	end
+	return nil
+end
+
+local function fmtTime(s)
+	return string.format("%02d:%02d:%02d", math.floor(s / 3600), math.floor((s % 3600) / 60), s % 60)
+end
+
+local SUFFIX = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx" }
+local function abbr(n)
+	if type(n) ~= "number" or n ~= n then
+		return "--"
+	end
+	local sign = n < 0 and "-" or ""
+	n = math.abs(n)
+	local i = 1
+	while n >= 1000 and i < #SUFFIX do
+		n = n / 1000
+		i = i + 1
+	end
+	if i == 1 then
+		return sign .. string.format("%.0f", n)
+	end
+	return sign .. string.format("%.2f", n) .. SUFFIX[i]
+end
+
+local function getPing()
+	local ok, v = pcall(function()
+		return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	if ok and type(v) == "number" then
+		return math.floor(v + 0.5)
+	end
+	local ok2, p = pcall(function()
+		return player:GetNetworkPing()
+	end)
+	if ok2 and type(p) == "number" then
+		return math.floor(p * 1000 + 0.5)
+	end
+	return nil
+end
+
 ------------------------------------------------------------------
--- Input
+-- Input / Fly / Speed
 ------------------------------------------------------------------
 local controls
 local controlsTried = false
@@ -163,9 +219,7 @@ local function getVertical()
 	return v
 end
 
-------------------------------------------------------------------
 -- Speed lock (WalkSpeed is re-applied on every event the game could race with)
-------------------------------------------------------------------
 local speedConn
 local busy = false
 
@@ -206,9 +260,7 @@ end)
 connect(RunService.Stepped, applySpeed)
 connect(RunService.Heartbeat, applySpeed)
 
-------------------------------------------------------------------
 -- Fly (CFrame based) + CFrame speed
-------------------------------------------------------------------
 local flyPos
 
 local function startFly()
@@ -265,9 +317,26 @@ end
 
 RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
+-- Anti AFK
+local afkConn
+local function setAntiAfk(on)
+	if on then
+		if not afkConn then
+			afkConn = player.Idled:Connect(function()
+				pcall(function()
+					VirtualUser:CaptureController()
+					VirtualUser:ClickButton2(Vector2.new(0, 0))
+				end)
+			end)
+		end
+	elseif afkConn then
+		afkConn:Disconnect()
+		afkConn = nil
+	end
+end
+
 ------------------------------------------------------------------
--- Super Optimize / Delete Map
--- Client side only. Every change is recorded so switching OFF restores it.
+-- Optimizer engine (client side only, every change is recorded and restorable)
 -- Big maps are processed in small chunks so the game never freezes.
 ------------------------------------------------------------------
 local function rawGet(i, p)
@@ -288,7 +357,7 @@ local function setProp(list, inst, prop, value)
 	end
 end
 
--- True if inst belongs to a character (players and NPCs stay untouched)
+-- True if inst belongs to a character (players and NPCs)
 local function isCharacterPart(inst)
 	local p = inst.Parent
 	while p and p ~= workspace do
@@ -300,89 +369,58 @@ local function isCharacterPart(inst)
 	return false
 end
 
-local function optimizeInstance(inst, list)
-	if inst:IsA("BasePart") then
-		if not inst:IsA("Terrain") and not isCharacterPart(inst) then
-			setProp(list, inst, "Material", Enum.Material.SmoothPlastic)
-			setProp(list, inst, "Reflectance", 0)
-			setProp(list, inst, "CastShadow", false)
-			if inst:IsA("MeshPart") then
-				setProp(list, inst, "RenderFidelity", Enum.RenderFidelity.Performance)
+-- True if inst belongs to the character of ANOTHER player
+local function isOtherPlayerChar(inst)
+	local p = inst.Parent
+	while p and p ~= workspace do
+		if p:IsA("Model") then
+			local pl = Players:GetPlayerFromCharacter(p)
+			if pl then
+				return pl ~= player
 			end
 		end
-	elseif
-		inst:IsA("ParticleEmitter")
-		or inst:IsA("Trail")
-		or inst:IsA("Beam")
-		or inst:IsA("Smoke")
-		or inst:IsA("Fire")
-		or inst:IsA("Sparkles")
-		or inst:IsA("PointLight")
-		or inst:IsA("SpotLight")
-		or inst:IsA("SurfaceLight")
-	then
-		setProp(list, inst, "Enabled", false)
+		p = p.Parent
+	end
+	return false
+end
+
+local Features = {}
+local addConn
+
+local function dropAddConn()
+	for _, F in ipairs(Features) do
+		if F.on then
+			return
+		end
+	end
+	if addConn then
+		addConn:Disconnect()
+		addConn = nil
 	end
 end
 
-local function optimizeGlobals(list)
-	setProp(list, Lighting, "GlobalShadows", false)
-	for _, e in ipairs(Lighting:GetChildren()) do
-		if
-			e:IsA("BlurEffect")
-			or e:IsA("BloomEffect")
-			or e:IsA("SunRaysEffect")
-			or e:IsA("ColorCorrectionEffect")
-			or e:IsA("DepthOfFieldEffect")
-		then
-			setProp(list, e, "Enabled", false)
-		elseif e:IsA("Atmosphere") then
-			setProp(list, e, "Density", 0)
-			setProp(list, e, "Haze", 0)
-		end
+local function ensureAddConn()
+	if addConn then
+		return
 	end
-
-	local terrain = workspace:FindFirstChildOfClass("Terrain")
-	if terrain then
-		setProp(list, terrain, "WaterWaveSize", 0)
-		setProp(list, terrain, "WaterWaveSpeed", 0)
-		setProp(list, terrain, "WaterReflectance", 0)
-		if sethiddenproperty and gethiddenproperty then
-			local ok, old = pcall(gethiddenproperty, terrain, "Decoration")
-			if ok and old ~= false then
-				pcall(sethiddenproperty, terrain, "Decoration", false)
-				list[#list + 1] = {
-					function()
-						sethiddenproperty(terrain, "Decoration", old)
-					end,
-				}
+	-- One shared listener: things that spawn later get the same treatment
+	addConn = workspace.DescendantAdded:Connect(function(inst)
+		task.defer(function()
+			if not inst.Parent then
+				return
 			end
-		end
-	end
-
-	local okR, rs = pcall(function()
-		return settings().Rendering
+			for _, F in ipairs(Features) do
+				if F.on and F.apply then
+					pcall(F.apply, inst, F.list)
+				end
+			end
+		end)
 	end)
-	if okR and rs then
-		setProp(list, rs, "QualityLevel", Enum.QualityLevel.Level01)
-	end
 end
 
-local function hideInstance(inst, list)
-	if inst:IsA("BasePart") then
-		if not inst:IsA("Terrain") and not isCharacterPart(inst) then
-			setProp(list, inst, "LocalTransparencyModifier", 1)
-		end
-	elseif inst:IsA("Decal") then
-		if not isCharacterPart(inst) then
-			setProp(list, inst, "Transparency", 1)
-		end
-	end
-end
-
--- A feature = apply function for every instance (+ optional one-time globals)
 local function makeFeature(applyFn, globalFn)
-	local F = { on = false, list = {}, gen = 0, conn = nil }
+	local F = { on = false, list = {}, gen = 0, apply = applyFn }
+	table.insert(Features, F)
 
 	function F.enable()
 		if F.on then
@@ -396,29 +434,22 @@ local function makeFeature(applyFn, globalFn)
 		if globalFn then
 			pcall(globalFn, list)
 		end
-
-		-- Things that spawn later get the same treatment
-		F.conn = workspace.DescendantAdded:Connect(function(inst)
-			task.defer(function()
-				if F.on and F.gen == gen and inst.Parent then
+		if applyFn then
+			ensureAddConn()
+			task.spawn(function()
+				local n = 0
+				for _, inst in ipairs(workspace:GetDescendants()) do
+					if not F.on or F.gen ~= gen then
+						return
+					end
 					pcall(applyFn, inst, list)
+					n = n + 1
+					if n % 300 == 0 then
+						task.wait()
+					end
 				end
 			end)
-		end)
-
-		task.spawn(function()
-			local n = 0
-			for _, inst in ipairs(workspace:GetDescendants()) do
-				if not F.on or F.gen ~= gen then
-					return
-				end
-				pcall(applyFn, inst, list)
-				n = n + 1
-				if n % 300 == 0 then
-					task.wait()
-				end
-			end
-		end)
+		end
 	end
 
 	function F.disable()
@@ -427,10 +458,7 @@ local function makeFeature(applyFn, globalFn)
 		end
 		F.on = false
 		F.gen = F.gen + 1
-		if F.conn then
-			F.conn:Disconnect()
-			F.conn = nil
-		end
+		dropAddConn()
 		local list = F.list
 		F.list = {}
 		task.spawn(function()
@@ -451,48 +479,596 @@ local function makeFeature(applyFn, globalFn)
 	return F
 end
 
-local OptFeature = makeFeature(optimizeInstance, optimizeGlobals)
-local MapFeature = makeFeature(hideInstance, nil)
+local function totalChanges()
+	local n = 0
+	for _, F in ipairs(Features) do
+		n = n + #F.list
+	end
+	return n
+end
+
+-- ---- option implementations ----
+local EFFECT_SET = {
+	ParticleEmitter = true,
+	Trail = true,
+	Beam = true,
+	Smoke = true,
+	Fire = true,
+	Sparkles = true,
+	Highlight = true,
+	PointLight = true,
+	SpotLight = true,
+	SurfaceLight = true,
+}
+
+local function shadowsInst(inst, list)
+	if inst:IsA("BasePart") and not inst:IsA("Terrain") then
+		setProp(list, inst, "CastShadow", false)
+	end
+end
+
+local function shadowsGlobal(list)
+	setProp(list, Lighting, "GlobalShadows", false)
+end
+
+local function effectsInst(inst, list)
+	if EFFECT_SET[inst.ClassName] then
+		setProp(list, inst, "Enabled", false)
+	end
+end
+
+local function effectsGlobal(list)
+	for _, e in ipairs(Lighting:GetChildren()) do
+		local c = e.ClassName
+		if
+			c == "BlurEffect"
+			or c == "BloomEffect"
+			or c == "SunRaysEffect"
+			or c == "ColorCorrectionEffect"
+			or c == "DepthOfFieldEffect"
+		then
+			setProp(list, e, "Enabled", false)
+		elseif c == "Atmosphere" then
+			setProp(list, e, "Density", 0)
+			setProp(list, e, "Haze", 0)
+		end
+	end
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		local clouds = terrain:FindFirstChildOfClass("Clouds")
+		if clouds then
+			setProp(list, clouds, "Enabled", false)
+		end
+		setProp(list, terrain, "WaterWaveSize", 0)
+		setProp(list, terrain, "WaterWaveSpeed", 0)
+		setProp(list, terrain, "WaterReflectance", 0)
+		if sethiddenproperty and gethiddenproperty then
+			local ok, old = pcall(gethiddenproperty, terrain, "Decoration")
+			if ok and old ~= false then
+				pcall(sethiddenproperty, terrain, "Decoration", false)
+				list[#list + 1] = {
+					function()
+						sethiddenproperty(terrain, "Decoration", old)
+					end,
+				}
+			end
+		end
+	end
+end
+
+local function matsInst(inst, list)
+	if inst:IsA("BasePart") and not inst:IsA("Terrain") and not isCharacterPart(inst) then
+		setProp(list, inst, "Material", Enum.Material.SmoothPlastic)
+		setProp(list, inst, "Reflectance", 0)
+		if inst:IsA("MeshPart") then
+			setProp(list, inst, "RenderFidelity", Enum.RenderFidelity.Performance)
+		end
+	end
+end
+
+local function qualityGlobal(list)
+	local ok, rs = pcall(function()
+		return settings().Rendering
+	end)
+	if ok and rs then
+		setProp(list, rs, "QualityLevel", Enum.QualityLevel.Level01)
+	end
+end
+
+local function fpsGlobal(list)
+	if setfpscap then
+		pcall(setfpscap, 999)
+		list[#list + 1] = {
+			function()
+				pcall(setfpscap, 60)
+			end,
+		}
+	end
+end
+
+local function texturesInst(inst, list)
+	if inst:IsA("Decal") and not isCharacterPart(inst) then
+		setProp(list, inst, "Transparency", 1)
+	end
+end
+
+local function playersInst(inst, list)
+	if inst:IsA("BasePart") then
+		if isOtherPlayerChar(inst) then
+			setProp(list, inst, "LocalTransparencyModifier", 1)
+		end
+	elseif inst:IsA("Decal") then
+		if isOtherPlayerChar(inst) then
+			setProp(list, inst, "Transparency", 1)
+		end
+	elseif inst:IsA("BillboardGui") then
+		if isOtherPlayerChar(inst) then
+			setProp(list, inst, "Enabled", false)
+		end
+	end
+end
+
+local function mapInst(inst, list)
+	if inst:IsA("BasePart") then
+		if not inst:IsA("Terrain") and not isCharacterPart(inst) then
+			setProp(list, inst, "LocalTransparencyModifier", 1)
+		end
+	elseif inst:IsA("Decal") then
+		if not isCharacterPart(inst) then
+			setProp(list, inst, "Transparency", 1)
+		end
+	end
+end
+
+local OPTIONS = {
+	{ label = "No Shadows", inst = shadowsInst, glob = shadowsGlobal, default = true },
+	{ label = "Particles & Effects Off", inst = effectsInst, glob = effectsGlobal, default = true },
+	{ label = "Simple Materials", inst = matsInst, glob = nil, default = true },
+	{ label = "Low Render Quality", inst = nil, glob = qualityGlobal, default = true },
+	{ label = "Unlock FPS", inst = nil, glob = fpsGlobal, default = true },
+	{ label = "Hide Textures / Decals", inst = texturesInst, glob = nil, default = true },
+	{ label = "Hide Other Players", inst = playersInst, glob = nil, default = false },
+	{ label = "Hide Map (Delete Map)", inst = mapInst, glob = nil, default = false },
+}
+for _, o in ipairs(OPTIONS) do
+	o.F = makeFeature(o.inst, o.glob)
+end
+
+local OptOn = false
+local function refreshOptimizer()
+	for _, o in ipairs(OPTIONS) do
+		if OptOn and o.check and o.check.on then
+			o.F.enable()
+		else
+			o.F.disable()
+		end
+	end
+end
 
 ------------------------------------------------------------------
--- GUI style helpers
+-- Data: points per hour, leaderboard ranks, pets
+------------------------------------------------------------------
+local UI = {}
+local refreshRankUI = function() end
+
+-- Points / hour: tracks one numeric leaderstat
+local Points = { inst = nil, name = "none", base = 0, t0 = os.time() }
+
+local function findStats()
+	local list = {}
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		for _, v in ipairs(ls:GetChildren()) do
+			if v:IsA("NumberValue") or v:IsA("IntValue") then
+				list[#list + 1] = v
+			end
+		end
+	end
+	return list
+end
+
+local function setTrackedStat(v)
+	Points.inst = v
+	Points.name = v and v.Name or "none"
+	Points.base = v and v.Value or 0
+	Points.t0 = os.time()
+end
+
+local function pointsPerHour()
+	if not Points.inst or not Points.inst.Parent then
+		return nil
+	end
+	local el = os.time() - Points.t0
+	if el < 1 then
+		return 0
+	end
+	return (Points.inst.Value - Points.base) / el * 3600
+end
+
+-- Leaderboards (best effort: reads the game's own leaderboard GUIs)
+local Rank = { event = nil, clan = nil, boards = 0, updated = nil, busy = false, clanName = "", lastScan = 0 }
+local EVENT_KEYS = { "leaderboard", "ranking", "event" }
+local CLAN_KEYS = { "clan", "guild" }
+
+local function clean(s)
+	return string.lower((string.gsub(s or "", "<[^>]+>", "")))
+end
+
+local function nameMatches(inst, keys)
+	local p = inst
+	local depth = 0
+	while p and p ~= game and depth < 6 do
+		local n = string.lower(p.Name)
+		for _, k in ipairs(keys) do
+			if string.find(n, k, 1, true) then
+				return true
+			end
+		end
+		p = p.Parent
+		depth = depth + 1
+	end
+	return false
+end
+
+local function entryOf(label, root)
+	local entry = label
+	while entry.Parent and entry.Parent ~= root do
+		local par = entry.Parent
+		if par:FindFirstChildOfClass("UIListLayout") or par:FindFirstChildOfClass("UIGridLayout") then
+			return entry, par
+		end
+		entry = par
+	end
+	return label.Parent, nil
+end
+
+local function isTextObj(d)
+	return d:IsA("TextLabel") or d:IsA("TextButton")
+end
+
+local function rankNumberFrom(entry)
+	local objs = { entry }
+	for _, d in ipairs(entry:GetDescendants()) do
+		objs[#objs + 1] = d
+	end
+	-- 1) labels like "#12"
+	for _, d in ipairs(objs) do
+		if isTextObj(d) then
+			local n = string.match(clean(d.Text), "^#%s*(%d+)%s*$")
+			if n then
+				return tonumber(n)
+			end
+		end
+	end
+	-- 2) labels like "12" / "12." (rank numbers are small)
+	for _, d in ipairs(objs) do
+		if isTextObj(d) then
+			local n = string.match(clean(d.Text), "^%s*(%d+)%s*[%.%):]?%s*$")
+			if n and tonumber(n) <= 200 then
+				return tonumber(n)
+			end
+		end
+	end
+	-- 3) "12. Name"
+	for _, d in ipairs(objs) do
+		if isTextObj(d) then
+			local n = string.match(clean(d.Text), "^#?(%d+)[%.%):%s]")
+			if n and tonumber(n) <= 200 then
+				return tonumber(n)
+			end
+		end
+	end
+	return nil
+end
+
+local function indexIn(entry, par)
+	local sibs = {}
+	for _, c in ipairs(par:GetChildren()) do
+		if c:IsA("GuiObject") and c.ClassName == entry.ClassName and c.Visible then
+			sibs[#sibs + 1] = c
+		end
+	end
+	table.sort(sibs, function(a, b)
+		if a.LayoutOrder ~= b.LayoutOrder then
+			return a.LayoutOrder < b.LayoutOrder
+		end
+		return a.AbsolutePosition.Y < b.AbsolutePosition.Y
+	end)
+	for i, c in ipairs(sibs) do
+		if c == entry then
+			return i
+		end
+	end
+	return nil
+end
+
+local function findRankIn(root, target)
+	target = string.lower(target or "")
+	if target == "" then
+		return nil
+	end
+	for _, d in ipairs(root:GetDescendants()) do
+		if isTextObj(d) then
+			local t = clean(d.Text)
+			if t ~= "" and string.find(t, target, 1, true) then
+				local entry, par = entryOf(d, root)
+				local r = entry and rankNumberFrom(entry)
+				if not r and par and entry then
+					r = indexIn(entry, par)
+				end
+				if r then
+					return r
+				end
+			end
+		end
+	end
+	return nil
+end
+
+local function detectClanName()
+	for _, key in ipairs({ "Clan", "ClanName", "clan", "clanName", "Guild" }) do
+		local a = player:GetAttribute(key)
+		if type(a) == "string" and a ~= "" then
+			return a
+		end
+	end
+	for _, d in ipairs(player:GetDescendants()) do
+		if d:IsA("StringValue") and string.find(string.lower(d.Name), "clan", 1, true) and d.Value ~= "" then
+			return d.Value
+		end
+	end
+	return ""
+end
+
+local function scanRanks()
+	if Rank.busy then
+		return
+	end
+	Rank.busy = true
+	Rank.lastScan = os.time()
+	task.spawn(function()
+		local ok = pcall(function()
+			local guis = {}
+			local n = 0
+			local function consider(inst)
+				local c = inst.ClassName
+				if c == "SurfaceGui" or c == "BillboardGui" or c == "ScreenGui" then
+					guis[#guis + 1] = inst
+				end
+			end
+			for _, d in ipairs(workspace:GetDescendants()) do
+				consider(d)
+				n = n + 1
+				if n % 400 == 0 then
+					task.wait()
+				end
+			end
+			local pg = player:FindFirstChild("PlayerGui")
+			if pg then
+				for _, d in ipairs(pg:GetChildren()) do
+					consider(d)
+				end
+			end
+
+			local clanName = Rank.clanName
+			if clanName == "" then
+				clanName = detectClanName()
+			end
+
+			local eventRank, clanRank, found = nil, nil, 0
+			for _, g in ipairs(guis) do
+				if nameMatches(g, CLAN_KEYS) then
+					found = found + 1
+					local r = findRankIn(g, clanName)
+					if r and (not clanRank or r < clanRank) then
+						clanRank = r
+					end
+				elseif nameMatches(g, EVENT_KEYS) then
+					found = found + 1
+					local r = findRankIn(g, player.Name) or findRankIn(g, player.DisplayName)
+					if r and (not eventRank or r < eventRank) then
+						eventRank = r
+					end
+				end
+			end
+			Rank.event = eventRank
+			Rank.clan = clanRank
+			Rank.boards = found
+			Rank.updated = os.time()
+		end)
+		Rank.busy = false
+		if not ok then
+			Rank.updated = os.time()
+		end
+		refreshRankUI()
+	end)
+end
+
+local function rankText(r)
+	return r and ("#" .. tostring(r)) or "Unranked"
+end
+
+-- Pets (best effort: pet models owned by you, or Backpack tools)
+local function ownerMatches(m)
+	local keys = { "Owner", "OwnerId", "OwnerName", "Player", "PlayerName", "UserId" }
+	for _, k in ipairs(keys) do
+		local a = m:GetAttribute(k)
+		if a ~= nil and (a == player.UserId or a == player.Name or a == player.DisplayName or tostring(a) == tostring(player.UserId)) then
+			return true
+		end
+		local v = m:FindFirstChild(k)
+		if v and v:IsA("ValueBase") then
+			local val = v.Value
+			if val == player or val == player.UserId or val == player.Name then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function getPets()
+	local counts, order = {}, {}
+	local total = 0
+	local function add(n)
+		n = tostring(n)
+		if not counts[n] then
+			counts[n] = 0
+			order[#order + 1] = n
+		end
+		counts[n] = counts[n] + 1
+		total = total + 1
+	end
+
+	local roots = { workspace }
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		roots[#roots + 1] = things
+	end
+	for _, r in ipairs(roots) do
+		for _, c in ipairs(r:GetChildren()) do
+			if (c:IsA("Folder") or c:IsA("Model")) and string.find(string.lower(c.Name), "pet", 1, true) then
+				for _, m in ipairs(c:GetChildren()) do
+					if ownerMatches(m) then
+						add(m:GetAttribute("PetName") or m:GetAttribute("Name") or m.Name)
+					end
+				end
+			end
+		end
+	end
+
+	local label = "Pets"
+	if total == 0 then
+		label = "Tools"
+		local bp = player:FindFirstChild("Backpack")
+		if bp then
+			for _, t in ipairs(bp:GetChildren()) do
+				if t:IsA("Tool") then
+					add(t.Name)
+				end
+			end
+		end
+		if player.Character then
+			for _, t in ipairs(player.Character:GetChildren()) do
+				if t:IsA("Tool") then
+					add(t.Name)
+				end
+			end
+		end
+	end
+
+	if total == 0 then
+		return "No pet data detected (depends on the game)", 0
+	end
+	local parts = {}
+	for i, n in ipairs(order) do
+		if i > 12 then
+			parts[#parts + 1] = "..."
+			break
+		end
+		parts[#parts + 1] = counts[n] > 1 and (n .. " x" .. counts[n]) or n
+	end
+	return label .. " (" .. total .. "): " .. table.concat(parts, ", "), total
+end
+
+-- Server hop / rejoin
+local function setServerStatus(t)
+	if UI.serverStatus then
+		UI.serverStatus.Text = t
+	end
+end
+
+local function hopLowServer()
+	task.spawn(function()
+		setServerStatus("Searching low-player servers...")
+		local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100"
+		local body = httpGet(url)
+		if not body then
+			setServerStatus("Could not load the server list (HTTP blocked?)")
+			return
+		end
+		local ok, data = pcall(function()
+			return HttpService:JSONDecode(body)
+		end)
+		if not ok or type(data) ~= "table" or type(data.data) ~= "table" then
+			setServerStatus("Bad server list response, try again")
+			return
+		end
+		local best
+		for _, s in ipairs(data.data) do
+			if
+				type(s) == "table"
+				and s.id ~= game.JobId
+				and type(s.playing) == "number"
+				and type(s.maxPlayers) == "number"
+				and s.playing < s.maxPlayers - 1
+			then
+				if not best or s.playing < best.playing then
+					best = s
+				end
+			end
+		end
+		if not best then
+			setServerStatus("No other server found")
+			return
+		end
+		setServerStatus("Joining a server with " .. best.playing .. "/" .. best.maxPlayers .. " players...")
+		local okT, err = pcall(function()
+			TeleportService:TeleportToPlaceInstance(game.PlaceId, best.id, player)
+		end)
+		if not okT then
+			setServerStatus("Teleport failed: " .. tostring(err))
+		end
+	end)
+end
+
+local function rejoinServer()
+	setServerStatus("Rejoining...")
+	task.spawn(function()
+		local ok, err = pcall(function()
+			if #Players:GetPlayers() <= 1 then
+				TeleportService:Teleport(game.PlaceId, player)
+			else
+				TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
+			end
+		end)
+		if not ok then
+			setServerStatus("Rejoin failed: " .. tostring(err))
+		end
+	end)
+end
+
+connect(TeleportService.TeleportInitFailed, function(_, result, msg)
+	setServerStatus("Teleport failed: " .. tostring(msg or result))
+end)
+
+------------------------------------------------------------------
+-- GUI helpers
 ------------------------------------------------------------------
 local WHITE = Color3.fromRGB(255, 255, 255)
-local TXT = Color3.fromRGB(240, 238, 255)
-local MUTED = Color3.fromRGB(150, 145, 190)
-local TRACK_OFF = Color3.fromRGB(70, 66, 100)
-
-local C_FLY = Color3.fromRGB(0, 200, 255)
-local C_FLY2 = Color3.fromRGB(130, 110, 255)
-local C_SPEED = Color3.fromRGB(255, 110, 175)
-local C_GREEN = Color3.fromRGB(70, 225, 125)
-local C_ORANGE = Color3.fromRGB(255, 170, 60)
-local C_GOLD = Color3.fromRGB(255, 205, 0)
-local C_RED = Color3.fromRGB(255, 80, 90)
+local C = {
+	bg1 = Color3.fromRGB(12, 26, 52),
+	bg2 = Color3.fromRGB(7, 15, 33),
+	side = Color3.fromRGB(8, 18, 38),
+	card = Color3.fromRGB(14, 30, 58),
+	cardStroke = Color3.fromRGB(46, 90, 150),
+	ice = Color3.fromRGB(189, 228, 255),
+	ice2 = Color3.fromRGB(100, 175, 245),
+	text = Color3.fromRGB(226, 238, 255),
+	muted = Color3.fromRGB(120, 150, 190),
+	green = Color3.fromRGB(90, 230, 160),
+	red = Color3.fromRGB(255, 95, 110),
+	gold = Color3.fromRGB(255, 205, 90),
+	track = Color3.fromRGB(36, 58, 96),
+	dark = Color3.fromRGB(7, 16, 34),
+}
 
 local FONT_BLACK = Enum.Font.GothamBlack
 local FONT_BOLD = Enum.Font.GothamBold
 local FONT_MED = Enum.Font.GothamMedium
 local FONT_REG = Enum.Font.Gotham
-
-local RAINBOW = ColorSequence.new({
-	ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 60, 90)),
-	ColorSequenceKeypoint.new(0.20, Color3.fromRGB(255, 180, 0)),
-	ColorSequenceKeypoint.new(0.40, Color3.fromRGB(80, 255, 120)),
-	ColorSequenceKeypoint.new(0.60, Color3.fromRGB(0, 200, 255)),
-	ColorSequenceKeypoint.new(0.80, Color3.fromRGB(150, 90, 255)),
-	ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 60, 90)),
-})
-
-local TITLE_GRADIENT = ColorSequence.new({
-	ColorSequenceKeypoint.new(0.0, Color3.fromRGB(0, 225, 255)),
-	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(180, 125, 255)),
-	ColorSequenceKeypoint.new(1.0, Color3.fromRGB(255, 120, 180)),
-})
-
-local function darken(c, f)
-	return Color3.new(c.R * f, c.G * f, c.B * f)
-end
+local LEFT = Enum.TextXAlignment.Left
+local RIGHT = Enum.TextXAlignment.Right
 
 local function make(class, props, parent)
 	local inst = Instance.new(class)
@@ -526,6 +1102,12 @@ local function gradient(inst, c1, c2, rot)
 	g.Rotation = rot or 90
 	g.Parent = inst
 	return g
+end
+
+local orderCounter = {}
+local function ord(parent)
+	orderCounter[parent] = (orderCounter[parent] or 0) + 1
+	return orderCounter[parent]
 end
 
 local function isPress(input)
@@ -564,346 +1146,7 @@ local function makeDraggable(handle, target, onTap)
 	end)
 end
 
-------------------------------------------------------------------
--- GUI
-------------------------------------------------------------------
-local guiParent = getGuiParent()
-local old = guiParent:FindFirstChild("HoangNamCuToHub")
-if old then
-	old:Destroy()
-end
-
-local gui = make("ScreenGui", {
-	Name = "HoangNamCuToHub",
-	ResetOnSpawn = false,
-	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
-}, guiParent)
-
-local WIDTH, BAR, TABH, PAGE_H = 300, 38, 30, 246
-local HEIGHT = BAR + TABH + PAGE_H
-local CARD_W = WIDTH - 16
-
-local main = make("Frame", {
-	Name = "Main",
-	Size = UDim2.fromOffset(WIDTH, BAR),
-	Position = UDim2.new(0.5, -WIDTH / 2, 0.5, -HEIGHT / 2),
-	BackgroundColor3 = WHITE,
-	BorderSizePixel = 0,
-	Active = true,
-	ClipsDescendants = true,
-}, gui)
-corner(main, 14)
-gradient(main, Color3.fromRGB(32, 22, 62), Color3.fromRGB(12, 14, 34), 90)
-
--- Rainbow rotating border
-local rim = stroke(main, WHITE, 2.5, 0)
-local rimGrad = Instance.new("UIGradient")
-rimGrad.Color = RAINBOW
-rimGrad.Parent = rim
-
--- Title bar
-local TITLE_COLOR = Color3.fromRGB(40, 30, 74)
-local title = make("Frame", {
-	Name = "Title",
-	Size = UDim2.new(1, 0, 0, BAR),
-	BackgroundColor3 = TITLE_COLOR,
-	BorderSizePixel = 0,
-}, main)
-corner(title, 14)
-make("Frame", {
-	Size = UDim2.new(1, 0, 0, 14),
-	Position = UDim2.new(0, 0, 1, -14),
-	BackgroundColor3 = TITLE_COLOR,
-	BorderSizePixel = 0,
-}, title)
-
-local titleLabel = make("TextLabel", {
-	Size = UDim2.new(1, -84, 1, 0),
-	Position = UDim2.fromOffset(14, 0),
-	BackgroundTransparency = 1,
-	Text = "HoangNamCuToHub",
-	TextColor3 = WHITE,
-	Font = FONT_BLACK,
-	TextSize = 18,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, title)
-do
-	local tg = Instance.new("UIGradient")
-	tg.Color = TITLE_GRADIENT
-	tg.Parent = titleLabel
-end
-
-local minBtn = make("TextButton", {
-	Size = UDim2.fromOffset(22, 22),
-	Position = UDim2.new(1, -56, 0, 8),
-	BackgroundColor3 = Color3.fromRGB(255, 189, 46),
-	Text = "-",
-	TextColor3 = Color3.fromRGB(70, 40, 0),
-	Font = FONT_BOLD,
-	TextSize = 16,
-	AutoButtonColor = true,
-}, title)
-corner(minBtn, 11)
-
-local closeBtn = make("TextButton", {
-	Size = UDim2.fromOffset(22, 22),
-	Position = UDim2.new(1, -30, 0, 8),
-	BackgroundColor3 = Color3.fromRGB(255, 95, 87),
-	Text = "x",
-	TextColor3 = Color3.fromRGB(90, 10, 10),
-	Font = FONT_BOLD,
-	TextSize = 14,
-	AutoButtonColor = true,
-}, title)
-corner(closeBtn, 11)
-
-local content = make("Frame", {
-	Name = "Content",
-	Size = UDim2.new(1, 0, 1, -BAR),
-	Position = UDim2.fromOffset(0, BAR),
-	BackgroundTransparency = 1,
-}, main)
-
-makeDraggable(title, main, nil)
-
--- Floating "HN" button (shown when the menu is hidden)
-local float = make("TextButton", {
-	Name = "FloatHN",
-	Size = UDim2.fromOffset(50, 50),
-	Position = UDim2.new(0, 14, 0.4, 0),
-	BackgroundColor3 = WHITE,
-	Text = "",
-	AutoButtonColor = false,
-	Active = true,
-	Visible = false,
-}, gui)
-corner(float, 25)
-gradient(float, Color3.fromRGB(44, 32, 82), Color3.fromRGB(16, 14, 38), 90)
-local floatRim = stroke(float, WHITE, 2.5, 0)
-local floatGrad = Instance.new("UIGradient")
-floatGrad.Color = RAINBOW
-floatGrad.Parent = floatRim
-
-local floatText = make("TextLabel", {
-	Size = UDim2.new(1, 0, 1, 0),
-	BackgroundTransparency = 1,
-	Text = "HN",
-	TextColor3 = WHITE,
-	Font = FONT_BLACK,
-	TextSize = 20,
-}, float)
-do
-	local fg = Instance.new("UIGradient")
-	fg.Color = TITLE_GRADIENT
-	fg.Rotation = 45
-	fg.Parent = floatText
-end
-
-local function setMenuVisible(v)
-	main.Visible = v
-	float.Visible = not v
-end
-
-makeDraggable(float, float, function()
-	setMenuVisible(true)
-end)
-
--- Tabs
-local tabBar = make("Frame", {
-	Name = "Tabs",
-	Size = UDim2.new(1, 0, 0, TABH),
-	BackgroundTransparency = 1,
-}, content)
-
-local function makePage(name, visible)
-	return make("Frame", {
-		Name = name,
-		Size = UDim2.new(1, 0, 0, PAGE_H),
-		Position = UDim2.fromOffset(0, TABH),
-		BackgroundTransparency = 1,
-		Visible = visible,
-	}, content)
-end
-
-local pageMove = makePage("PageMove", true)
-local pageVisual = makePage("PageVisual", false)
-local pageInfo = makePage("PageInfo", false)
-
-local tabs = {}
-local function selectTab(idx)
-	for i, t in ipairs(tabs) do
-		local active = (i == idx)
-		t.page.Visible = active
-		t.btn.TextColor3 = active and WHITE or MUTED
-		if active then
-			t.grad.Color = ColorSequence.new(t.accent, darken(t.accent, 0.55))
-		else
-			t.grad.Color = ColorSequence.new(Color3.fromRGB(52, 46, 92), Color3.fromRGB(36, 32, 66))
-		end
-	end
-end
-
-local function makeTab(idx, text, x, page, accent)
-	local btn = make("TextButton", {
-		Size = UDim2.fromOffset(90, 26),
-		Position = UDim2.fromOffset(x, 2),
-		BackgroundColor3 = WHITE,
-		Text = text,
-		TextColor3 = MUTED,
-		Font = FONT_BOLD,
-		TextSize = 13,
-		AutoButtonColor = false,
-	}, tabBar)
-	corner(btn, 8)
-	local grad = gradient(btn, WHITE, WHITE, 90)
-	tabs[idx] = { btn = btn, grad = grad, page = page, accent = accent }
-	connect(btn.Activated, function()
-		selectTab(idx)
-	end)
-end
-
-makeTab(1, "Move", 8, pageMove, C_FLY)
-makeTab(2, "Visual", 105, pageVisual, C_GREEN)
-makeTab(3, "Info", 202, pageInfo, C_GOLD)
-selectTab(1)
-
--- Card with colored side bar
-local function makeCard(parent, y, h, accent)
-	local card = make("Frame", {
-		Size = UDim2.fromOffset(CARD_W, h),
-		Position = UDim2.fromOffset(8, y),
-		BackgroundColor3 = WHITE,
-		BorderSizePixel = 0,
-		ClipsDescendants = true,
-	}, parent)
-	corner(card, 10)
-	gradient(card, Color3.fromRGB(48, 41, 88), Color3.fromRGB(30, 27, 58), 90)
-	stroke(card, accent, 1.2, 0.5)
-	local bar = make("Frame", {
-		Size = UDim2.new(0, 4, 1, 0),
-		BackgroundColor3 = WHITE,
-		BorderSizePixel = 0,
-	}, card)
-	gradient(bar, accent, darken(accent, 0.55), 90)
-	return card
-end
-
--- Switch (label on the left, sliding switch on the right)
-local function makeSwitch(card, y, text, accent, onChange)
-	make("TextLabel", {
-		Size = UDim2.fromOffset(160, 28),
-		Position = UDim2.fromOffset(14, y),
-		BackgroundTransparency = 1,
-		Text = text,
-		TextColor3 = TXT,
-		Font = FONT_MED,
-		TextSize = 14,
-		TextXAlignment = Enum.TextXAlignment.Left,
-	}, card)
-
-	local track = make("TextButton", {
-		Size = UDim2.fromOffset(46, 24),
-		Position = UDim2.fromOffset(CARD_W - 14 - 46, y + 2),
-		BackgroundColor3 = TRACK_OFF,
-		Text = "",
-		AutoButtonColor = false,
-	}, card)
-	corner(track, 12)
-
-	local knob = make("Frame", {
-		Size = UDim2.fromOffset(18, 18),
-		Position = UDim2.fromOffset(3, 3),
-		BackgroundColor3 = WHITE,
-		BorderSizePixel = 0,
-	}, track)
-	corner(knob, 9)
-
-	local on = false
-	local function set(v)
-		on = v
-		TweenService:Create(knob, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
-			Position = UDim2.fromOffset(on and 25 or 3, 3),
-		}):Play()
-		TweenService:Create(track, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
-			BackgroundColor3 = on and accent or TRACK_OFF,
-		}):Play()
-		onChange(on)
-	end
-	connect(track.Activated, function()
-		set(not on)
-	end)
-	return set
-end
-
--- Glossy colored button
-local function makeButton(parent, x, y, w, h, text, accent, textSize)
-	local btn = make("TextButton", {
-		Size = UDim2.fromOffset(w, h),
-		Position = UDim2.fromOffset(x, y),
-		BackgroundColor3 = WHITE,
-		Text = text,
-		TextColor3 = WHITE,
-		Font = FONT_BOLD,
-		TextSize = textSize or 16,
-		AutoButtonColor = true,
-	}, parent)
-	corner(btn, 8)
-	gradient(btn, accent, darken(accent, 0.6), 90)
-	return btn
-end
-
--- Stepper: label, [-] [textbox] [+]
-local function makeStepper(card, y, labelText, accent, initial, step, onChange)
-	make("TextLabel", {
-		Size = UDim2.fromOffset(84, 28),
-		Position = UDim2.fromOffset(14, y),
-		BackgroundTransparency = 1,
-		Text = labelText,
-		TextColor3 = TXT,
-		Font = FONT_MED,
-		TextSize = 14,
-		TextXAlignment = Enum.TextXAlignment.Left,
-	}, card)
-
-	local minus = makeButton(card, 102, y, 30, 28, "-", accent, 18)
-
-	local box = make("TextBox", {
-		Size = UDim2.fromOffset(100, 28),
-		Position = UDim2.fromOffset(136, y),
-		BackgroundColor3 = Color3.fromRGB(20, 18, 42),
-		Text = tostring(initial),
-		PlaceholderText = "number",
-		PlaceholderColor3 = MUTED,
-		TextColor3 = accent,
-		Font = FONT_BOLD,
-		TextSize = 15,
-		ClearTextOnFocus = false,
-	}, card)
-	corner(box, 8)
-	stroke(box, accent, 1, 0.4)
-
-	local plus = makeButton(card, 240, y, 30, 28, "+", accent, 18)
-
-	local value = initial
-	local function apply(n)
-		value = sanitize(n, value)
-		box.Text = tostring(value)
-		onChange(value)
-	end
-	connect(box.FocusLost, function()
-		apply(box.Text)
-	end)
-	connect(minus.Activated, function()
-		apply(value - step)
-	end)
-	connect(plus.Activated, function()
-		apply(value + step)
-	end)
-end
-
--- Hold button (for Up / Down on mobile)
-local function makeHold(card, x, y, w, text, accent, key)
-	local btn = makeButton(card, x, y, w, 28, text, accent, 14)
+local function bindHold(btn, key)
 	connect(btn.InputBegan, function(input)
 		if isPress(input) then
 			State[key] = true
@@ -924,11 +1167,704 @@ local function makeHold(card, x, y, w, text, accent, key)
 end
 
 ------------------------------------------------------------------
--- Tab 1 (Move): Fly card + Speed card
+-- GUI: ScreenGui + overlay (white / black screen with stats)
 ------------------------------------------------------------------
-local flyCard = makeCard(pageMove, 8, 112, C_FLY)
+local guiParent = getGuiParent()
+local old = guiParent:FindFirstChild("HoangNamCuToHub")
+if old then
+	old:Destroy()
+end
 
-local setFly = makeSwitch(flyCard, 8, "Fly", C_FLY, function(on)
+local gui = make("ScreenGui", {
+	Name = "HoangNamCuToHub",
+	ResetOnSpawn = false,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+	IgnoreGuiInset = true,
+	DisplayOrder = 9999,
+}, guiParent)
+
+local overlay = make("Frame", {
+	Name = "Overlay",
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundColor3 = WHITE,
+	BorderSizePixel = 0,
+	Active = true,
+	Visible = false,
+}, gui)
+
+local ovPanel = make("Frame", {
+	Size = UDim2.fromOffset(360, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+	BackgroundTransparency = 1,
+}, overlay)
+make("UIListLayout", {
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	HorizontalAlignment = Enum.HorizontalAlignment.Center,
+}, ovPanel)
+
+local ovTitle = make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 36),
+	BackgroundTransparency = 1,
+	Text = "HN FIX LAG",
+	Font = FONT_BLACK,
+	TextSize = 28,
+	LayoutOrder = ord(ovPanel),
+}, ovPanel)
+
+local ovLabels, ovValues = {}, {}
+local function addOvRow(label)
+	local row = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 22),
+		BackgroundTransparency = 1,
+		LayoutOrder = ord(ovPanel),
+	}, ovPanel)
+	ovLabels[#ovLabels + 1] = make("TextLabel", {
+		Size = UDim2.new(0.5, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = label,
+		Font = FONT_MED,
+		TextSize = 15,
+		TextXAlignment = LEFT,
+	}, row)
+	local v = make("TextLabel", {
+		Size = UDim2.new(0.5, 0, 1, 0),
+		Position = UDim2.fromScale(0.5, 0),
+		BackgroundTransparency = 1,
+		Text = "--",
+		Font = FONT_BOLD,
+		TextSize = 15,
+		TextXAlignment = RIGHT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	ovValues[#ovValues + 1] = v
+	return v
+end
+
+local ovPlayer = addOvRow("Player")
+local ovUptime = addOvRow("Uptime")
+local ovFps = addOvRow("FPS")
+local ovPoints = addOvRow("Points / hour")
+local ovEvent = addOvRow("Event Leaderboard")
+local ovClan = addOvRow("Top Clan")
+
+local ovPets = make("TextLabel", {
+	Size = UDim2.new(1, 0, 0, 20),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "",
+	Font = FONT_MED,
+	TextSize = 13,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Center,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = ord(ovPanel),
+}, ovPanel)
+
+local ScreenMode = nil -- nil / "white" / "black"
+local ShowStats = true
+
+local function applyScreenMode()
+	local on = ScreenMode ~= nil
+	local white = ScreenMode ~= "black"
+	overlay.Visible = on
+	overlay.BackgroundColor3 = white and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(0, 0, 0)
+	ovPanel.Visible = ShowStats
+	local titleColor = white and Color3.fromRGB(20, 45, 90) or C.ice
+	local labelColor = white and Color3.fromRGB(95, 115, 145) or C.muted
+	local valueColor = white and Color3.fromRGB(20, 45, 90) or C.text
+	ovTitle.TextColor3 = titleColor
+	for _, l in ipairs(ovLabels) do
+		l.TextColor3 = labelColor
+	end
+	for _, v in ipairs(ovValues) do
+		v.TextColor3 = valueColor
+	end
+	ovPets.TextColor3 = labelColor
+	-- Turning off 3D rendering saves a lot of GPU/CPU
+	pcall(function()
+		RunService:Set3dRenderingEnabled(not on)
+	end)
+end
+
+------------------------------------------------------------------
+-- GUI: main window (sidebar + header + pages)
+------------------------------------------------------------------
+local WIDTH, HEIGHT = 560, 300
+local SIDEBAR_W = 136
+local CONTENT_X = SIDEBAR_W + 8
+local CONTENT_W = WIDTH - CONTENT_X - 8
+local PAGE_Y = 44
+local PAGE_H = HEIGHT - PAGE_Y - 8
+
+local main = make("Frame", {
+	Name = "Main",
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	Position = UDim2.new(0.5, -WIDTH / 2, 0.5, -HEIGHT / 2),
+	BackgroundColor3 = WHITE,
+	BorderSizePixel = 0,
+	Active = true,
+	ClipsDescendants = true,
+}, gui)
+corner(main, 16)
+gradient(main, C.bg1, C.bg2, 90)
+stroke(main, C.ice, 1.5, 0.45)
+
+-- Sidebar
+local sidebar = make("Frame", {
+	Name = "Sidebar",
+	Size = UDim2.fromOffset(SIDEBAR_W, HEIGHT),
+	BackgroundColor3 = C.side,
+	BorderSizePixel = 0,
+}, main)
+corner(sidebar, 16)
+make("Frame", {
+	Size = UDim2.fromOffset(1, HEIGHT - 20),
+	Position = UDim2.fromOffset(SIDEBAR_W - 1, 10),
+	BackgroundColor3 = C.cardStroke,
+	BackgroundTransparency = 0.5,
+	BorderSizePixel = 0,
+}, main)
+
+local logo = make("Frame", {
+	Size = UDim2.fromOffset(34, 34),
+	Position = UDim2.fromOffset(10, 10),
+	BackgroundColor3 = WHITE,
+	BorderSizePixel = 0,
+}, sidebar)
+corner(logo, 9)
+gradient(logo, C.ice, C.ice2, 45)
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Text = "HN",
+	TextColor3 = C.dark,
+	Font = FONT_BLACK,
+	TextSize = 16,
+}, logo)
+
+make("TextLabel", {
+	Size = UDim2.fromOffset(84, 18),
+	Position = UDim2.fromOffset(50, 10),
+	BackgroundTransparency = 1,
+	Text = "HN FIX LAG",
+	TextColor3 = C.ice,
+	Font = FONT_BLACK,
+	TextSize = 13,
+	TextXAlignment = LEFT,
+}, sidebar)
+make("TextLabel", {
+	Size = UDim2.fromOffset(84, 14),
+	Position = UDim2.fromOffset(50, 28),
+	BackgroundTransparency = 1,
+	Text = "v6",
+	TextColor3 = C.muted,
+	Font = FONT_MED,
+	TextSize = 10,
+	TextXAlignment = LEFT,
+}, sidebar)
+make("TextLabel", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 16, 14),
+	Position = UDim2.fromOffset(10, 46),
+	BackgroundTransparency = 1,
+	Text = "HoangNamCuToHub",
+	TextColor3 = C.muted,
+	Font = FONT_MED,
+	TextSize = 10,
+	TextXAlignment = LEFT,
+}, sidebar)
+
+-- User chip (bottom of the sidebar)
+local chip = make("Frame", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 16, 44),
+	Position = UDim2.fromOffset(8, HEIGHT - 52),
+	BackgroundColor3 = C.card,
+	BorderSizePixel = 0,
+}, sidebar)
+corner(chip, 10)
+stroke(chip, C.cardStroke, 1, 0.5)
+local avatar = make("Frame", {
+	Size = UDim2.fromOffset(28, 28),
+	Position = UDim2.fromOffset(8, 8),
+	BackgroundColor3 = WHITE,
+	BorderSizePixel = 0,
+}, chip)
+corner(avatar, 8)
+gradient(avatar, C.ice, C.ice2, 45)
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Text = string.upper(string.sub(player.Name, 1, 1)),
+	TextColor3 = C.dark,
+	Font = FONT_BLACK,
+	TextSize = 15,
+}, avatar)
+make("TextLabel", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 16 - 46, 16),
+	Position = UDim2.fromOffset(42, 7),
+	BackgroundTransparency = 1,
+	Text = player.Name,
+	TextColor3 = C.text,
+	Font = FONT_BOLD,
+	TextSize = 11,
+	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, chip)
+make("TextLabel", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 16 - 46, 14),
+	Position = UDim2.fromOffset(42, 23),
+	BackgroundTransparency = 1,
+	Text = "RShift hides",
+	TextColor3 = C.muted,
+	Font = FONT_REG,
+	TextSize = 9,
+	TextXAlignment = LEFT,
+}, chip)
+
+-- Header (drag handle, tab title, FPS / ping pills, hide button)
+local header = make("Frame", {
+	Name = "Header",
+	Size = UDim2.fromOffset(CONTENT_W, 34),
+	Position = UDim2.fromOffset(CONTENT_X, 6),
+	BackgroundTransparency = 1,
+}, main)
+
+local headerTitle = make("TextLabel", {
+	Size = UDim2.new(1, -170, 1, 0),
+	BackgroundTransparency = 1,
+	Text = "Main",
+	TextColor3 = C.ice,
+	Font = FONT_BLACK,
+	TextSize = 18,
+	TextXAlignment = LEFT,
+}, header)
+
+local function makePill(x, w, text, color)
+	local pill = make("Frame", {
+		Size = UDim2.fromOffset(w, 24),
+		Position = UDim2.new(1, x, 0.5, -12),
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+	}, header)
+	corner(pill, 12)
+	stroke(pill, C.cardStroke, 1, 0.4)
+	return make("TextLabel", {
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = color,
+		Font = FONT_BOLD,
+		TextSize = 11,
+	}, pill)
+end
+
+local fpsPill = makePill(-(26 + 6 + 60 + 6 + 62), 62, "-- FPS", C.green)
+local pingPill = makePill(-(26 + 6 + 60), 60, "-- ms", C.gold)
+
+local hideBtn = make("TextButton", {
+	Size = UDim2.fromOffset(26, 24),
+	Position = UDim2.new(1, -26, 0.5, -12),
+	BackgroundColor3 = C.card,
+	Text = "-",
+	TextColor3 = C.ice,
+	Font = FONT_BLACK,
+	TextSize = 16,
+	AutoButtonColor = true,
+}, header)
+corner(hideBtn, 12)
+stroke(hideBtn, C.cardStroke, 1, 0.4)
+
+makeDraggable(header, main, nil)
+makeDraggable(sidebar, main, nil)
+
+-- Pages + sidebar navigation
+local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings" }
+local pages, navButtons = {}, {}
+
+for i, name in ipairs(TAB_NAMES) do
+	local sf = make("ScrollingFrame", {
+		Name = "Page" .. name,
+		Size = UDim2.fromOffset(CONTENT_W, PAGE_H),
+		Position = UDim2.fromOffset(CONTENT_X, PAGE_Y),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 3,
+		ScrollBarImageColor3 = C.ice2,
+		CanvasSize = UDim2.new(0, 0, 0, 0),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		Visible = false,
+	}, main)
+	make("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
+	pages[i] = sf
+
+	local y = 66 + (i - 1) * 29
+	local btn = make("TextButton", {
+		Size = UDim2.fromOffset(SIDEBAR_W - 16, 26),
+		Position = UDim2.fromOffset(8, y),
+		BackgroundColor3 = C.ice,
+		BackgroundTransparency = 1,
+		Text = name,
+		TextColor3 = C.muted,
+		Font = FONT_BOLD,
+		TextSize = 13,
+		TextXAlignment = LEFT,
+		AutoButtonColor = false,
+	}, sidebar)
+	corner(btn, 8)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 28) }, btn)
+	local dot = make("Frame", {
+		Size = UDim2.fromOffset(8, 8),
+		Position = UDim2.fromOffset(18, y + 9),
+		BackgroundColor3 = C.ice2,
+		BorderSizePixel = 0,
+	}, sidebar)
+	corner(dot, 4)
+	navButtons[i] = { btn = btn, dot = dot }
+end
+
+local function selectTab(i)
+	for idx, pg in ipairs(pages) do
+		local sel = (idx == i)
+		pg.Visible = sel
+		navButtons[idx].btn.BackgroundTransparency = sel and 0 or 1
+		navButtons[idx].btn.TextColor3 = sel and C.dark or C.muted
+		navButtons[idx].dot.BackgroundColor3 = sel and C.dark or C.ice2
+	end
+	headerTitle.Text = TAB_NAMES[i]
+end
+
+for i, nb in ipairs(navButtons) do
+	connect(nb.btn.Activated, function()
+		selectTab(i)
+	end)
+end
+
+-- Card + row builders
+local function newCard(page, titleText)
+	local card = make("Frame", {
+		Size = UDim2.new(1, -8, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+		LayoutOrder = ord(page),
+	}, page)
+	corner(card, 10)
+	stroke(card, C.cardStroke, 1, 0.45)
+	make("UIPadding", {
+		PaddingTop = UDim.new(0, 10),
+		PaddingBottom = UDim.new(0, 10),
+		PaddingLeft = UDim.new(0, 12),
+		PaddingRight = UDim.new(0, 12),
+	}, card)
+	make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, card)
+	if titleText then
+		make("TextLabel", {
+			Size = UDim2.new(1, 0, 0, 18),
+			BackgroundTransparency = 1,
+			Text = titleText,
+			TextColor3 = C.ice,
+			Font = FONT_BLACK,
+			TextSize = 14,
+			TextXAlignment = LEFT,
+			LayoutOrder = ord(card),
+		}, card)
+	end
+	return card
+end
+
+local function newRow(card, h)
+	return make("Frame", {
+		Size = UDim2.new(1, 0, 0, h or 28),
+		BackgroundTransparency = 1,
+		LayoutOrder = ord(card),
+	}, card)
+end
+
+local function addText(card, text, color)
+	return make("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 16),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = color or C.muted,
+		Font = FONT_REG,
+		TextSize = 12,
+		TextWrapped = true,
+		TextXAlignment = LEFT,
+		TextYAlignment = Enum.TextYAlignment.Top,
+		LayoutOrder = ord(card),
+	}, card)
+end
+
+local function addInfoRow(card, label, h, wrap)
+	local row = newRow(card, h or 22)
+	make("TextLabel", {
+		Size = UDim2.new(0, 130, 1, 0),
+		BackgroundTransparency = 1,
+		Text = label,
+		TextColor3 = C.muted,
+		Font = FONT_MED,
+		TextSize = 12,
+		TextXAlignment = LEFT,
+		TextYAlignment = wrap and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
+	}, row)
+	return make("TextLabel", {
+		Size = UDim2.new(1, -134, 1, 0),
+		Position = UDim2.fromOffset(134, 0),
+		BackgroundTransparency = 1,
+		Text = "--",
+		TextColor3 = C.text,
+		Font = FONT_BOLD,
+		TextSize = 12,
+		TextXAlignment = RIGHT,
+		TextWrapped = wrap and true or false,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		TextYAlignment = wrap and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
+	}, row)
+end
+
+-- Switch with label. Returns {on=bool, set=function(v, silent)}
+local function addSwitch(card, text, default, onChange)
+	local row = newRow(card, 28)
+	make("TextLabel", {
+		Size = UDim2.new(1, -56, 1, 0),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = C.text,
+		Font = FONT_MED,
+		TextSize = 13,
+		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	local track = make("TextButton", {
+		Size = UDim2.fromOffset(42, 22),
+		Position = UDim2.new(1, -42, 0.5, -11),
+		BackgroundColor3 = C.track,
+		Text = "",
+		AutoButtonColor = false,
+	}, row)
+	corner(track, 11)
+	local knob = make("Frame", {
+		Size = UDim2.fromOffset(16, 16),
+		Position = UDim2.fromOffset(3, 3),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+	}, track)
+	corner(knob, 8)
+
+	local obj = { on = false }
+	function obj.set(v, silent)
+		obj.on = v and true or false
+		TweenService:Create(knob, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+			Position = UDim2.fromOffset(obj.on and 23 or 3, 3),
+		}):Play()
+		TweenService:Create(track, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+			BackgroundColor3 = obj.on and C.ice2 or C.track,
+		}):Play()
+		if not silent then
+			onChange(obj.on)
+		end
+	end
+	connect(track.Activated, function()
+		obj.set(not obj.on)
+	end)
+	if default then
+		obj.set(true, true)
+	end
+	return obj
+end
+
+-- Check box row. Returns {on=bool, set=function(v, silent)}
+local function addCheck(card, text, default, onChange)
+	local row = newRow(card, 24)
+	local btn = make("TextButton", {
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = "",
+		AutoButtonColor = false,
+	}, row)
+	local box = make("Frame", {
+		Size = UDim2.fromOffset(18, 18),
+		Position = UDim2.new(0, 0, 0.5, -9),
+		BackgroundColor3 = C.track,
+		BorderSizePixel = 0,
+	}, btn)
+	corner(box, 5)
+	local dot = make("Frame", {
+		Size = UDim2.fromOffset(8, 8),
+		Position = UDim2.fromOffset(5, 5),
+		BackgroundColor3 = C.dark,
+		BorderSizePixel = 0,
+		Visible = false,
+	}, box)
+	corner(dot, 2)
+	make("TextLabel", {
+		Size = UDim2.new(1, -28, 1, 0),
+		Position = UDim2.fromOffset(28, 0),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = C.text,
+		Font = FONT_MED,
+		TextSize = 13,
+		TextXAlignment = LEFT,
+	}, btn)
+
+	local obj = { on = false }
+	function obj.set(v, silent)
+		obj.on = v and true or false
+		box.BackgroundColor3 = obj.on and C.ice or C.track
+		dot.Visible = obj.on
+		if not silent then
+			onChange(obj.on)
+		end
+	end
+	connect(btn.Activated, function()
+		obj.set(not obj.on)
+	end)
+	obj.set(default and true or false, true)
+	return obj
+end
+
+local function addButton(card, text, color, textColor)
+	local b = make("TextButton", {
+		Size = UDim2.new(1, 0, 0, 28),
+		BackgroundColor3 = color or C.ice,
+		Text = text,
+		TextColor3 = textColor or C.dark,
+		Font = FONT_BOLD,
+		TextSize = 13,
+		AutoButtonColor = true,
+		LayoutOrder = ord(card),
+	}, card)
+	corner(b, 8)
+	return b
+end
+
+local function addButtonPair(card, textA, textB, colorA, colorB)
+	local row = newRow(card, 28)
+	local a = make("TextButton", {
+		Size = UDim2.new(0.5, -3, 1, 0),
+		BackgroundColor3 = colorA or C.ice,
+		Text = textA,
+		TextColor3 = C.dark,
+		Font = FONT_BOLD,
+		TextSize = 13,
+	}, row)
+	local b = make("TextButton", {
+		Size = UDim2.new(0.5, -3, 1, 0),
+		Position = UDim2.new(0.5, 3, 0, 0),
+		BackgroundColor3 = colorB or C.ice2,
+		Text = textB,
+		TextColor3 = C.dark,
+		Font = FONT_BOLD,
+		TextSize = 13,
+	}, row)
+	corner(a, 8)
+	corner(b, 8)
+	return a, b
+end
+
+-- Stepper: label, [-] [textbox] [+]
+local function addStepper(card, labelText, initial, step, onChange)
+	local row = newRow(card, 28)
+	make("TextLabel", {
+		Size = UDim2.new(1, -154, 1, 0),
+		BackgroundTransparency = 1,
+		Text = labelText,
+		TextColor3 = C.text,
+		Font = FONT_MED,
+		TextSize = 13,
+		TextXAlignment = LEFT,
+	}, row)
+	local function sbtn(x, text)
+		local b = make("TextButton", {
+			Size = UDim2.fromOffset(26, 26),
+			Position = UDim2.new(1, x, 0.5, -13),
+			BackgroundColor3 = C.ice2,
+			Text = text,
+			TextColor3 = C.dark,
+			Font = FONT_BLACK,
+			TextSize = 16,
+		}, row)
+		corner(b, 8)
+		return b
+	end
+	local minus = sbtn(-148, "-")
+	local plus = sbtn(-26, "+")
+	local box = make("TextBox", {
+		Size = UDim2.fromOffset(88, 26),
+		Position = UDim2.new(1, -118, 0.5, -13),
+		BackgroundColor3 = C.dark,
+		Text = tostring(initial),
+		PlaceholderText = "number",
+		PlaceholderColor3 = C.muted,
+		TextColor3 = C.ice,
+		Font = FONT_BOLD,
+		TextSize = 13,
+		ClearTextOnFocus = false,
+	}, row)
+	corner(box, 8)
+	stroke(box, C.cardStroke, 1, 0.3)
+
+	local value = initial
+	local function apply(n)
+		value = sanitize(n, value)
+		box.Text = tostring(value)
+		onChange(value)
+	end
+	connect(box.FocusLost, function()
+		apply(box.Text)
+	end)
+	connect(minus.Activated, function()
+		apply(value - step)
+	end)
+	connect(plus.Activated, function()
+		apply(value + step)
+	end)
+end
+
+local function addTextBox(card, labelText, placeholder, onChange)
+	local row = newRow(card, 28)
+	make("TextLabel", {
+		Size = UDim2.new(1, -160, 1, 0),
+		BackgroundTransparency = 1,
+		Text = labelText,
+		TextColor3 = C.text,
+		Font = FONT_MED,
+		TextSize = 13,
+		TextXAlignment = LEFT,
+	}, row)
+	local box = make("TextBox", {
+		Size = UDim2.fromOffset(150, 26),
+		Position = UDim2.new(1, -150, 0.5, -13),
+		BackgroundColor3 = C.dark,
+		Text = "",
+		PlaceholderText = placeholder,
+		PlaceholderColor3 = C.muted,
+		TextColor3 = C.ice,
+		Font = FONT_BOLD,
+		TextSize = 12,
+		ClearTextOnFocus = false,
+	}, row)
+	corner(box, 8)
+	stroke(box, C.cardStroke, 1, 0.3)
+	connect(box.FocusLost, function()
+		onChange(box.Text)
+	end)
+	return box
+end
+
+------------------------------------------------------------------
+-- Page 1: Main
+------------------------------------------------------------------
+do
+local pMain = pages[1]
+
+local cFly = newCard(pMain, "Fly")
+UI.flySwitch = addSwitch(cFly, "Fly  (PC: F)", false, function(on)
 	State.Fly = on
 	if on then
 		startFly()
@@ -936,18 +1872,15 @@ local setFly = makeSwitch(flyCard, 8, "Fly", C_FLY, function(on)
 		stopFly()
 	end
 end)
-
-makeStepper(flyCard, 42, "Fly Speed", C_FLY, State.FlySpeed, 10, function(v)
+addStepper(cFly, "Fly Speed", State.FlySpeed, 10, function(v)
 	State.FlySpeed = v
 end)
+local upBtn, downBtn = addButtonPair(cFly, "Up (hold)", "Down (hold)", C.ice, C.ice2)
+bindHold(upBtn, "Up")
+bindHold(downBtn, "Down")
 
-local HOLD_W = (CARD_W - 28 - 8) / 2
-makeHold(flyCard, 14, 76, HOLD_W, "Up (hold)", C_FLY, "Up")
-makeHold(flyCard, 14 + HOLD_W + 8, 76, HOLD_W, "Down (hold)", C_FLY2, "Down")
-
-local speedCard = makeCard(pageMove, 128, 110, C_SPEED)
-
-makeSwitch(speedCard, 8, "Speed", C_GREEN, function(on)
+local cSpeed = newCard(pMain, "Speed")
+addSwitch(cSpeed, "Speed (WalkSpeed lock)", false, function(on)
 	if on then
 		local hum = getHum()
 		State.OrigSpeed = hum and hum.WalkSpeed or 16
@@ -961,60 +1894,211 @@ makeSwitch(speedCard, 8, "Speed", C_GREEN, function(on)
 		end
 	end
 end)
-
-makeSwitch(speedCard, 40, "CFrame Speed", C_ORANGE, function(on)
+addSwitch(cSpeed, "CFrame Speed", false, function(on)
 	State.CSpeed = on
 end)
-
-makeStepper(speedCard, 74, "Speed", C_SPEED, State.WalkSpeed, 10, function(v)
+addStepper(cSpeed, "Speed value", State.WalkSpeed, 10, function(v)
 	State.WalkSpeed = v
 end)
+addText(cSpeed, "Type any number in the box, there is no limit.")
+
+local cPatch = newCard(pMain, "Patches")
+addSwitch(cPatch, "Anti AFK", false, function(on)
+	setAntiAfk(on)
+end)
+
+end
 
 ------------------------------------------------------------------
--- Tab 2 (Visual): Super Optimize, Delete Map, FPS, Clear Terrain
+-- Page 2: Info
 ------------------------------------------------------------------
-local visCard = makeCard(pageVisual, 8, 146, C_GREEN)
+do
+local pInfo = pages[2]
 
-makeSwitch(visCard, 8, "Super Optimize", C_GREEN, function(on)
-	if on then
-		OptFeature.enable()
+local cPlayer = newCard(pInfo, "Player")
+addInfoRow(cPlayer, "Username").Text = "@" .. player.Name
+addInfoRow(cPlayer, "Display name").Text = player.DisplayName
+addInfoRow(cPlayer, "User ID").Text = tostring(player.UserId)
+addInfoRow(cPlayer, "Account age").Text = tostring(player.AccountAge) .. " days"
+
+local cServer = newCard(pInfo, "Game & Server")
+local infoGame = addInfoRow(cServer, "Game", 34, true)
+infoGame.Text = "Loading..."
+UI.infoPlayers = addInfoRow(cServer, "Players in server")
+UI.infoPing = addInfoRow(cServer, "Ping")
+UI.infoFps = addInfoRow(cServer, "FPS")
+UI.infoUptime = addInfoRow(cServer, "Uptime (script)")
+
+local cPets = newCard(pInfo, "Equipped Pets")
+UI.petsLabel = addText(cPets, "Scanning...", C.text)
+local petsBtn = addButton(cPets, "Refresh pets")
+
+-- Game name needs one web request, so it loads in the background
+task.spawn(function()
+	local name
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfo(game.PlaceId)
+	end)
+	if ok and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
+		name = info.Name
 	else
-		OptFeature.disable()
+		name = game.Name
+	end
+	if infoGame and infoGame.Parent then
+		infoGame.Text = name
 	end
 end)
 
-makeSwitch(visCard, 40, "Delete Map", C_ORANGE, function(on)
-	if on then
-		MapFeature.enable()
-	else
-		MapFeature.disable()
+UI.lastPets = ""
+function UI.refreshPets()
+	local ok, text = pcall(getPets)
+	if not ok then
+		text = "No pet data detected (depends on the game)"
 	end
+	UI.lastPets = text
+	UI.petsLabel.Text = text
+	ovPets.Text = text
+end
+connect(petsBtn.Activated, UI.refreshPets)
+
+end
+
+------------------------------------------------------------------
+-- Page 3: Server
+------------------------------------------------------------------
+do
+local pServer = pages[3]
+local cHop = newCard(pServer, "Server Hop")
+UI.hopPlayers = addInfoRow(cHop, "Players in server")
+local hopBtn, rejoinBtn = addButtonPair(cHop, "Hop Low Server", "Rejoin Server", C.ice, C.ice2)
+UI.serverStatus = addText(cHop, "Ready. Hop Low Server joins the public server with the fewest players.")
+connect(hopBtn.Activated, hopLowServer)
+connect(rejoinBtn.Activated, rejoinServer)
+
+end
+
+------------------------------------------------------------------
+-- Page 4: Rank
+------------------------------------------------------------------
+do
+local pRank = pages[4]
+
+local cBoards = newCard(pRank, "Leaderboards")
+local rankEvent = addInfoRow(cBoards, "Event Leaderboard")
+local rankClan = addInfoRow(cBoards, "Top Clan")
+addTextBox(cBoards, "Clan name (optional)", "auto detect", function(text)
+	Rank.clanName = text or ""
+end)
+local rankRefreshBtn = addButton(cBoards, "Refresh ranks")
+local rankStatus = addText(cBoards, "Not scanned yet.")
+
+local cPts = newCard(pRank, "Points / hour")
+UI.ptsStat = addInfoRow(cPts, "Tracked stat")
+UI.ptsRate = addInfoRow(cPts, "Points / hour")
+UI.ptsGain = addInfoRow(cPts, "Gained")
+local nextStatBtn, resetPtsBtn = addButtonPair(cPts, "Next stat", "Reset", C.ice, C.ice2)
+addText(cPts, "Uses the numeric stats in the game's leaderstats. If the game has none, this stays empty.")
+
+refreshRankUI = function()
+	rankEvent.Text = rankText(Rank.event)
+	rankClan.Text = rankText(Rank.clan)
+	ovEvent.Text = rankText(Rank.event)
+	ovClan.Text = rankText(Rank.clan)
+	if Rank.updated then
+		rankStatus.Text = "Updated " .. fmtTime(Rank.updated % 86400) .. " UTC | boards found: " .. tostring(Rank.boards)
+	end
+end
+
+connect(rankRefreshBtn.Activated, function()
+	rankStatus.Text = "Scanning..."
+	scanRanks()
 end)
 
-make("TextLabel", {
-	Size = UDim2.fromOffset(84, 28),
-	Position = UDim2.fromOffset(14, 74),
-	BackgroundTransparency = 1,
-	Text = "FPS",
-	TextColor3 = TXT,
-	Font = FONT_MED,
-	TextSize = 14,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, visCard)
+connect(nextStatBtn.Activated, function()
+	local list = findStats()
+	if #list == 0 then
+		setTrackedStat(nil)
+		return
+	end
+	local idx = 0
+	for i, v in ipairs(list) do
+		if v == Points.inst then
+			idx = i
+		end
+	end
+	setTrackedStat(list[(idx % #list) + 1])
+end)
+connect(resetPtsBtn.Activated, function()
+	setTrackedStat(Points.inst)
+end)
 
-local fpsLabel = make("TextLabel", {
-	Size = UDim2.fromOffset(100, 28),
-	Position = UDim2.fromOffset(CARD_W - 14 - 100, 74),
-	BackgroundTransparency = 1,
-	Text = "--",
-	TextColor3 = C_GREEN,
-	Font = FONT_BOLD,
-	TextSize = 16,
-	TextXAlignment = Enum.TextXAlignment.Right,
-}, visCard)
+end
+
+------------------------------------------------------------------
+-- Page 5: Optimize
+------------------------------------------------------------------
+do
+local pOpt = pages[5]
+
+local cOpt = newCard(pOpt, "Optimizer")
+local optSwitch = addSwitch(cOpt, "Optimizer", false, function(on)
+	OptOn = on
+	refreshOptimizer()
+end)
+UI.optStatus = addText(cOpt, "Optimizer OFF", C.text)
+local maxBtn = addButton(cOpt, "MAX LAG REDUCTION")
+addText(cOpt, "MAX turns every option below ON. Switch Optimizer OFF to restore everything.")
+
+local cWhat = newCard(pOpt, "What To Optimize")
+for _, o in ipairs(OPTIONS) do
+	o.check = addCheck(cWhat, o.label, o.default, function(v)
+		if OptOn then
+			if v then
+				o.F.enable()
+			else
+				o.F.disable()
+			end
+		end
+	end)
+end
+
+connect(maxBtn.Activated, function()
+	for _, o in ipairs(OPTIONS) do
+		o.check.set(true, true)
+	end
+	OptOn = true
+	optSwitch.set(true, true)
+	refreshOptimizer()
+end)
+
+local cScreen = newCard(pOpt, "Screen Saver")
+local whiteSw, blackSw, statsSw
+whiteSw = addSwitch(cScreen, "White Screen", false, function(on)
+	if on then
+		ScreenMode = "white"
+		blackSw.set(false, true)
+	elseif ScreenMode == "white" then
+		ScreenMode = nil
+	end
+	applyScreenMode()
+end)
+blackSw = addSwitch(cScreen, "Black Screen", false, function(on)
+	if on then
+		ScreenMode = "black"
+		whiteSw.set(false, true)
+	elseif ScreenMode == "black" then
+		ScreenMode = nil
+	end
+	applyScreenMode()
+end)
+statsSw = addSwitch(cScreen, "Show Stats on Screen", true, function(on)
+	ShowStats = on
+	applyScreenMode()
+end)
+addText(cScreen, "The screen saver also turns 3D rendering off. Tap the HN button to open the menu again.")
 
 local CLEAR_TEXT = "Clear Terrain (rejoin to undo)"
-local clearBtn = makeButton(visCard, 14, 108, CARD_W - 28, 30, CLEAR_TEXT, C_SPEED, 13)
+local clearBtn = addButton(cScreen, CLEAR_TEXT, C.red, WHITE)
 local pendingClear = false
 connect(clearBtn.Activated, function()
 	if pendingClear then
@@ -1038,100 +2122,21 @@ connect(clearBtn.Activated, function()
 	end
 end)
 
-make("TextLabel", {
-	Size = UDim2.new(1, -24, 0, 44),
-	Position = UDim2.fromOffset(12, 162),
-	BackgroundTransparency = 1,
-	Text = "Delete Map hides the map (players stay visible) and you still stand on it. Only you see these changes. Switch OFF to restore.",
-	TextColor3 = MUTED,
-	Font = FONT_REG,
-	TextSize = 12,
-	TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextYAlignment = Enum.TextYAlignment.Top,
-}, pageVisual)
-
-------------------------------------------------------------------
--- Tab 3 (Info): game, username, uptime, Stop Script
-------------------------------------------------------------------
-local infoCard = makeCard(pageInfo, 8, 150, C_GOLD)
-
-local function caption(y, text)
-	make("TextLabel", {
-		Size = UDim2.fromOffset(CARD_W - 28, 14),
-		Position = UDim2.fromOffset(14, y),
-		BackgroundTransparency = 1,
-		Text = text,
-		TextColor3 = MUTED,
-		Font = FONT_BOLD,
-		TextSize = 11,
-		TextXAlignment = Enum.TextXAlignment.Left,
-	}, infoCard)
 end
 
-caption(8, "GAME")
-local gameLabel = make("TextLabel", {
-	Size = UDim2.fromOffset(CARD_W - 28, 34),
-	Position = UDim2.fromOffset(14, 22),
-	BackgroundTransparency = 1,
-	Text = "Loading...",
-	TextColor3 = TXT,
-	Font = FONT_BOLD,
-	TextSize = 14,
-	TextWrapped = true,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextYAlignment = Enum.TextYAlignment.Top,
-}, infoCard)
+------------------------------------------------------------------
+-- Page 6: Settings
+------------------------------------------------------------------
+do
+local pSet = pages[6]
 
-caption(60, "ROBLOX USERNAME")
-local userText = "@" .. player.Name
-if player.DisplayName ~= player.Name then
-	userText = userText .. "  (" .. player.DisplayName .. ")"
-end
-make("TextLabel", {
-	Size = UDim2.fromOffset(CARD_W - 28, 20),
-	Position = UDim2.fromOffset(14, 74),
-	BackgroundTransparency = 1,
-	Text = userText,
-	TextColor3 = C_FLY,
-	Font = FONT_BOLD,
-	TextSize = 15,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, infoCard)
+local cMenu = newCard(pSet, "Menu")
+addText(cMenu, "Tap '-' (top right) to hide the menu. A floating HN button appears, tap it to open the menu again. PC: RightShift shows/hides.")
 
-caption(100, "UPTIME (since script started)")
-local uptimeLabel = make("TextLabel", {
-	Size = UDim2.fromOffset(CARD_W - 28, 28),
-	Position = UDim2.fromOffset(14, 114),
-	BackgroundTransparency = 1,
-	Text = "00:00:00",
-	TextColor3 = C_GREEN,
-	Font = Enum.Font.RobotoMono,
-	TextSize = 22,
-	TextXAlignment = Enum.TextXAlignment.Left,
-}, infoCard)
-
--- Game name (needs one web request, so it loads in the background)
-task.spawn(function()
-	local name
-	local ok, info = pcall(function()
-		return MarketplaceService:GetProductInfo(game.PlaceId)
-	end)
-	if ok and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
-		name = info.Name
-	else
-		name = game.Name
-	end
-	if gameLabel and gameLabel.Parent then
-		gameLabel.Text = name
-	end
-end)
-
--- Stop Script (two taps so it cannot be pressed by accident)
+local cScript = newCard(pSet, "Script")
+addText(cScript, "Stop Script closes the menu, turns every feature off and restores the game.")
 local STOP_TEXT = "Stop Script"
-local stopBtn = makeButton(pageInfo, 8, 166, CARD_W, 34, STOP_TEXT, C_RED, 15)
+local stopBtn = addButton(cScript, STOP_TEXT, C.red, WHITE)
 local pendingStop = false
 connect(stopBtn.Activated, function()
 	if pendingStop then
@@ -1148,43 +2153,44 @@ connect(stopBtn.Activated, function()
 	end
 end)
 
+end
+
+selectTab(1)
+
+------------------------------------------------------------------
+-- Floating HN button (shown when the menu is hidden)
+------------------------------------------------------------------
+local float = make("TextButton", {
+	Name = "FloatHN",
+	Size = UDim2.fromOffset(50, 50),
+	Position = UDim2.new(0, 14, 0.4, 0),
+	BackgroundColor3 = WHITE,
+	Text = "",
+	AutoButtonColor = false,
+	Active = true,
+	Visible = false,
+}, gui)
+corner(float, 25)
+gradient(float, C.ice, C.ice2, 45)
+stroke(float, WHITE, 2, 0.2)
 make("TextLabel", {
-	Size = UDim2.new(1, -24, 0, 30),
-	Position = UDim2.fromOffset(12, 206),
+	Size = UDim2.new(1, 0, 1, 0),
 	BackgroundTransparency = 1,
-	Text = "Stop Script closes the menu, turns every feature off and restores the game.",
-	TextColor3 = MUTED,
-	Font = FONT_REG,
-	TextSize = 12,
-	TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left,
-	TextYAlignment = Enum.TextYAlignment.Top,
-}, pageInfo)
+	Text = "HN",
+	TextColor3 = C.dark,
+	Font = FONT_BLACK,
+	TextSize = 20,
+}, float)
 
-------------------------------------------------------------------
--- Minimize / hide / keyboard / animation
-------------------------------------------------------------------
-local minimized = false
-connect(minBtn.Activated, function()
-	minimized = not minimized
-	local info = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
-	if minimized then
-		local tw = TweenService:Create(main, info, { Size = UDim2.fromOffset(WIDTH, BAR) })
-		tw:Play()
-		tw.Completed:Connect(function()
-			if minimized then
-				content.Visible = false
-			end
-		end)
-	else
-		content.Visible = true
-		TweenService:Create(main, info, { Size = UDim2.fromOffset(WIDTH, HEIGHT) }):Play()
-	end
-	minBtn.Text = minimized and "+" or "-"
+local function setMenuVisible(v)
+	main.Visible = v
+	float.Visible = not v
+end
+
+makeDraggable(float, float, function()
+	setMenuVisible(true)
 end)
-
--- Red x: hide the menu, the floating HN button appears
-connect(closeBtn.Activated, function()
+connect(hideBtn.Activated, function()
 	setMenuVisible(false)
 end)
 
@@ -1193,37 +2199,93 @@ connect(UserInputService.InputBegan, function(input, processed)
 		return
 	end
 	if input.KeyCode == Enum.KeyCode.F then
-		setFly(not State.Fly)
+		UI.flySwitch.set(not State.Fly)
 	elseif input.KeyCode == Enum.KeyCode.RightShift then
 		setMenuVisible(not main.Visible)
 	end
 end)
 
--- Rainbow borders + FPS counter + uptime
-local anim = 0
-local fpsAcc, fpsN = 0, 0
-local lastUp = -1
-connect(RunService.RenderStepped, function(dt)
-	anim = anim + dt
-	local rot = (anim * 80) % 360
-	rimGrad.Rotation = rot
-	floatGrad.Rotation = rot
+------------------------------------------------------------------
+-- Main loop: FPS, uptime, labels, overlay stats, periodic scans
+------------------------------------------------------------------
+local curFps = 0
+local fpsAcc, fpsN, secAcc = 0, 0, 0
+local petTimer, statTimer = 0, 0
 
+local function tickSecond()
+	local up = os.time() - startTime
+	local upText = fmtTime(up)
+	local ping = getPing()
+	local pingText = ping and (tostring(ping) .. " ms") or "--"
+	local count = #Players:GetPlayers()
+	local playersText = tostring(count) .. " / " .. tostring(Players.MaxPlayers)
+
+	UI.infoUptime.Text = upText
+	UI.infoPing.Text = pingText
+	UI.infoFps.Text = tostring(curFps)
+	UI.infoPlayers.Text = playersText
+	UI.hopPlayers.Text = playersText
+
+	-- Points per hour (auto pick the first leaderstat when it appears)
+	statTimer = statTimer + 1
+	if not Points.inst and statTimer % 3 == 0 then
+		local list = findStats()
+		if #list > 0 then
+			setTrackedStat(list[1])
+		end
+	end
+	local rate = pointsPerHour()
+	if Points.inst and Points.inst.Parent then
+		UI.ptsStat.Text = Points.name
+		UI.ptsRate.Text = abbr(rate) .. " /h"
+		UI.ptsGain.Text = abbr(Points.inst.Value - Points.base)
+	else
+		UI.ptsStat.Text = "none"
+		UI.ptsRate.Text = "--"
+		UI.ptsGain.Text = "--"
+	end
+
+	UI.optStatus.Text = OptOn and ("Optimizer ON | " .. tostring(totalChanges()) .. " objects optimized") or "Optimizer OFF"
+
+	-- Pets and ranks refresh in the background
+	petTimer = petTimer + 1
+	if petTimer >= 10 or UI.lastPets == "" then
+		petTimer = 0
+		UI.refreshPets()
+	end
+	local now = os.time()
+	if now - Rank.lastScan >= 60 and (Rank.lastScan > 0 or up >= 5) then
+		scanRanks()
+	end
+
+	-- White / black screen stats
+	if overlay.Visible and ShowStats then
+		ovPlayer.Text = (player.DisplayName ~= player.Name) and (player.DisplayName .. " (@" .. player.Name .. ")") or ("@" .. player.Name)
+		ovUptime.Text = upText
+		ovFps.Text = tostring(curFps)
+		ovPoints.Text = (Points.inst and Points.inst.Parent) and (abbr(rate) .. " /h  (" .. Points.name .. ")") or "--"
+	end
+end
+
+connect(RunService.RenderStepped, function(dt)
 	fpsAcc = fpsAcc + dt
 	fpsN = fpsN + 1
 	if fpsAcc >= 0.5 then
-		fpsLabel.Text = tostring(math.floor(fpsN / fpsAcc + 0.5))
+		curFps = math.floor(fpsN / fpsAcc + 0.5)
+		fpsPill.Text = tostring(curFps) .. " FPS"
+		local ping = getPing()
+		pingPill.Text = ping and (tostring(ping) .. " ms") or "-- ms"
 		fpsAcc, fpsN = 0, 0
 	end
-
-	local up = os.time() - startTime
-	if up ~= lastUp then
-		lastUp = up
-		uptimeLabel.Text = string.format("%02d:%02d:%02d", math.floor(up / 3600), math.floor((up % 3600) / 60), up % 60)
+	secAcc = secAcc + dt
+	if secAcc >= 1 then
+		secAcc = 0
+		pcall(tickSecond)
 	end
 end)
 
 -- Open animation
+main.Size = UDim2.fromOffset(WIDTH, 40)
 TweenService:Create(main, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
 	Size = UDim2.fromOffset(WIDTH, HEIGHT),
 }):Play()
@@ -1240,8 +2302,17 @@ function cleanup()
 	pcall(function()
 		RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
 	end)
-	OptFeature.disable()
-	MapFeature.disable()
+	for _, F in ipairs(Features) do
+		F.disable()
+	end
+	if addConn then
+		addConn:Disconnect()
+		addConn = nil
+	end
+	pcall(function()
+		RunService:Set3dRenderingEnabled(true)
+	end)
+	setAntiAfk(false)
 	if speedConn then
 		speedConn:Disconnect()
 		speedConn = nil
@@ -1267,10 +2338,46 @@ end
 
 env.HoangNamCuToHubCleanup = cleanup
 
+------------------------------------------------------------------
+-- Startup notice: HN FIX LAG da chay thanh cong
+------------------------------------------------------------------
+local NOTICE = "HN FIX LAG đã chạy thành công"
+
+local toast = make("Frame", {
+	Name = "Toast",
+	Size = UDim2.fromOffset(340, 42),
+	Position = UDim2.new(0.5, -170, 0, -60),
+	BackgroundColor3 = C.dark,
+	BorderSizePixel = 0,
+}, gui)
+corner(toast, 12)
+stroke(toast, C.ice, 1.5, 0.3)
+make("TextLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Text = NOTICE,
+	TextColor3 = C.ice,
+	Font = Enum.Font.SourceSansBold,
+	TextSize = 22,
+}, toast)
+TweenService:Create(toast, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+	Position = UDim2.new(0.5, -170, 0, 14),
+}):Play()
+task.delay(4, function()
+	if toast.Parent then
+		TweenService:Create(toast, TweenInfo.new(0.4), { Position = UDim2.new(0.5, -170, 0, -60) }):Play()
+	end
+end)
+task.delay(5, function()
+	if toast.Parent then
+		toast:Destroy()
+	end
+end)
+
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
-		Title = "HoangNamCuToHub",
-		Text = "v5 loaded! Move / Visual / Info ready.",
-		Duration = 4,
+		Title = "HN FIX LAG",
+		Text = NOTICE,
+		Duration = 5,
 	})
 end)
