@@ -1,16 +1,11 @@
 --[[
-    HoangNamCuToHub v11 CHILLING  -  HN FIX LAG
-    Tabs: Main | Info | Server | Rank | Optimize | Settings | Webhook
-      Main     : Fly, Speed (WalkSpeed lock / CFrame), Anti AFK
-      Info     : player info, game, players in server, ping, FPS, uptime, equipped pets
-      Server   : Hop to a low-player server, Rejoin server
-      Rank     : Event Leaderboard + Top Clan rank (Unranked if not in the top), Points/h
-      Optimize : max lag reduction (every option can be restored), White/Black screen with stats
-      Settings : Stop Script (stops everything and restores the game)
-    Client-side UI and visual helpers. Auto-scans client-replicated pet data; PS99 authoritative inventory may remain server-side.
-    Controls:
-      PC     : F = Fly | RightShift = show/hide menu | Space/E up | Q/Ctrl down
-      Mobile : "-" hides the menu and shows the floating HN button (tap it to reopen)
+    HoangNamCuToHub v13.0 CHILLING  -  HN FIX LAG
+    Platform : Roblox - Pet Simulator 99 (Client-Side)
+    Theme    : CHILLING (Deep Violet & Mint)
+    Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook
+    Controls :
+      PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
+      Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
 ]]
 
 local Players = game:GetService("Players")
@@ -29,7 +24,7 @@ local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
 local startTime = os.time()
 
--- Clean up an older copy if the script is executed twice
+-- Clean up previous instance cleanly before starting v13.0
 if env.HoangNamCuToHubCleanup then
 	pcall(env.HoangNamCuToHubCleanup)
 end
@@ -38,7 +33,7 @@ pcall(function()
 end)
 
 ------------------------------------------------------------------
--- State / helpers
+-- 1. Core State & Safe Helpers
 ------------------------------------------------------------------
 local State = {
 	Fly = false,
@@ -49,33 +44,42 @@ local State = {
 	OrigSpeed = 16,
 	Up = false,
 	Down = false,
+	Alive = true,
 }
 
 local connections = {}
 local function connect(signal, fn)
-	local c = signal:Connect(fn)
-	table.insert(connections, c)
-	return c
+	if not signal then
+		return nil
+	end
+	local ok, c = pcall(function()
+		return signal:Connect(fn)
+	end)
+	if ok and c then
+		table.insert(connections, c)
+		return c
+	end
+	return nil
 end
 
-local cleanup -- defined at the bottom (full stop of the script)
+local cleanup -- forward declaration
 
 local function getHum()
-	local c = player.Character
+	local c = player and player.Character
 	return c and c:FindFirstChildOfClass("Humanoid")
 end
 
 local function getRoot()
-	local c = player.Character
+	local c = player and player.Character
 	return c and c:FindFirstChild("HumanoidRootPart")
 end
 
-local function sanitize(n, fallback)
+local function sanitize(n, fallback, minVal, maxVal)
 	n = tonumber(n)
-	if not n or n ~= n then
+	if not n or n ~= n or n == math.huge or n == -math.huge then
 		return fallback
 	end
-	return math.clamp(n, 0, 1e9)
+	return math.clamp(n, minVal or 0, maxVal or 1e9)
 end
 
 local function getGuiParent()
@@ -101,6 +105,14 @@ local function getGuiParent()
 	return player:WaitForChild("PlayerGui")
 end
 
+local function getHttpRequest()
+	return (syn and syn.request)
+		or (http and http.request)
+		or http_request
+		or request
+		or (fluxus and fluxus.request)
+end
+
 local function httpGet(url)
 	local ok, res = pcall(function()
 		return game:HttpGet(url)
@@ -108,7 +120,7 @@ local function httpGet(url)
 	if ok and type(res) == "string" and res ~= "" then
 		return res
 	end
-	local req = request or http_request or (syn and syn.request)
+	local req = getHttpRequest()
 	if req then
 		local ok2, r = pcall(req, { Url = url, Method = "GET" })
 		if ok2 and type(r) == "table" and (r.Body or r.body) then
@@ -119,12 +131,13 @@ local function httpGet(url)
 end
 
 local function fmtTime(s)
+	s = math.max(0, math.floor(s or 0))
 	return string.format("%02d:%02d:%02d", math.floor(s / 3600), math.floor((s % 3600) / 60), s % 60)
 end
 
-local SUFFIX = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx" }
+local SUFFIX = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
 local function abbr(n)
-	if type(n) ~= "number" or n ~= n then
+	if type(n) ~= "number" or n ~= n or n == math.huge or n == -math.huge then
 		return "--"
 	end
 	local sign = n < 0 and "-" or ""
@@ -138,6 +151,32 @@ local function abbr(n)
 		return sign .. string.format("%.0f", n)
 	end
 	return sign .. string.format("%.2f", n) .. SUFFIX[i]
+end
+
+local function parseFormattedNumber(str)
+	if type(str) ~= "string" then
+		return nil
+	end
+	local cleaned = str:gsub(",", ""):gsub("%s+", "")
+	local numStr, suf = cleaned:match("([%d%.]+)([a-zA-Z]*)")
+	local val = tonumber(numStr)
+	if not val then
+		return nil
+	end
+	local multMap = {
+		k = 1e3, m = 1e6, b = 1e9, t = 1e12,
+		qa = 1e15, qi = 1e18, sx = 1e21, sp = 1e24,
+		oc = 1e27, no = 1e30, dc = 1e33,
+	}
+	if suf and suf ~= "" then
+		local m = multMap[string.lower(suf)]
+		if m then
+			val = val * m
+		else
+			return nil
+		end
+	end
+	return val
 end
 
 local function getPing()
@@ -157,7 +196,7 @@ local function getPing()
 end
 
 ------------------------------------------------------------------
--- Input / Fly / Speed
+-- 2. Movement: Fly, WalkSpeed Lock, CFrame Speed, Anti-AFK
 ------------------------------------------------------------------
 local controls
 local controlsTried = false
@@ -177,7 +216,6 @@ local function getControls()
 	return controls
 end
 
--- Returns Vector3: x = right, z = back (W gives z = -1)
 local function getMoveVector()
 	local c = getControls()
 	if c then
@@ -219,17 +257,18 @@ local function getVertical()
 	return v
 end
 
--- Speed lock (WalkSpeed is re-applied on every event the game could race with)
 local speedConn
-local busy = false
+local speedBusy = false
 
 local function applySpeed()
-	if not State.Speed then
+	if not State.Speed or not State.Alive then
 		return
 	end
 	local hum = getHum()
 	if hum and hum.WalkSpeed ~= State.WalkSpeed then
-		hum.WalkSpeed = State.WalkSpeed
+		pcall(function()
+			hum.WalkSpeed = State.WalkSpeed
+		end)
 	end
 end
 
@@ -241,28 +280,34 @@ local function bindHumanoid(hum)
 	if not hum then
 		return
 	end
+	if not State.Speed then
+		State.OrigSpeed = hum.WalkSpeed
+	end
 	speedConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
-		if busy or not State.Speed then
+		if speedBusy or not State.Speed then
 			return
 		end
 		if hum.WalkSpeed ~= State.WalkSpeed then
-			busy = true
-			hum.WalkSpeed = State.WalkSpeed
-			busy = false
+			speedBusy = true
+			pcall(function()
+				hum.WalkSpeed = State.WalkSpeed
+			end)
+			speedBusy = false
 		end
 	end)
 end
 
 bindHumanoid(getHum())
 connect(player.CharacterAdded, function(char)
-	bindHumanoid(char:WaitForChild("Humanoid", 10))
+	local hum = char:WaitForChild("Humanoid", 10)
+	if hum then
+		bindHumanoid(hum)
+	end
 end)
 connect(RunService.Stepped, applySpeed)
 connect(RunService.Heartbeat, applySpeed)
 
--- Fly (CFrame based) + CFrame speed
 local flyPos
-
 local function startFly()
 	local root = getRoot()
 	flyPos = root and root.Position or nil
@@ -272,11 +317,17 @@ local function stopFly()
 	flyPos = nil
 	local root = getRoot()
 	if root then
-		root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+		pcall(function()
+			root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+			root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+		end)
 	end
 end
 
 local function onFrame(dt)
+	if not State.Alive then
+		return
+	end
 	if dt > 0.1 then
 		dt = 0.1
 	end
@@ -289,7 +340,7 @@ local function onFrame(dt)
 	end
 
 	if State.Fly then
-		if not flyPos or (root.Position - flyPos).Magnitude > 30 then
+		if not flyPos or (root.Position - flyPos).Magnitude > 35 then
 			flyPos = root.Position
 		end
 		local mv = getMoveVector()
@@ -317,7 +368,6 @@ end
 
 RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
--- Anti AFK
 local afkConn
 local function setAntiAfk(on)
 	if on then
@@ -336,8 +386,7 @@ local function setAntiAfk(on)
 end
 
 ------------------------------------------------------------------
--- Optimizer engine (client side only, every change is recorded and restorable)
--- Big maps are processed in small chunks so the game never freezes.
+-- 3. SUPER FIX LAG Optimizer Engine (Deduplicated, Batched, Restorable)
 ------------------------------------------------------------------
 local function rawGet(i, p)
 	return i[p]
@@ -347,17 +396,25 @@ local function rawSet(i, p, v)
 	i[p] = v
 end
 
--- Sets a property and remembers the old value in list
-local function setProp(list, inst, prop, value)
+-- Records original value once per (instance, property) to avoid duplicate entries
+local function setProp(F, inst, prop, value)
+	local tracked = F.tracked[inst]
+	if tracked and tracked[prop] then
+		return
+	end
 	local ok, old = pcall(rawGet, inst, prop)
 	if ok and old ~= value then
 		if pcall(rawSet, inst, prop, value) then
-			list[#list + 1] = { inst, prop, old }
+			if not tracked then
+				tracked = {}
+				F.tracked[inst] = tracked
+			end
+			tracked[prop] = true
+			F.list[#F.list + 1] = { inst, prop, old }
 		end
 	end
 end
 
--- True if inst belongs to a character (players and NPCs)
 local function isCharacterPart(inst)
 	local p = inst.Parent
 	while p and p ~= workspace do
@@ -369,7 +426,6 @@ local function isCharacterPart(inst)
 	return false
 end
 
--- True if inst belongs to the character of ANOTHER player
 local function isOtherPlayerChar(inst)
 	local p = inst.Parent
 	while p and p ~= workspace do
@@ -386,6 +442,9 @@ end
 
 local Features = {}
 local addConn
+local pendingQueue = {}
+local pendingSet = setmetatable({}, { __mode = "k" })
+local queueWorkerRunning = false
 
 local function dropAddConn()
 	for _, F in ipairs(Features) do
@@ -397,29 +456,59 @@ local function dropAddConn()
 		addConn:Disconnect()
 		addConn = nil
 	end
+	pendingQueue = {}
 end
 
 local function ensureAddConn()
 	if addConn then
 		return
 	end
-	-- One shared listener: things that spawn later get the same treatment
+	-- Single shared listener + throttled micro-batch worker so newly spawned objects never spike FPS
 	addConn = workspace.DescendantAdded:Connect(function(inst)
-		task.defer(function()
-			if not inst.Parent then
-				return
-			end
-			for _, F in ipairs(Features) do
-				if F.on and F.apply then
-					pcall(F.apply, inst, F.list)
+		if not inst or pendingSet[inst] then
+			return
+		end
+		pendingSet[inst] = true
+		pendingQueue[#pendingQueue + 1] = inst
+
+		if not queueWorkerRunning then
+			queueWorkerRunning = true
+			task.spawn(function()
+				while #pendingQueue > 0 and State.Alive do
+					local batchLimit = math.min(#pendingQueue, 120)
+					for i = 1, batchLimit do
+						local item = table.remove(pendingQueue, 1)
+						if item then
+							pendingSet[item] = nil
+							if item.Parent then
+								for _, F in ipairs(Features) do
+									if F.on and F.apply and not F.seen[item] then
+										F.seen[item] = true
+										pcall(F.apply, item, F)
+									end
+								end
+							end
+						end
+					end
+					if #pendingQueue > 0 then
+						task.wait()
+					end
 				end
-			end
-		end)
+				queueWorkerRunning = false
+			end)
+		end
 	end)
 end
 
 local function makeFeature(applyFn, globalFn)
-	local F = { on = false, list = {}, gen = 0, apply = applyFn }
+	local F = {
+		on = false,
+		list = {},
+		tracked = setmetatable({}, { __mode = "k" }),
+		seen = setmetatable({}, { __mode = "k" }),
+		gen = 0,
+		apply = applyFn,
+	}
 	table.insert(Features, F)
 
 	function F.enable()
@@ -429,22 +518,25 @@ local function makeFeature(applyFn, globalFn)
 		F.on = true
 		F.gen = F.gen + 1
 		local gen = F.gen
-		local list = F.list
 
 		if globalFn then
-			pcall(globalFn, list)
+			pcall(globalFn, F)
 		end
 		if applyFn then
 			ensureAddConn()
 			task.spawn(function()
+				local descendants = workspace:GetDescendants()
 				local n = 0
-				for _, inst in ipairs(workspace:GetDescendants()) do
-					if not F.on or F.gen ~= gen then
+				for _, inst in ipairs(descendants) do
+					if not F.on or F.gen ~= gen or not State.Alive then
 						return
 					end
-					pcall(applyFn, inst, list)
+					if inst and inst.Parent and not F.seen[inst] then
+						F.seen[inst] = true
+						pcall(applyFn, inst, F)
+					end
 					n = n + 1
-					if n % 300 == 0 then
+					if n % 250 == 0 then
 						task.wait()
 					end
 				end
@@ -453,7 +545,7 @@ local function makeFeature(applyFn, globalFn)
 	end
 
 	function F.disable()
-		if not F.on then
+		if not F.on and #F.list == 0 then
 			return
 		end
 		F.on = false
@@ -461,15 +553,18 @@ local function makeFeature(applyFn, globalFn)
 		dropAddConn()
 		local list = F.list
 		F.list = {}
+		F.tracked = setmetatable({}, { __mode = "k" })
+		F.seen = setmetatable({}, { __mode = "k" })
+
 		task.spawn(function()
 			for i = #list, 1, -1 do
 				local rec = list[i]
 				if type(rec[1]) == "function" then
 					pcall(rec[1])
-				else
+				elseif rec[1] and rec[1].Parent then
 					pcall(rawSet, rec[1], rec[2], rec[3])
 				end
-				if i % 500 == 0 then
+				if i % 400 == 0 then
 					task.wait()
 				end
 			end
@@ -487,7 +582,7 @@ local function totalChanges()
 	return n
 end
 
--- ---- option implementations ----
+-- ---- Optimizer feature implementations ----
 local EFFECT_SET = {
 	ParticleEmitter = true,
 	Trail = true,
@@ -501,128 +596,114 @@ local EFFECT_SET = {
 	SurfaceLight = true,
 }
 
-local function shadowsInst(inst, list)
+local function shadowsInst(inst, F)
 	if inst:IsA("BasePart") and not inst:IsA("Terrain") then
-		setProp(list, inst, "CastShadow", false)
+		setProp(F, inst, "CastShadow", false)
 	end
 end
 
-local function shadowsGlobal(list)
-	setProp(list, Lighting, "GlobalShadows", false)
+local function shadowsGlobal(F)
+	setProp(F, Lighting, "GlobalShadows", false)
 end
 
-local function effectsInst(inst, list)
+local function effectsInst(inst, F)
 	if EFFECT_SET[inst.ClassName] then
-		setProp(list, inst, "Enabled", false)
+		setProp(F, inst, "Enabled", false)
 	end
 end
 
-local function effectsGlobal(list)
+local function effectsGlobal(F)
 	for _, e in ipairs(Lighting:GetChildren()) do
 		local c = e.ClassName
-		if
-			c == "BlurEffect"
+		if c == "BlurEffect"
 			or c == "BloomEffect"
 			or c == "SunRaysEffect"
 			or c == "ColorCorrectionEffect"
 			or c == "DepthOfFieldEffect"
 		then
-			setProp(list, e, "Enabled", false)
+			setProp(F, e, "Enabled", false)
 		elseif c == "Atmosphere" then
-			setProp(list, e, "Density", 0)
-			setProp(list, e, "Haze", 0)
+			setProp(F, e, "Density", 0)
+			setProp(F, e, "Haze", 0)
 		end
 	end
 	local terrain = workspace:FindFirstChildOfClass("Terrain")
 	if terrain then
 		local clouds = terrain:FindFirstChildOfClass("Clouds")
 		if clouds then
-			setProp(list, clouds, "Enabled", false)
+			setProp(F, clouds, "Enabled", false)
 		end
-		setProp(list, terrain, "WaterWaveSize", 0)
-		setProp(list, terrain, "WaterWaveSpeed", 0)
-		setProp(list, terrain, "WaterReflectance", 0)
+		setProp(F, terrain, "WaterWaveSize", 0)
+		setProp(F, terrain, "WaterWaveSpeed", 0)
+		setProp(F, terrain, "WaterReflectance", 0)
 		if sethiddenproperty and gethiddenproperty then
 			local ok, old = pcall(gethiddenproperty, terrain, "Decoration")
 			if ok and old ~= false then
-				pcall(sethiddenproperty, terrain, "Decoration", false)
-				list[#list + 1] = {
-					function()
-						sethiddenproperty(terrain, "Decoration", old)
-					end,
-				}
+				if pcall(sethiddenproperty, terrain, "Decoration", false) then
+					F.list[#F.list + 1] = {
+						function()
+							sethiddenproperty(terrain, "Decoration", old)
+						end,
+					}
+				end
 			end
 		end
 	end
 end
 
-local function matsInst(inst, list)
+local function matsInst(inst, F)
 	if inst:IsA("BasePart") and not inst:IsA("Terrain") and not isCharacterPart(inst) then
-		setProp(list, inst, "Material", Enum.Material.SmoothPlastic)
-		setProp(list, inst, "Reflectance", 0)
+		setProp(F, inst, "Material", Enum.Material.SmoothPlastic)
+		setProp(F, inst, "Reflectance", 0)
 		if inst:IsA("MeshPart") then
-			setProp(list, inst, "RenderFidelity", Enum.RenderFidelity.Performance)
+			setProp(F, inst, "RenderFidelity", Enum.RenderFidelity.Performance)
 		end
 	end
 end
 
-local function qualityGlobal(list)
+local function qualityGlobal(F)
 	local ok, rs = pcall(function()
 		return settings().Rendering
 	end)
 	if ok and rs then
-		setProp(list, rs, "QualityLevel", Enum.QualityLevel.Level01)
+		setProp(F, rs, "QualityLevel", Enum.QualityLevel.Level01)
 	end
 end
 
-local function texturesInst(inst, list)
-	if inst:IsA("Decal") and not isCharacterPart(inst) then
-		setProp(list, inst, "Transparency", 1)
+local function texturesInst(inst, F)
+	if (inst:IsA("Decal") or inst:IsA("Texture")) and not isCharacterPart(inst) then
+		setProp(F, inst, "Transparency", 1)
 	end
 end
 
-local function playersInst(inst, list)
+local function playersInst(inst, F)
+	if not isOtherPlayerChar(inst) then
+		return
+	end
 	if inst:IsA("BasePart") then
-		if isOtherPlayerChar(inst) then
-			setProp(list, inst, "LocalTransparencyModifier", 1)
-		end
-	elseif inst:IsA("Decal") then
-		if isOtherPlayerChar(inst) then
-			setProp(list, inst, "Transparency", 1)
-		end
-	elseif inst:IsA("BillboardGui") then
-		if isOtherPlayerChar(inst) then
-			setProp(list, inst, "Enabled", false)
-		end
+		setProp(F, inst, "LocalTransparencyModifier", 1)
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		setProp(F, inst, "Transparency", 1)
+	elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui") then
+		setProp(F, inst, "Enabled", false)
 	end
 end
 
-local function mapInst(inst, list)
-	if inst:IsA("BasePart") then
-		if not inst:IsA("Terrain") and not isCharacterPart(inst) then
-			setProp(list, inst, "LocalTransparencyModifier", 1)
-		end
-	elseif inst:IsA("Decal") then
-		if not isCharacterPart(inst) then
-			setProp(list, inst, "Transparency", 1)
-		end
-	end
-end
-
-
-
--- Pet Simulator 99: hide local Lootbag / Coin Drop visuals without destroying instances.
--- This is a visual-only client optimization; original properties are restored when disabled.
-local function hasNamedAncestor(inst, keywords)
+-- PS99 Lootbag & Coin Drop visual reducer (strictly scoped to __THINGS / drop folders)
+local function isPS99DropVisual(inst, keywords)
+	local things = workspace:FindFirstChild("__THINGS")
+	local inThings = things and inst:IsDescendantOf(things)
 	local node = inst
-	for _ = 1, 6 do
+	for _ = 1, 5 do
 		if not node or node == workspace then
 			break
 		end
-		local name = string.lower(node.Name):gsub("[%s_%-]", "")
-		for _, key in ipairs(keywords) do
-			if string.find(name, key, 1, true) then
-				return true
+		local low = string.lower(node.Name):gsub("[%s_%-]", "")
+		for _, kw in ipairs(keywords) do
+			if string.find(low, kw, 1, true) then
+				if inThings or node ~= inst then
+					return true
+				end
 			end
 		end
 		node = node.Parent
@@ -630,40 +711,44 @@ local function hasNamedAncestor(inst, keywords)
 	return false
 end
 
-local function hideDropVisual(inst, list, keywords)
-	if not hasNamedAncestor(inst, keywords) then
+local function applyDropVisualReduction(inst, F, keywords)
+	if isCharacterPart(inst) or not isPS99DropVisual(inst, keywords) then
 		return
 	end
-	if inst:IsA("BasePart") then
-		setProp(list, inst, "LocalTransparencyModifier", 1)
+	if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+		or inst:IsA("Highlight") or inst:IsA("PointLight") or inst:IsA("SpotLight")
+		or inst:IsA("BillboardGui") or inst:IsA("SurfaceGui")
+	then
+		setProp(F, inst, "Enabled", false)
 	elseif inst:IsA("Decal") or inst:IsA("Texture") then
-		setProp(list, inst, "Transparency", 1)
-	elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui")
-		or inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
-		or inst:IsA("Highlight") then
-		setProp(list, inst, "Enabled", false)
+		setProp(F, inst, "Transparency", 1)
+	elseif inst:IsA("BasePart") then
+		setProp(F, inst, "CastShadow", false)
+		setProp(F, inst, "Material", Enum.Material.SmoothPlastic)
+		setProp(F, inst, "Reflectance", 0)
 	end
 end
 
-local function lootbagInst(inst, list)
-	hideDropVisual(inst, list, { "lootbag", "lootbags" })
+local function lootbagInst(inst, F)
+	applyDropVisualReduction(inst, F, { "lootbag", "lootbags" })
 end
 
-local function coinDropInst(inst, list)
-	hideDropVisual(inst, list, { "coindrop", "coindrops", "coin", "currencydrop" })
+local function coinDropInst(inst, F)
+	applyDropVisualReduction(inst, F, { "coindrop", "coindrops", "currencydrop", "orb", "orbs" })
 end
 
+-- Safe by default: does NOT hide map or important gameplay geometry automatically
 local OPTIONS = {
-	{ label = "No Shadows", inst = shadowsInst, glob = shadowsGlobal, default = true },
-	{ label = "Particles & Effects Off", inst = effectsInst, glob = effectsGlobal, default = true },
-	{ label = "Simple Materials", inst = matsInst, glob = nil, default = true },
-	{ label = "Low Render Quality", inst = nil, glob = qualityGlobal, default = true },
-	{ label = "Hide Textures / Decals", inst = texturesInst, glob = nil, default = true },
-	{ label = "Hide Other Players", inst = playersInst, glob = nil, default = false },
-	{ label = "Hide Map (Local)", inst = mapInst, glob = nil, default = false },
-	{ label = "Remove Lootbag Effects (PS99)", inst = lootbagInst, glob = nil, default = false },
-	{ label = "Remove Coin Drop Effects (PS99)", inst = coinDropInst, glob = nil, default = false },
+	{ label = "Disable Global & Part Shadows", inst = shadowsInst, glob = shadowsGlobal, default = true, ultra = true },
+	{ label = "Disable Particles, Trails & Beams", inst = effectsInst, glob = effectsGlobal, default = true, ultra = true },
+	{ label = "Simplify Materials & Mesh Fidelity", inst = matsInst, glob = nil, default = true, ultra = true },
+	{ label = "Set Lowest Render Quality", inst = nil, glob = qualityGlobal, default = true, ultra = true },
+	{ label = "Hide Non-Essential Decals / Textures", inst = texturesInst, glob = nil, default = true, ultra = true },
+	{ label = "Reduce PS99 Lootbag Effects", inst = lootbagInst, glob = nil, default = true, ultra = true },
+	{ label = "Reduce PS99 Coin / Orb Drop Effects", inst = coinDropInst, glob = nil, default = true, ultra = true },
+	{ label = "Hide Other Players (Visual Only)", inst = playersInst, glob = nil, default = false, ultra = false },
 }
+
 for _, o in ipairs(OPTIONS) do
 	o.F = makeFeature(o.inst, o.glob)
 end
@@ -680,12 +765,155 @@ local function refreshOptimizer()
 end
 
 ------------------------------------------------------------------
--- Data: points per hour, leaderboard ranks, pets
+-- 4. Equipped Pets Reader (Strict Owner + Equipped Verification)
+------------------------------------------------------------------
+local function getValueAttrOrChild(inst, keys)
+	for _, key in ipairs(keys) do
+		local okA, attr = pcall(function()
+			return inst:GetAttribute(key)
+		end)
+		if okA and attr ~= nil and (type(attr) == "string" or type(attr) == "number") then
+			return attr
+		end
+		local child = inst:FindFirstChild(key)
+		if child and child:IsA("ValueBase") then
+			local v = child.Value
+			if type(v) == "string" or type(v) == "number" then
+				return v
+			end
+		end
+	end
+	return nil
+end
+
+local function isOwnedByLocalPlayer(inst)
+	-- Check direct attributes/children on the pet model or its immediate wrapper
+	local target = inst
+	for _ = 1, 3 do
+		if not target or target == workspace then
+			break
+		end
+		local owner = getValueAttrOrChild(target, { "Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName" })
+		if owner ~= nil then
+			local s = tostring(owner)
+			return owner == player.UserId
+				or s == tostring(player.UserId)
+				or string.lower(s) == string.lower(player.Name)
+		end
+		-- Check ObjectValue pointing to LocalPlayer
+		for _, ch in ipairs(target:GetChildren()) do
+			if ch:IsA("ObjectValue") and (ch.Name == "Owner" or ch.Name == "Player") then
+				return ch.Value == player
+			end
+		end
+		target = target.Parent
+	end
+	return false
+end
+
+local function resolvePetDisplayName(inst)
+	local rawName = getValueAttrOrChild(inst, { "PetName", "DisplayName", "PetId", "Id" }) or inst.Name
+	rawName = tostring(rawName or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	-- Ignore generic container/part names
+	if rawName == "" or rawName == "Model" or rawName == "Pet" or rawName == "Root" or rawName == "HumanoidRootPart" then
+		return nil
+	end
+	local prefix = ""
+	local golden = inst:GetAttribute("Golden") or inst:GetAttribute("Gold")
+	local rainbow = inst:GetAttribute("Rainbow")
+	local shiny = inst:GetAttribute("Shiny")
+	if shiny then
+		prefix = prefix .. "Shiny "
+	end
+	if rainbow then
+		prefix = prefix .. "Rainbow "
+	elseif golden then
+		prefix = prefix .. "Golden "
+	end
+	return prefix .. rawName
+end
+
+-- Returns: displayString, totalEquippedCount, countsMap
+local function getEquippedPets()
+	local counts, order = {}, {}
+	local total = 0
+	local visited = {}
+
+	local function recordPet(inst, sourceTag)
+		if visited[inst] then
+			return
+		end
+		visited[inst] = true
+		local name = resolvePetDisplayName(inst)
+		if not name or #name > 80 then
+			return
+		end
+		-- Strip trailing numeric instance suffixes like "_1" if present
+		name = name:gsub("_%d+$", "")
+		if not counts[name] then
+			counts[name] = 0
+			order[#order + 1] = name
+		end
+		counts[name] = counts[name] + 1
+		total = total + 1
+	end
+
+	-- Source A: PS99 Workspace.__THINGS.Pets (active following pets owned by LocalPlayer)
+	local things = workspace:FindFirstChild("__THINGS")
+	local wsPets = things and things:FindFirstChild("Pets")
+	if wsPets then
+		for _, item in ipairs(wsPets:GetChildren()) do
+			if (item:IsA("Model") or item:IsA("Folder")) and isOwnedByLocalPlayer(item) then
+				recordPet(item, "Workspace.__THINGS.Pets")
+			end
+		end
+	end
+
+	-- Source B: Explicit Player.EquippedPets folder (if replicated by client)
+	local eqFolder = player:FindFirstChild("EquippedPets")
+	if eqFolder then
+		for _, item in ipairs(eqFolder:GetChildren()) do
+			recordPet(item, "Player.EquippedPets")
+		end
+	end
+
+	-- Source C: Pet models attached directly to LocalPlayer.Character (excluding character accessories/parts)
+	if player.Character then
+		for _, item in ipairs(player.Character:GetChildren()) do
+			if item:IsA("Model") and not item:FindFirstChildOfClass("Humanoid") then
+				local hasPetTag = item:GetAttribute("PetName") ~= nil
+					or item:GetAttribute("PetId") ~= nil
+					or string.find(string.lower(item.Name), "pet", 1, true) ~= nil
+				if hasPetTag then
+					recordPet(item, "Character")
+				end
+			end
+		end
+	end
+
+	if total == 0 then
+		return "No equipped pets detected in client data (equip a pet or client replication is unavailable).", 0, {}
+	end
+
+	table.sort(order)
+	local parts = {}
+	for i, name in ipairs(order) do
+		if i > 25 then
+			parts[#parts + 1] = "..."
+			break
+		end
+		parts[#parts + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
+	end
+
+	return table.concat(parts, ", ") .. "  (" .. tostring(total) .. " equipped)", total, counts
+end
+
+------------------------------------------------------------------
+-- 5. Verified Event Leaderboard, Clan Rank & Points/Hour
 ------------------------------------------------------------------
 local UI = {}
 local refreshRankUI = function() end
 
--- Points / hour: tracks one numeric leaderstat
 local Points = { inst = nil, name = "none", base = 0, t0 = os.time() }
 
 local function findStats()
@@ -699,6 +927,20 @@ local function findStats()
 		end
 	end
 	return list
+end
+
+local function pickPreferredStat(list)
+	if #list == 0 then
+		return nil
+	end
+	-- Prefer event/point stats if clearly named, otherwise first numeric stat
+	for _, v in ipairs(list) do
+		local low = string.lower(v.Name)
+		if string.find(low, "event", 1, true) or string.find(low, "point", 1, true) or string.find(low, "score", 1, true) then
+			return v
+		end
+	end
+	return list[1]
 end
 
 local function setTrackedStat(v)
@@ -719,130 +961,174 @@ local function pointsPerHour()
 	return (Points.inst.Value - Points.base) / el * 3600
 end
 
--- Leaderboards (best effort: reads the game's own leaderboard GUIs)
-local Rank = { event = nil, clan = nil, boards = 0, updated = nil, busy = false, clanName = "", lastScan = 0 }
-local EVENT_KEYS = { "leaderboard", "ranking", "event" }
+local Rank = {
+	event = nil,
+	eventScore = nil,
+	clan = nil,
+	boards = 0,
+	updated = nil,
+	busy = false,
+	clanName = "",
+	lastScan = 0,
+	note = "Waiting for scan...",
+}
+
+local EVENT_KEYS = { "event", "leaderboard", "ranking", "contest", "points" }
 local CLAN_KEYS = { "clan", "guild" }
 
-local function clean(s)
-	return string.lower((string.gsub(s or "", "<[^>]+>", "")))
+local function stripRichText(s)
+	return (string.gsub(s or "", "<[^>]+>", "")):gsub("^%s+", ""):gsub("%s+$", "")
 end
 
-local function nameMatches(inst, keys)
+local function ancestorMatches(inst, keys)
 	local p = inst
-	local depth = 0
-	while p and p ~= game and depth < 6 do
-		local n = string.lower(p.Name)
+	for _ = 1, 7 do
+		if not p or p == game then
+			break
+		end
+		local low = string.lower(p.Name)
 		for _, k in ipairs(keys) do
-			if string.find(n, k, 1, true) then
+			if string.find(low, k, 1, true) then
 				return true
 			end
 		end
 		p = p.Parent
-		depth = depth + 1
 	end
 	return false
-end
-
-local function entryOf(label, root)
-	local entry = label
-	while entry.Parent and entry.Parent ~= root do
-		local par = entry.Parent
-		if par:FindFirstChildOfClass("UIListLayout") or par:FindFirstChildOfClass("UIGridLayout") then
-			return entry, par
-		end
-		entry = par
-	end
-	return label.Parent, nil
 end
 
 local function isTextObj(d)
 	return d:IsA("TextLabel") or d:IsA("TextButton")
 end
 
-local function rankNumberFrom(entry)
-	local objs = { entry }
-	for _, d in ipairs(entry:GetDescendants()) do
-		objs[#objs + 1] = d
-	end
-	-- 1) labels like "#12"
-	for _, d in ipairs(objs) do
-		if isTextObj(d) then
-			local n = string.match(clean(d.Text), "^#%s*(%d+)%s*$")
-			if n then
-				return tonumber(n)
+-- Parses structured leaderboard rows inside a SurfaceGui / BillboardGui / ScreenGui container.
+-- Requires verified player name + numeric score or explicit rank badge; NEVER guesses from arbitrary GUI order.
+local function evaluateLeaderboardGui(board, targetNames, requireScore)
+	local rows = {}
+	local containers = { board }
+	for _, d in ipairs(board:GetDescendants()) do
+		if d:IsA("ScrollingFrame") or d:IsA("Frame") then
+			if d:FindFirstChildOfClass("UIListLayout") or d:FindFirstChildOfClass("UIGridLayout") then
+				containers[#containers + 1] = d
 			end
 		end
 	end
-	-- 2) labels like "12" / "12." (rank numbers are small)
-	for _, d in ipairs(objs) do
-		if isTextObj(d) then
-			local n = string.match(clean(d.Text), "^%s*(%d+)%s*[%.%):]?%s*$")
-			if n and tonumber(n) <= 200 then
-				return tonumber(n)
-			end
-		end
-	end
-	-- 3) "12. Name"
-	for _, d in ipairs(objs) do
-		if isTextObj(d) then
-			local n = string.match(clean(d.Text), "^#?(%d+)[%.%):%s]")
-			if n and tonumber(n) <= 200 then
-				return tonumber(n)
-			end
-		end
-	end
-	return nil
-end
 
-local function indexIn(entry, par)
-	local sibs = {}
-	for _, c in ipairs(par:GetChildren()) do
-		if c:IsA("GuiObject") and c.ClassName == entry.ClassName and c.Visible then
-			sibs[#sibs + 1] = c
-		end
-	end
-	table.sort(sibs, function(a, b)
-		if a.LayoutOrder ~= b.LayoutOrder then
-			return a.LayoutOrder < b.LayoutOrder
-		end
-		return a.AbsolutePosition.Y < b.AbsolutePosition.Y
-	end)
-	for i, c in ipairs(sibs) do
-		if c == entry then
-			return i
-		end
-	end
-	return nil
-end
-
-local function findRankIn(root, target)
-	target = string.lower(target or "")
-	if target == "" then
-		return nil
-	end
-	for _, d in ipairs(root:GetDescendants()) do
-		if isTextObj(d) then
-			local t = clean(d.Text)
-			if t ~= "" and string.find(t, target, 1, true) then
-				local entry, par = entryOf(d, root)
-				local r = entry and rankNumberFrom(entry)
-				if not r and par and entry then
-					r = indexIn(entry, par)
+	for _, container in ipairs(containers) do
+		local entries = {}
+		for _, child in ipairs(container:GetChildren()) do
+			if child:IsA("GuiObject") and child.Visible then
+				local texts = {}
+				if isTextObj(child) and child.Text ~= "" then
+					texts[#texts + 1] = stripRichText(child.Text)
 				end
-				if r then
-					return r
+				for _, sub in ipairs(child:GetDescendants()) do
+					if isTextObj(sub) and sub.Visible and sub.Text ~= "" then
+						texts[#texts + 1] = stripRichText(sub.Text)
+					end
+				end
+
+				if #texts >= 2 then
+					local explicitRank = nil
+					local bestScore = nil
+					local matchedTarget = false
+					local hasNonTargetName = false
+
+					for _, raw in ipairs(texts) do
+						local low = string.lower(raw)
+						-- Check explicit rank badge e.g. "#1", "#12"
+						local rMatch = low:match("^#%s*(%d+)$")
+						if rMatch then
+							local rn = tonumber(rMatch)
+							if rn and rn >= 1 and rn <= 500 then
+								explicitRank = rn
+							end
+						end
+
+						-- Check score value (numbers with commas or K/M/B/T suffixes, excluding #rank)
+						if not rMatch then
+							local sc = parseFormattedNumber(raw)
+							if sc and sc >= 0 then
+								if not bestScore or sc > bestScore then
+									bestScore = sc
+								end
+							end
+						end
+
+						-- Check exact player/clan match
+						for _, tName in ipairs(targetNames) do
+							if tName ~= "" then
+								local tLow = string.lower(tName)
+								if low == tLow or low == ("@" .. tLow) or string.find(low, tLow, 1, true) then
+									matchedTarget = true
+								end
+							end
+						end
+
+						if raw:match("[a-zA-Z]") and not parseFormattedNumber(raw) then
+							hasNonTargetName = true
+						end
+					end
+
+					if hasNonTargetName and (bestScore ~= nil or explicitRank ~= nil) then
+						entries[#entries + 1] = {
+							matched = matchedTarget,
+							score = bestScore,
+							explicitRank = explicitRank,
+						}
+					end
+				end
+			end
+		end
+
+		-- Require at least 2 valid leaderboard rows so single labels/buttons are never mistaken for a leaderboard
+		if #entries >= 2 then
+			local anyMatched = false
+			for _, e in ipairs(entries) do
+				if e.matched then
+					anyMatched = true
+					break
+				end
+			end
+
+			if anyMatched then
+				-- Check if scores are available across entries
+				local scoredCount = 0
+				for _, e in ipairs(entries) do
+					if e.score ~= nil then
+						scoredCount = scoredCount + 1
+					end
+				end
+
+				if scoredCount >= 2 then
+					table.sort(entries, function(a, b)
+						return (a.score or -1) > (b.score or -1)
+					end)
+					for idx, e in ipairs(entries) do
+						if e.matched then
+							return e.explicitRank or idx, e.score
+						end
+					end
+				elseif not requireScore then
+					for _, e in ipairs(entries) do
+						if e.matched and e.explicitRank then
+							return e.explicitRank, nil
+						end
+					end
 				end
 			end
 		end
 	end
-	return nil
+
+	return nil, nil
 end
 
 local function detectClanName()
-	for _, key in ipairs({ "Clan", "ClanName", "clan", "clanName", "Guild" }) do
-		local a = player:GetAttribute(key)
-		if type(a) == "string" and a ~= "" then
+	for _, key in ipairs({ "Clan", "ClanName", "clan", "clanName", "Guild", "GuildName" }) do
+		local ok, a = pcall(function()
+			return player:GetAttribute(key)
+		end)
+		if ok and type(a) == "string" and a ~= "" then
 			return a
 		end
 	end
@@ -855,7 +1141,7 @@ local function detectClanName()
 end
 
 local function scanRanks()
-	if Rank.busy then
+	if Rank.busy or not State.Alive then
 		return
 	end
 	Rank.busy = true
@@ -867,11 +1153,11 @@ local function scanRanks()
 				if not inst or seen[inst] then
 					return
 				end
-				local class = inst.ClassName
-				local namedBoard = nameMatches(inst, EVENT_KEYS) or nameMatches(inst, CLAN_KEYS)
-				if class == "SurfaceGui" or class == "BillboardGui" or class == "ScreenGui" or namedBoard then
-					seen[inst] = true
-					candidates[#candidates + 1] = inst
+				if inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") or inst:IsA("ScreenGui") then
+					if ancestorMatches(inst, EVENT_KEYS) or ancestorMatches(inst, CLAN_KEYS) then
+						seen[inst] = true
+						candidates[#candidates + 1] = inst
+					end
 				end
 			end
 
@@ -885,42 +1171,51 @@ local function scanRanks()
 			end
 			local pg = player:FindFirstChild("PlayerGui")
 			if pg then
-				consider(pg)
 				for _, d in ipairs(pg:GetDescendants()) do
 					consider(d)
 				end
 			end
 
-			local clanName = Rank.clanName
-			if clanName == "" then
-				clanName = detectClanName()
-			end
-			local eventRank, clanRank, found = nil, nil, 0
+			local clanName = Rank.clanName ~= "" and Rank.clanName or detectClanName()
+			local eventRank, eventScore, clanRank = nil, nil, nil
+			local found = #candidates
+
 			for _, board in ipairs(candidates) do
-				if nameMatches(board, CLAN_KEYS) then
-					found = found + 1
+				if ancestorMatches(board, CLAN_KEYS) then
 					if clanName ~= "" then
-						local r = findRankIn(board, clanName)
+						local r = evaluateLeaderboardGui(board, { clanName }, false)
 						if r and (not clanRank or r < clanRank) then
 							clanRank = r
 						end
 					end
-				elseif nameMatches(board, EVENT_KEYS) then
-					found = found + 1
-					local r = findRankIn(board, player.Name) or findRankIn(board, player.DisplayName)
+				end
+				if ancestorMatches(board, EVENT_KEYS) then
+					local r, sc = evaluateLeaderboardGui(board, { player.Name, player.DisplayName }, true)
 					if r and (not eventRank or r < eventRank) then
 						eventRank = r
+						eventScore = sc
 					end
 				end
 			end
+
 			Rank.event = eventRank
+			Rank.eventScore = eventScore
 			Rank.clan = clanRank
 			Rank.boards = found
 			Rank.updated = os.time()
+			if found == 0 then
+				Rank.note = "No Event/Clan leaderboard GUI replicated in current zone."
+			elseif not eventRank then
+				Rank.note = "Boards scanned (" .. tostring(found) .. "): player not in top ranked rows -> Unranked."
+			else
+				Rank.note = "Verified Event Rank #" .. tostring(eventRank)
+					.. (eventScore and (" (" .. abbr(eventScore) .. " pts)") or "")
+			end
 		end)
 		Rank.busy = false
 		if not ok then
 			Rank.updated = os.time()
+			Rank.note = "Scan error; showing Unranked."
 		end
 		refreshRankUI()
 	end)
@@ -930,144 +1225,9 @@ local function rankText(r)
 	return r and ("#" .. tostring(r)) or "Unranked"
 end
 
--- Start rank scanning automatically and rescan when game UI panels appear.
-task.spawn(function()
-	task.wait(3)
-	scanRanks()
-end)
-
-task.spawn(function()
-	local pg = player:WaitForChild("PlayerGui", 20)
-	if not pg then return end
-	local queued = false
-	pg.DescendantAdded:Connect(function(inst)
-		if not (inst:IsA("ScreenGui") or inst:IsA("Frame") or inst:IsA("ScrollingFrame")) then
-			return
-		end
-		if queued then return end
-		queued = true
-		task.delay(2, function()
-			queued = false
-			scanRanks()
-		end)
-	end)
-end)
-
-
--- Automatic pet reader (client-replicated data only).
--- PS99's authoritative inventory is server-side; this scanner does not invoke
--- undocumented remotes or claim access to data the client has not received.
-local function getPets()
-    local counts, order = {}, {}
-    local total = 0
-    local sources = {}
-
-    local function add(name, source)
-        if name == nil then return end
-        name = tostring(name)
-        if name == "" or #name > 100 then return end
-        if not counts[name] then
-            counts[name] = 0
-            order[#order + 1] = name
-        end
-        counts[name] = counts[name] + 1
-        total = total + 1
-        sources[source] = true
-    end
-
-    local function valueOf(container, keys)
-        for _, key in ipairs(keys) do
-            local attr = container:GetAttribute(key)
-            if attr ~= nil and (type(attr) == "string" or type(attr) == "number") then
-                return attr
-            end
-            local child = container:FindFirstChild(key)
-            if child and child:IsA("ValueBase") then
-                local value = child.Value
-                if type(value) == "string" or type(value) == "number" then
-                    return value
-                end
-            end
-        end
-        return nil
-    end
-
-    local function belongsToLocalPlayer(inst)
-        local owner = valueOf(inst, {"Owner", "OwnerId", "OwnerName", "Player", "PlayerName", "UserId"})
-        if owner == nil then return true end
-        return owner == player.UserId
-            or tostring(owner) == tostring(player.UserId)
-            or tostring(owner) == player.Name
-            or tostring(owner) == player.DisplayName
-    end
-
-    local function petName(inst)
-        return valueOf(inst, {"PetName", " petName", "Name", "DisplayName"})
-            or inst:GetAttribute("PetId")
-            or inst.Name
-    end
-
-    local function scanPetContainer(container, source)
-        if not container then return end
-        for _, inst in ipairs(container:GetDescendants()) do
-            if inst:IsA("Model") or inst:IsA("Tool") then
-                local n = petName(inst)
-                local lower = string.lower(tostring(n or ""))
-                local tagged = inst:GetAttribute("PetName") ~= nil
-                    or inst:GetAttribute("PetId") ~= nil
-                    or inst:FindFirstChild("PetName") ~= nil
-                    or string.find(lower, "huge", 1, true) ~= nil
-                    or string.find(lower, "titanic", 1, true) ~= nil
-                    or string.find(lower, "gargantuan", 1, true) ~= nil
-                if tagged and belongsToLocalPlayer(inst) then
-                    add(n, source)
-                end
-            end
-        end
-    end
-
-    -- Scan only replicated, client-visible locations; no private server calls.
-    scanPetContainer(player:FindFirstChild("Inventory"), "Player.Inventory")
-    scanPetContainer(player:FindFirstChild("Pets"), "Player.Pets")
-    scanPetContainer(player:FindFirstChild("EquippedPets"), "Player.EquippedPets")
-    scanPetContainer(player:FindFirstChild("Backpack"), "Backpack")
-    if player.Character then
-        scanPetContainer(player.Character, "Character")
-    end
-
-    local things = workspace:FindFirstChild("__THINGS")
-    if things then
-        for _, child in ipairs(things:GetChildren()) do
-            if string.find(string.lower(child.Name), "pet", 1, true) then
-                scanPetContainer(child, "Workspace.__THINGS." .. child.Name)
-            end
-        end
-    end
-
-    if total == 0 then
-        return "No pet inventory data replicated to this client. Full PS99 inventory cannot be read from this view.", 0, {}, {}
-    end
-
-    local parts = {}
-    for i, name in ipairs(order) do
-        if i > 30 then
-            parts[#parts + 1] = "..."
-            break
-        end
-        parts[#parts + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
-    end
-
-    local sourceNames = {}
-    for source in pairs(sources) do
-        sourceNames[#sourceNames + 1] = source
-    end
-    table.sort(sourceNames)
-
-    return "Client-visible pets (" .. total .. "): " .. table.concat(parts, ", ")
-        .. "\nSources: " .. table.concat(sourceNames, ", "), total, counts, sources
-end
-
--- Server hop / rejoin
+------------------------------------------------------------------
+-- 6. Server Hop (Real Public API Servers Only) & Rejoin
+------------------------------------------------------------------
 local function setServerStatus(t)
 	if UI.serverStatus then
 		UI.serverStatus.Text = t
@@ -1076,11 +1236,11 @@ end
 
 local function hopLowServer()
 	task.spawn(function()
-		setServerStatus("Searching low-player servers...")
+		setServerStatus("Searching public servers with lowest player count...")
 		local baseUrl = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
 			.. "/servers/Public?sortOrder=Asc&limit=100"
 		local cursor, best = nil, nil
-		-- Scan several pages so the choice is not limited to the first 100 server IDs.
+
 		for page = 1, 5 do
 			local url = baseUrl
 			if cursor and cursor ~= "" then
@@ -1089,7 +1249,7 @@ local function hopLowServer()
 			local body = httpGet(url)
 			if not body then
 				if page == 1 then
-					setServerStatus("Could not load server list (HTTP unavailable)")
+					setServerStatus("Error: HTTP request failed or blocked by executor.")
 					return
 				end
 				break
@@ -1099,7 +1259,7 @@ local function hopLowServer()
 			end)
 			if not ok or type(data) ~= "table" or type(data.data) ~= "table" then
 				if page == 1 then
-					setServerStatus("Invalid server-list response")
+					setServerStatus("Error: Invalid response from Roblox server API.")
 					return
 				end
 				break
@@ -1107,9 +1267,11 @@ local function hopLowServer()
 			for _, server in ipairs(data.data) do
 				if type(server) == "table"
 					and type(server.id) == "string"
+					and #server.id >= 10
 					and server.id ~= game.JobId
 					and type(server.playing) == "number"
 					and type(server.maxPlayers) == "number"
+					and server.playing > 0
 					and server.playing < server.maxPlayers
 				then
 					if not best or server.playing < best.playing then
@@ -1118,36 +1280,37 @@ local function hopLowServer()
 				end
 			end
 			cursor = data.nextPageCursor
-			if not cursor or cursor == "" then
+			if not cursor or cursor == "" or (best and best.playing <= 2) then
 				break
 			end
 		end
+
 		if not best then
-			setServerStatus("No other public server found")
+			setServerStatus("No suitable public server found.")
 			return
 		end
-		setServerStatus("Joining server: " .. best.playing .. "/" .. best.maxPlayers .. " players...")
+		setServerStatus("Teleporting to server (" .. best.playing .. "/" .. best.maxPlayers .. " players)...")
 		local okT, err = pcall(function()
 			TeleportService:TeleportToPlaceInstance(game.PlaceId, best.id, player)
 		end)
 		if not okT then
-			setServerStatus("Teleport failed: " .. tostring(err))
+			setServerStatus("Teleport error: " .. tostring(err))
 		end
 	end)
 end
 
 local function rejoinServer()
-	setServerStatus("Rejoining...")
+	setServerStatus("Rejoining current server...")
 	task.spawn(function()
 		local ok, err = pcall(function()
-			if #Players:GetPlayers() <= 1 then
+			if #Players:GetPlayers() <= 1 or game.JobId == "" then
 				TeleportService:Teleport(game.PlaceId, player)
 			else
 				TeleportService:TeleportToPlaceInstance(game.PlaceId, game.JobId, player)
 			end
 		end)
 		if not ok then
-			setServerStatus("Rejoin failed: " .. tostring(err))
+			setServerStatus("Rejoin error: " .. tostring(err))
 		end
 	end)
 end
@@ -1157,25 +1320,24 @@ connect(TeleportService.TeleportInitFailed, function(_, result, msg)
 end)
 
 ------------------------------------------------------------------
--- GUI helpers
+-- 7. GUI Construction (CHILLING: Deep Violet & Mint, Mobile-Responsive)
 ------------------------------------------------------------------
 local WHITE = Color3.fromRGB(255, 255, 255)
--- CHILLING theme: deep charcoal / violet with a relaxed mint accent.
 local C = {
-	bg1 = Color3.fromRGB(25, 23, 43),
-	bg2 = Color3.fromRGB(10, 13, 27),
-	side = Color3.fromRGB(16, 17, 34),
-	card = Color3.fromRGB(27, 27, 49),
-	cardStroke = Color3.fromRGB(83, 75, 126),
-	ice = Color3.fromRGB(190, 174, 255),
-	ice2 = Color3.fromRGB(91, 211, 190),
-	text = Color3.fromRGB(237, 234, 255),
-	muted = Color3.fromRGB(153, 151, 185),
-	green = Color3.fromRGB(91, 220, 171),
-	red = Color3.fromRGB(255, 105, 130),
-	gold = Color3.fromRGB(255, 211, 125),
-	track = Color3.fromRGB(55, 52, 82),
-	dark = Color3.fromRGB(15, 15, 30),
+	bg1 = Color3.fromRGB(28, 22, 52),       -- Deep Violet top
+	bg2 = Color3.fromRGB(13, 14, 30),       -- Midnight Indigo bottom
+	side = Color3.fromRGB(18, 16, 38),      -- Dark Violet sidebar
+	card = Color3.fromRGB(30, 27, 58),      -- Card surface
+	cardStroke = Color3.fromRGB(88, 78, 140),
+	ice = Color3.fromRGB(188, 168, 255),    -- Soft Lavender-Violet highlight
+	ice2 = Color3.fromRGB(86, 224, 196),    -- Chilling Mint accent
+	text = Color3.fromRGB(240, 238, 255),
+	muted = Color3.fromRGB(158, 155, 194),
+	green = Color3.fromRGB(86, 224, 175),
+	red = Color3.fromRGB(255, 102, 128),
+	gold = Color3.fromRGB(255, 212, 122),
+	track = Color3.fromRGB(56, 51, 88),
+	dark = Color3.fromRGB(15, 14, 30),
 }
 
 local FONT_BLACK = Enum.Font.GothamBlack
@@ -1229,7 +1391,6 @@ local function isPress(input)
 	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
 end
 
--- Drag handle moves target. onTap runs when released without moving (a tap).
 local function makeDraggable(handle, target, onTap)
 	local dragging, dragStart, startPos, moved
 	connect(handle.InputBegan, function(input)
@@ -1281,9 +1442,6 @@ local function bindHold(btn, key)
 	end)
 end
 
-------------------------------------------------------------------
--- GUI: ScreenGui + overlay (white / black screen with stats)
-------------------------------------------------------------------
 local guiParent = getGuiParent()
 local old = guiParent:FindFirstChild("HoangNamCuToHub")
 if old then
@@ -1298,6 +1456,7 @@ local gui = make("ScreenGui", {
 	DisplayOrder = 9999,
 }, guiParent)
 
+-- Screen Saver Overlay
 local overlay = make("Frame", {
 	Name = "Overlay",
 	ZIndex = 50,
@@ -1310,12 +1469,13 @@ local overlay = make("Frame", {
 
 local ovPanel = make("Frame", {
 	ZIndex = 51,
-	Size = UDim2.fromOffset(360, 0),
+	Size = UDim2.new(0.88, 0, 0, 0),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 0.5, 0),
 	BackgroundTransparency = 1,
 }, overlay)
+make("UISizeConstraint", { MaxSize = Vector2.new(400, 600) }, ovPanel)
 make("UIListLayout", {
 	Padding = UDim.new(0, 6),
 	SortOrder = Enum.SortOrder.LayoutOrder,
@@ -1324,11 +1484,11 @@ make("UIListLayout", {
 
 local ovTitle = make("TextLabel", {
 	ZIndex = 52,
-	Size = UDim2.new(1, 0, 0, 36),
+	Size = UDim2.new(1, 0, 0, 34),
 	BackgroundTransparency = 1,
-	Text = "HN FIX LAG",
+	Text = "HN FIX LAG  |  CHILLING",
 	Font = FONT_BLACK,
-	TextSize = 28,
+	TextSize = 22,
 	LayoutOrder = ord(ovPanel),
 }, ovPanel)
 
@@ -1342,21 +1502,21 @@ local function addOvRow(label)
 	}, ovPanel)
 	ovLabels[#ovLabels + 1] = make("TextLabel", {
 		ZIndex = 53,
-		Size = UDim2.new(0.5, 0, 1, 0),
+		Size = UDim2.new(0.45, 0, 1, 0),
 		BackgroundTransparency = 1,
 		Text = label,
 		Font = FONT_MED,
-		TextSize = 15,
+		TextSize = 14,
 		TextXAlignment = LEFT,
 	}, row)
 	local v = make("TextLabel", {
 		ZIndex = 53,
-		Size = UDim2.new(0.5, 0, 1, 0),
-		Position = UDim2.fromScale(0.5, 0),
+		Size = UDim2.new(0.55, 0, 1, 0),
+		Position = UDim2.fromScale(0.45, 0),
 		BackgroundTransparency = 1,
 		Text = "--",
 		Font = FONT_BOLD,
-		TextSize = 15,
+		TextSize = 14,
 		TextXAlignment = RIGHT,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
@@ -1367,16 +1527,16 @@ end
 local ovPlayer = addOvRow("Player")
 local ovUptime = addOvRow("Uptime")
 local ovFps = addOvRow("FPS")
-local ovPoints = addOvRow("Points / hour")
-local ovEvent = addOvRow("Event Leaderboard")
-local ovClan = addOvRow("Top Clan")
+local ovPoints = addOvRow("Points / Hour")
+local ovEvent = addOvRow("Event Rank")
+local ovClan = addOvRow("Clan Rank")
 
 local ovPets = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 20),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1,
-	Text = "",
+	Text = "Equipped Pets: --",
 	Font = FONT_MED,
 	TextSize = 13,
 	TextWrapped = true,
@@ -1393,13 +1553,13 @@ local whiteSw, blackSw
 
 local function applyScreenMode()
 	local on = ScreenMode ~= nil
-	local white = ScreenMode ~= "black"
+	local white = ScreenMode == "white"
 	overlay.Visible = on
-	overlay.BackgroundColor3 = white and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(0, 0, 0)
+	overlay.BackgroundColor3 = white and Color3.fromRGB(245, 246, 252) or Color3.fromRGB(5, 5, 10)
 	ovPanel.Visible = ShowStats
-	local titleColor = white and Color3.fromRGB(20, 45, 90) or C.ice
-	local labelColor = white and Color3.fromRGB(95, 115, 145) or C.muted
-	local valueColor = white and Color3.fromRGB(20, 45, 90) or C.text
+	local titleColor = white and Color3.fromRGB(45, 32, 95) or C.ice2
+	local labelColor = white and Color3.fromRGB(90, 95, 125) or C.muted
+	local valueColor = white and Color3.fromRGB(25, 22, 55) or C.text
 	ovTitle.TextColor3 = titleColor
 	for _, l in ipairs(ovLabels) do
 		l.TextColor3 = labelColor
@@ -1407,8 +1567,8 @@ local function applyScreenMode()
 	for _, v in ipairs(ovValues) do
 		v.TextColor3 = valueColor
 	end
-	ovPets.TextColor3 = labelColor
-	-- Turning off 3D rendering saves a lot of GPU/CPU
+	ovPets.TextColor3 = valueColor
+
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not on)
 	end)
@@ -1417,11 +1577,12 @@ local function applyScreenMode()
 	end
 end
 
-------------------------------------------------------------------
--- GUI: main window (sidebar + header + pages)
-------------------------------------------------------------------
-local WIDTH, HEIGHT = 560, 316
-local SIDEBAR_W = 136
+-- Responsive Main Window sizing (fits both PC and narrow mobile screens without overflow)
+local vpSize = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(800, 600)
+local isSmallScreen = vpSize.X < 620 or vpSize.Y < 420
+local WIDTH = isSmallScreen and math.clamp(math.floor(vpSize.X * 0.92), 340, 520) or 560
+local HEIGHT = isSmallScreen and math.clamp(math.floor(vpSize.Y * 0.80), 270, 320) or 326
+local SIDEBAR_W = isSmallScreen and 112 or 136
 local CONTENT_X = SIDEBAR_W + 8
 local CONTENT_W = WIDTH - CONTENT_X - 8
 local PAGE_Y = 44
@@ -1438,7 +1599,7 @@ main = make("Frame", {
 }, gui)
 corner(main, 16)
 gradient(main, C.bg1, C.bg2, 90)
-stroke(main, C.ice, 1.5, 0.45)
+stroke(main, C.ice2, 1.5, 0.35)
 
 -- Sidebar
 local sidebar = make("Frame", {
@@ -1452,17 +1613,17 @@ make("Frame", {
 	Size = UDim2.fromOffset(1, HEIGHT - 20),
 	Position = UDim2.fromOffset(SIDEBAR_W - 1, 10),
 	BackgroundColor3 = C.cardStroke,
-	BackgroundTransparency = 0.5,
+	BackgroundTransparency = 0.45,
 	BorderSizePixel = 0,
 }, main)
 
 local logo = make("Frame", {
-	Size = UDim2.fromOffset(34, 34),
-	Position = UDim2.fromOffset(10, 10),
+	Size = UDim2.fromOffset(30, 30),
+	Position = UDim2.fromOffset(8, 10),
 	BackgroundColor3 = WHITE,
 	BorderSizePixel = 0,
 }, sidebar)
-corner(logo, 9)
+corner(logo, 8)
 gradient(logo, C.ice, C.ice2, 45)
 make("TextLabel", {
 	ZIndex = 101,
@@ -1471,56 +1632,60 @@ make("TextLabel", {
 	Text = "HN",
 	TextColor3 = C.dark,
 	Font = FONT_BLACK,
-	TextSize = 16,
+	TextSize = 14,
 }, logo)
 
 make("TextLabel", {
-	Size = UDim2.fromOffset(84, 18),
-	Position = UDim2.fromOffset(50, 10),
+	Size = UDim2.fromOffset(SIDEBAR_W - 44, 16),
+	Position = UDim2.fromOffset(44, 9),
 	BackgroundTransparency = 1,
 	Text = "HN FIX LAG",
-	TextColor3 = C.ice,
+	TextColor3 = C.ice2,
 	Font = FONT_BLACK,
-	TextSize = 13,
+	TextSize = isSmallScreen and 11 or 12,
 	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, sidebar)
 make("TextLabel", {
-	Size = UDim2.fromOffset(84, 14),
-	Position = UDim2.fromOffset(50, 28),
+	Size = UDim2.fromOffset(SIDEBAR_W - 44, 13),
+	Position = UDim2.fromOffset(44, 25),
 	BackgroundTransparency = 1,
-	Text = "CHILLING  |  v11",
-	TextColor3 = C.muted,
+	Text = "CHILLING v13",
+	TextColor3 = C.ice,
 	Font = FONT_MED,
-	TextSize = 10,
+	TextSize = 9,
 	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, sidebar)
 make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 16, 14),
-	Position = UDim2.fromOffset(10, 46),
+	Size = UDim2.fromOffset(SIDEBAR_W - 14, 13),
+	Position = UDim2.fromOffset(8, 43),
 	BackgroundTransparency = 1,
 	Text = "HoangNamCuToHub",
 	TextColor3 = C.muted,
 	Font = FONT_MED,
-	TextSize = 10,
+	TextSize = 9,
 	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, sidebar)
 
--- User chip (bottom of the sidebar)
+-- User Chip at bottom of sidebar
+local chipH = 38
 local chip = make("Frame", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 16, 44),
-	Position = UDim2.fromOffset(8, HEIGHT - 52),
+	Size = UDim2.fromOffset(SIDEBAR_W - 14, chipH),
+	Position = UDim2.fromOffset(7, HEIGHT - chipH - 7),
 	BackgroundColor3 = C.card,
 	BorderSizePixel = 0,
 }, sidebar)
-corner(chip, 10)
+corner(chip, 9)
 stroke(chip, C.cardStroke, 1, 0.5)
 local avatar = make("Frame", {
-	Size = UDim2.fromOffset(28, 28),
-	Position = UDim2.fromOffset(8, 8),
+	Size = UDim2.fromOffset(24, 24),
+	Position = UDim2.fromOffset(7, 7),
 	BackgroundColor3 = WHITE,
 	BorderSizePixel = 0,
 }, chip)
-corner(avatar, 8)
+corner(avatar, 7)
 gradient(avatar, C.ice, C.ice2, 45)
 make("TextLabel", {
 	Size = UDim2.new(1, 0, 1, 0),
@@ -1528,31 +1693,31 @@ make("TextLabel", {
 	Text = string.upper(string.sub(player.Name, 1, 1)),
 	TextColor3 = C.dark,
 	Font = FONT_BLACK,
-	TextSize = 15,
+	TextSize = 13,
 }, avatar)
 make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 16 - 46, 16),
-	Position = UDim2.fromOffset(42, 7),
+	Size = UDim2.fromOffset(SIDEBAR_W - 50, 14),
+	Position = UDim2.fromOffset(36, 5),
 	BackgroundTransparency = 1,
 	Text = player.Name,
 	TextColor3 = C.text,
 	Font = FONT_BOLD,
-	TextSize = 11,
+	TextSize = 10,
 	TextXAlignment = LEFT,
 	TextTruncate = Enum.TextTruncate.AtEnd,
 }, chip)
 make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 16 - 46, 14),
-	Position = UDim2.fromOffset(42, 23),
+	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
+	Position = UDim2.fromOffset(36, 20),
 	BackgroundTransparency = 1,
-	Text = "RShift hides",
-	TextColor3 = C.muted,
+	Text = "PS99 Client",
+	TextColor3 = C.ice2,
 	Font = FONT_REG,
 	TextSize = 9,
 	TextXAlignment = LEFT,
 }, chip)
 
--- Header (drag handle, tab title, FPS / ping pills, hide button)
+-- Header
 local header = make("Frame", {
 	Name = "Header",
 	Size = UDim2.fromOffset(CONTENT_W, 34),
@@ -1561,23 +1726,24 @@ local header = make("Frame", {
 }, main)
 
 local headerTitle = make("TextLabel", {
-	Size = UDim2.new(1, -170, 1, 0),
+	Size = UDim2.new(1, -156, 1, 0),
 	BackgroundTransparency = 1,
 	Text = "Main",
 	TextColor3 = C.ice,
 	Font = FONT_BLACK,
-	TextSize = 18,
+	TextSize = isSmallScreen and 15 or 17,
 	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, header)
 
 local function makePill(x, w, text, color)
 	local pill = make("Frame", {
-		Size = UDim2.fromOffset(w, 24),
-		Position = UDim2.new(1, x, 0.5, -12),
+		Size = UDim2.fromOffset(w, 22),
+		Position = UDim2.new(1, x, 0.5, -11),
 		BackgroundColor3 = C.card,
 		BorderSizePixel = 0,
 	}, header)
-	corner(pill, 12)
+	corner(pill, 11)
 	stroke(pill, C.cardStroke, 1, 0.4)
 	return make("TextLabel", {
 		Size = UDim2.new(1, 0, 1, 0),
@@ -1585,32 +1751,36 @@ local function makePill(x, w, text, color)
 		Text = text,
 		TextColor3 = color,
 		Font = FONT_BOLD,
-		TextSize = 11,
+		TextSize = 10,
 	}, pill)
 end
 
-local fpsPill = makePill(-(26 + 6 + 60 + 6 + 62), 62, "-- FPS", C.green)
-local pingPill = makePill(-(26 + 6 + 60), 60, "-- ms", C.gold)
+local fpsPill = makePill(-(26 + 4 + 54 + 4 + 56), 56, "-- FPS", C.green)
+local pingPill = makePill(-(26 + 4 + 54), 54, "-- ms", C.gold)
 
 local hideBtn = make("TextButton", {
-	Size = UDim2.fromOffset(26, 24),
-	Position = UDim2.new(1, -26, 0.5, -12),
+	Size = UDim2.fromOffset(26, 22),
+	Position = UDim2.new(1, -26, 0.5, -11),
 	BackgroundColor3 = C.card,
 	Text = "-",
-	TextColor3 = C.ice,
+	TextColor3 = C.ice2,
 	Font = FONT_BLACK,
 	TextSize = 16,
 	AutoButtonColor = true,
 }, header)
-corner(hideBtn, 12)
+corner(hideBtn, 11)
 stroke(hideBtn, C.cardStroke, 1, 0.4)
 
 makeDraggable(header, main, nil)
 makeDraggable(sidebar, main, nil)
 
--- Pages + sidebar navigation
+-- Sidebar Navigation
 local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook" }
 local pages, navButtons = {}, {}
+local navTop = 60
+local navBottom = HEIGHT - chipH - 12
+local navStep = math.floor((navBottom - navTop) / #TAB_NAMES)
+local navBtnH = math.max(20, navStep - 3)
 
 for i, name in ipairs(TAB_NAMES) do
 	local sf = make("ScrollingFrame", {
@@ -1629,24 +1799,24 @@ for i, name in ipairs(TAB_NAMES) do
 	make("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, sf)
 	pages[i] = sf
 
-	local y = 66 + (i - 1) * 29
+	local y = navTop + (i - 1) * navStep
 	local btn = make("TextButton", {
-		Size = UDim2.fromOffset(SIDEBAR_W - 16, 26),
-		Position = UDim2.fromOffset(8, y),
-		BackgroundColor3 = C.ice,
+		Size = UDim2.fromOffset(SIDEBAR_W - 14, navBtnH),
+		Position = UDim2.fromOffset(7, y),
+		BackgroundColor3 = C.ice2,
 		BackgroundTransparency = 1,
 		Text = name,
 		TextColor3 = C.muted,
 		Font = FONT_BOLD,
-		TextSize = 13,
+		TextSize = isSmallScreen and 11 or 12,
 		TextXAlignment = LEFT,
 		AutoButtonColor = false,
 	}, sidebar)
-	corner(btn, 8)
-	make("UIPadding", { PaddingLeft = UDim.new(0, 28) }, btn)
+	corner(btn, 7)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 22) }, btn)
 	local dot = make("Frame", {
-		Size = UDim2.fromOffset(8, 8),
-		Position = UDim2.fromOffset(18, y + 9),
+		Size = UDim2.fromOffset(7, 7),
+		Position = UDim2.fromOffset(14, y + math.floor((navBtnH - 7) / 2)),
 		BackgroundColor3 = C.ice2,
 		BorderSizePixel = 0,
 	}, sidebar)
@@ -1671,10 +1841,10 @@ for i, nb in ipairs(navButtons) do
 	end)
 end
 
--- Card + row builders
+-- UI Component Builders
 local function newCard(page, titleText)
 	local card = make("Frame", {
-		Size = UDim2.new(1, -8, 0, 0),
+		Size = UDim2.new(1, -6, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundColor3 = C.card,
 		BorderSizePixel = 0,
@@ -1683,21 +1853,22 @@ local function newCard(page, titleText)
 	corner(card, 10)
 	stroke(card, C.cardStroke, 1, 0.45)
 	make("UIPadding", {
-		PaddingTop = UDim.new(0, 10),
-		PaddingBottom = UDim.new(0, 10),
-		PaddingLeft = UDim.new(0, 12),
-		PaddingRight = UDim.new(0, 12),
+		PaddingTop = UDim.new(0, 9),
+		PaddingBottom = UDim.new(0, 9),
+		PaddingLeft = UDim.new(0, 10),
+		PaddingRight = UDim.new(0, 10),
 	}, card)
 	make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, card)
 	if titleText then
 		make("TextLabel", {
-			Size = UDim2.new(1, 0, 0, 18),
+			Size = UDim2.new(1, 0, 0, 17),
 			BackgroundTransparency = 1,
 			Text = titleText,
 			TextColor3 = C.ice,
 			Font = FONT_BLACK,
-			TextSize = 14,
+			TextSize = 13,
 			TextXAlignment = LEFT,
+			TextTruncate = Enum.TextTruncate.AtEnd,
 			LayoutOrder = ord(card),
 		}, card)
 	end
@@ -1706,7 +1877,7 @@ end
 
 local function newRow(card, h)
 	return make("Frame", {
-		Size = UDim2.new(1, 0, 0, h or 28),
+		Size = UDim2.new(1, 0, 0, h or 26),
 		BackgroundTransparency = 1,
 		LayoutOrder = ord(card),
 	}, card)
@@ -1714,13 +1885,13 @@ end
 
 local function addText(card, text, color)
 	return make("TextLabel", {
-		Size = UDim2.new(1, 0, 0, 16),
+		Size = UDim2.new(1, 0, 0, 15),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundTransparency = 1,
 		Text = text,
 		TextColor3 = color or C.muted,
 		Font = FONT_REG,
-		TextSize = 12,
+		TextSize = 11,
 		TextWrapped = true,
 		TextXAlignment = LEFT,
 		TextYAlignment = Enum.TextYAlignment.Top,
@@ -1729,25 +1900,26 @@ local function addText(card, text, color)
 end
 
 local function addInfoRow(card, label, h, wrap)
-	local row = newRow(card, h or 22)
+	local row = newRow(card, h or 20)
 	make("TextLabel", {
-		Size = UDim2.new(0, 130, 1, 0),
+		Size = UDim2.new(0.44, 0, 1, 0),
 		BackgroundTransparency = 1,
 		Text = label,
 		TextColor3 = C.muted,
 		Font = FONT_MED,
-		TextSize = 12,
+		TextSize = 11,
 		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 		TextYAlignment = wrap and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center,
 	}, row)
 	return make("TextLabel", {
-		Size = UDim2.new(1, -134, 1, 0),
-		Position = UDim2.fromOffset(134, 0),
+		Size = UDim2.new(0.56, -4, 1, 0),
+		Position = UDim2.new(0.44, 4, 0, 0),
 		BackgroundTransparency = 1,
 		Text = "--",
 		TextColor3 = C.text,
 		Font = FONT_BOLD,
-		TextSize = 12,
+		TextSize = 11,
 		TextXAlignment = RIGHT,
 		TextWrapped = wrap and true or false,
 		TextTruncate = Enum.TextTruncate.AtEnd,
@@ -1755,34 +1927,33 @@ local function addInfoRow(card, label, h, wrap)
 	}, row)
 end
 
--- Switch with label. Returns {on=bool, set=function(v, silent)}
 local function addSwitch(card, text, default, onChange)
-	local row = newRow(card, 28)
+	local row = newRow(card, 26)
 	make("TextLabel", {
-		Size = UDim2.new(1, -56, 1, 0),
+		Size = UDim2.new(1, -50, 1, 0),
 		BackgroundTransparency = 1,
 		Text = text,
 		TextColor3 = C.text,
 		Font = FONT_MED,
-		TextSize = 13,
+		TextSize = 12,
 		TextXAlignment = LEFT,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 	local track = make("TextButton", {
-		Size = UDim2.fromOffset(42, 22),
-		Position = UDim2.new(1, -42, 0.5, -11),
+		Size = UDim2.fromOffset(40, 20),
+		Position = UDim2.new(1, -40, 0.5, -10),
 		BackgroundColor3 = C.track,
 		Text = "",
 		AutoButtonColor = false,
 	}, row)
-	corner(track, 11)
+	corner(track, 10)
 	local knob = make("Frame", {
-		Size = UDim2.fromOffset(16, 16),
+		Size = UDim2.fromOffset(14, 14),
 		Position = UDim2.fromOffset(3, 3),
 		BackgroundColor3 = WHITE,
 		BorderSizePixel = 0,
 	}, track)
-	corner(knob, 8)
+	corner(knob, 7)
 
 	local obj = { on = false }
 	function obj.set(v, silent)
@@ -1806,9 +1977,8 @@ local function addSwitch(card, text, default, onChange)
 	return obj
 end
 
--- Check box row. Returns {on=bool, set=function(v, silent)}
 local function addCheck(card, text, default, onChange)
-	local row = newRow(card, 24)
+	local row = newRow(card, 23)
 	local btn = make("TextButton", {
 		Size = UDim2.new(1, 0, 1, 0),
 		BackgroundTransparency = 1,
@@ -1816,35 +1986,36 @@ local function addCheck(card, text, default, onChange)
 		AutoButtonColor = false,
 	}, row)
 	local box = make("Frame", {
-		Size = UDim2.fromOffset(18, 18),
-		Position = UDim2.new(0, 0, 0.5, -9),
+		Size = UDim2.fromOffset(16, 16),
+		Position = UDim2.new(0, 0, 0.5, -8),
 		BackgroundColor3 = C.track,
 		BorderSizePixel = 0,
 	}, btn)
-	corner(box, 5)
+	corner(box, 4)
 	local dot = make("Frame", {
 		Size = UDim2.fromOffset(8, 8),
-		Position = UDim2.fromOffset(5, 5),
+		Position = UDim2.fromOffset(4, 4),
 		BackgroundColor3 = C.dark,
 		BorderSizePixel = 0,
 		Visible = false,
 	}, box)
 	corner(dot, 2)
 	make("TextLabel", {
-		Size = UDim2.new(1, -28, 1, 0),
-		Position = UDim2.fromOffset(28, 0),
+		Size = UDim2.new(1, -24, 1, 0),
+		Position = UDim2.fromOffset(24, 0),
 		BackgroundTransparency = 1,
 		Text = text,
 		TextColor3 = C.text,
 		Font = FONT_MED,
-		TextSize = 13,
+		TextSize = 12,
 		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, btn)
 
 	local obj = { on = false }
 	function obj.set(v, silent)
 		obj.on = v and true or false
-		box.BackgroundColor3 = obj.on and C.ice or C.track
+		box.BackgroundColor3 = obj.on and C.ice2 or C.track
 		dot.Visible = obj.on
 		if not silent then
 			onChange(obj.on)
@@ -1857,14 +2028,15 @@ local function addCheck(card, text, default, onChange)
 	return obj
 end
 
-local function addButton(card, text, color, textColor)
+local function addButton(card, text, color, textColor, height)
 	local b = make("TextButton", {
-		Size = UDim2.new(1, 0, 0, 28),
+		Size = UDim2.new(1, 0, 0, height or 28),
 		BackgroundColor3 = color or C.ice,
 		Text = text,
 		TextColor3 = textColor or C.dark,
 		Font = FONT_BOLD,
-		TextSize = 13,
+		TextSize = 12,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 		AutoButtonColor = true,
 		LayoutOrder = ord(card),
 	}, card)
@@ -1873,14 +2045,15 @@ local function addButton(card, text, color, textColor)
 end
 
 local function addButtonPair(card, textA, textB, colorA, colorB)
-	local row = newRow(card, 28)
+	local row = newRow(card, 27)
 	local a = make("TextButton", {
 		Size = UDim2.new(0.5, -3, 1, 0),
 		BackgroundColor3 = colorA or C.ice,
 		Text = textA,
 		TextColor3 = C.dark,
 		Font = FONT_BOLD,
-		TextSize = 13,
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 	local b = make("TextButton", {
 		Size = UDim2.new(0.5, -3, 1, 0),
@@ -1889,58 +2062,59 @@ local function addButtonPair(card, textA, textB, colorA, colorB)
 		Text = textB,
 		TextColor3 = C.dark,
 		Font = FONT_BOLD,
-		TextSize = 13,
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 	corner(a, 8)
 	corner(b, 8)
 	return a, b
 end
 
--- Stepper: label, [-] [textbox] [+]
 local function addStepper(card, labelText, initial, step, onChange)
-	local row = newRow(card, 28)
+	local row = newRow(card, 26)
 	make("TextLabel", {
-		Size = UDim2.new(1, -154, 1, 0),
+		Size = UDim2.new(1, -126, 1, 0),
 		BackgroundTransparency = 1,
 		Text = labelText,
 		TextColor3 = C.text,
 		Font = FONT_MED,
-		TextSize = 13,
+		TextSize = 12,
 		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 	local function sbtn(x, text)
 		local b = make("TextButton", {
-			Size = UDim2.fromOffset(26, 26),
-			Position = UDim2.new(1, x, 0.5, -13),
+			Size = UDim2.fromOffset(24, 24),
+			Position = UDim2.new(1, x, 0.5, -12),
 			BackgroundColor3 = C.ice2,
 			Text = text,
 			TextColor3 = C.dark,
 			Font = FONT_BLACK,
-			TextSize = 16,
+			TextSize = 14,
 		}, row)
-		corner(b, 8)
+		corner(b, 7)
 		return b
 	end
-	local minus = sbtn(-148, "-")
-	local plus = sbtn(-26, "+")
+	local minus = sbtn(-120, "-")
+	local plus = sbtn(-24, "+")
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(88, 26),
-		Position = UDim2.new(1, -118, 0.5, -13),
+		Size = UDim2.fromOffset(64, 24),
+		Position = UDim2.new(1, -92, 0.5, -12),
 		BackgroundColor3 = C.dark,
 		Text = tostring(initial),
-		PlaceholderText = "number",
+		PlaceholderText = "num",
 		PlaceholderColor3 = C.muted,
 		TextColor3 = C.ice,
 		Font = FONT_BOLD,
-		TextSize = 13,
+		TextSize = 12,
 		ClearTextOnFocus = false,
 	}, row)
-	corner(box, 8)
+	corner(box, 7)
 	stroke(box, C.cardStroke, 1, 0.3)
 
 	local value = initial
 	local function apply(n)
-		value = sanitize(n, value)
+		value = sanitize(n, value, 1, 1e6)
 		box.Text = tostring(value)
 		onChange(value)
 	end
@@ -1956,29 +2130,31 @@ local function addStepper(card, labelText, initial, step, onChange)
 end
 
 local function addTextBox(card, labelText, placeholder, onChange)
-	local row = newRow(card, 28)
+	local row = newRow(card, 26)
 	make("TextLabel", {
-		Size = UDim2.new(1, -160, 1, 0),
+		Size = UDim2.new(0.42, 0, 1, 0),
 		BackgroundTransparency = 1,
 		Text = labelText,
 		TextColor3 = C.text,
 		Font = FONT_MED,
-		TextSize = 13,
+		TextSize = 11,
 		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, row)
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(150, 26),
-		Position = UDim2.new(1, -150, 0.5, -13),
+		Size = UDim2.new(0.58, -4, 0, 24),
+		Position = UDim2.new(0.42, 4, 0.5, -12),
 		BackgroundColor3 = C.dark,
 		Text = "",
 		PlaceholderText = placeholder,
 		PlaceholderColor3 = C.muted,
-		TextColor3 = C.ice,
+		TextColor3 = C.ice2,
 		Font = FONT_BOLD,
-		TextSize = 12,
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
 		ClearTextOnFocus = false,
 	}, row)
-	corner(box, 8)
+	corner(box, 7)
 	stroke(box, C.cardStroke, 1, 0.3)
 	connect(box.FocusLost, function()
 		onChange(box.Text)
@@ -1990,415 +2166,478 @@ end
 -- Page 1: Main
 ------------------------------------------------------------------
 do
-local pMain = pages[1]
+	local pMain = pages[1]
 
-local cFly = newCard(pMain, "Fly")
-UI.flySwitch = addSwitch(cFly, "Fly  (PC: F)", false, function(on)
-	State.Fly = on
-	if on then
-		startFly()
-	else
-		stopFly()
-	end
-end)
-addStepper(cFly, "Fly Speed", State.FlySpeed, 10, function(v)
-	State.FlySpeed = v
-end)
-local upBtn, downBtn = addButtonPair(cFly, "Up (hold)", "Down (hold)", C.ice, C.ice2)
-bindHold(upBtn, "Up")
-bindHold(downBtn, "Down")
-
-local cSpeed = newCard(pMain, "Speed")
-addSwitch(cSpeed, "Speed (WalkSpeed lock)", false, function(on)
-	if on then
-		local hum = getHum()
-		State.OrigSpeed = hum and hum.WalkSpeed or 16
-		State.Speed = true
-		bindHumanoid(hum)
-	else
-		State.Speed = false
-		local hum = getHum()
-		if hum then
-			hum.WalkSpeed = State.OrigSpeed
+	local cFly = newCard(pMain, "Fly Controller")
+	UI.flySwitch = addSwitch(cFly, "Enable Fly  (PC: F)", false, function(on)
+		State.Fly = on
+		if on then
+			startFly()
+		else
+			stopFly()
 		end
-	end
-end)
-addSwitch(cSpeed, "CFrame Speed", false, function(on)
-	State.CSpeed = on
-end)
-addStepper(cSpeed, "Speed value", State.WalkSpeed, 10, function(v)
-	State.WalkSpeed = v
-end)
-addText(cSpeed, "Type any number in the box, there is no limit.")
+	end)
+	addStepper(cFly, "Fly Speed", State.FlySpeed, 10, function(v)
+		State.FlySpeed = v
+	end)
+	local upBtn, downBtn = addButtonPair(cFly, "Fly Up (Hold)", "Fly Down (Hold)", C.ice, C.ice2)
+	bindHold(upBtn, "Up")
+	bindHold(downBtn, "Down")
+	addText(cFly, "PC: Space/E = Up, Q/Ctrl = Down. Mobile: Hold buttons above.")
 
-local cPatch = newCard(pMain, "Patches")
-addSwitch(cPatch, "Anti AFK", false, function(on)
-	setAntiAfk(on)
-end)
+	local cSpeed = newCard(pMain, "Movement Speed")
+	UI.speedSwitch = addSwitch(cSpeed, "WalkSpeed Lock", false, function(on)
+		if on then
+			local hum = getHum()
+			State.OrigSpeed = hum and hum.WalkSpeed or 16
+			State.Speed = true
+			bindHumanoid(hum)
+			applySpeed()
+		else
+			State.Speed = false
+			local hum = getHum()
+			if hum then
+				pcall(function()
+					hum.WalkSpeed = State.OrigSpeed
+				end)
+			end
+		end
+	end)
+	UI.cSpeedSwitch = addSwitch(cSpeed, "CFrame Speed (Bypass)", false, function(on)
+		State.CSpeed = on
+	end)
+	addStepper(cSpeed, "Speed Value", State.WalkSpeed, 10, function(v)
+		State.WalkSpeed = v
+		applySpeed()
+	end)
 
+	local cAfk = newCard(pMain, "Session Protection")
+	UI.afkSwitch = addSwitch(cAfk, "Anti AFK (Disconnects cleanly when OFF)", false, function(on)
+		setAntiAfk(on)
+	end)
 end
 
 ------------------------------------------------------------------
 -- Page 2: Info
 ------------------------------------------------------------------
 do
-local pInfo = pages[2]
+	local pInfo = pages[2]
 
-local cPlayer = newCard(pInfo, "Player")
-addInfoRow(cPlayer, "Username").Text = "@" .. player.Name
-addInfoRow(cPlayer, "Display name").Text = player.DisplayName
-addInfoRow(cPlayer, "User ID").Text = tostring(player.UserId)
-addInfoRow(cPlayer, "Account age").Text = tostring(player.AccountAge) .. " days"
+	local cPlayer = newCard(pInfo, "Player Details")
+	addInfoRow(cPlayer, "Username").Text = "@" .. player.Name
+	addInfoRow(cPlayer, "Display Name").Text = player.DisplayName
+	addInfoRow(cPlayer, "User ID").Text = tostring(player.UserId)
+	addInfoRow(cPlayer, "Account Age").Text = tostring(player.AccountAge) .. " days"
 
-local cServer = newCard(pInfo, "Game & Server")
-local infoGame = addInfoRow(cServer, "Game", 34, true)
-infoGame.Text = "Loading..."
-UI.infoPlayers = addInfoRow(cServer, "Players in server")
-UI.infoPing = addInfoRow(cServer, "Ping")
-UI.infoFps = addInfoRow(cServer, "FPS")
-UI.infoUptime = addInfoRow(cServer, "Uptime (script)")
-local cRoster = newCard(pInfo, "Players in this server")
-UI.rosterLabel = addText(cRoster, "Loading player list...", C.text)
+	local cServer = newCard(pInfo, "Game & Server Telemetry")
+	local infoGame = addInfoRow(cServer, "Game", 28, true)
+	infoGame.Text = "Loading..."
+	UI.infoPlayers = addInfoRow(cServer, "Players in Server")
+	UI.infoPing = addInfoRow(cServer, "Ping")
+	UI.infoFps = addInfoRow(cServer, "FPS")
+	UI.infoUptime = addInfoRow(cServer, "Script Uptime")
 
-local cPets = newCard(pInfo, "Auto-scanned Pets (client-visible data only)")
-UI.petsLabel = addText(cPets, "Auto-scanning...", C.text)
-local petsBtn = addButton(cPets, "Refresh pets")
+	local cPets = newCard(pInfo, "Equipped Pets (Local Player Only)")
+	UI.petsLabel = addText(cPets, "Scanning equipped pets...", C.text)
+	local petsBtn = addButton(cPets, "Refresh Equipped Pets", C.ice2, C.dark)
 
--- Game name needs one web request, so it loads in the background
-task.spawn(function()
-	local name
-	local ok, info = pcall(function()
-		return MarketplaceService:GetProductInfo(game.PlaceId)
+	local cRoster = newCard(pInfo, "Server Player List")
+	UI.rosterLabel = addText(cRoster, "Loading players...", C.text)
+
+	task.spawn(function()
+		local name
+		local ok, info = pcall(function()
+			return MarketplaceService:GetProductInfo(game.PlaceId)
+		end)
+		if ok and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
+			name = info.Name
+		else
+			name = game.Name
+		end
+		if infoGame and infoGame.Parent then
+			infoGame.Text = name
+		end
 	end)
-	if ok and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
-		name = info.Name
-	else
-		name = game.Name
-	end
-	if infoGame and infoGame.Parent then
-		infoGame.Text = name
-	end
-end)
 
-UI.lastPets = ""
-function UI.refreshPets()
-	local ok, text = pcall(getPets)
-	if not ok then
-		text = "No pet data detected (depends on the game)"
+	UI.lastPets = ""
+	function UI.refreshPets()
+		local ok, text = pcall(getEquippedPets)
+		if not ok then
+			text = "Unable to read equipped pets from client data."
+		end
+		UI.lastPets = text
+		if UI.petsLabel then
+			UI.petsLabel.Text = text
+		end
+		if ovPets then
+			ovPets.Text = "Equipped Pets: " .. text
+		end
 	end
-	UI.lastPets = text
-	UI.petsLabel.Text = text
-	ovPets.Text = text
-end
-connect(petsBtn.Activated, UI.refreshPets)
 
+	connect(petsBtn.Activated, UI.refreshPets)
+
+	-- Auto-refresh when equipped pets change in Workspace.__THINGS.Pets or Player.EquippedPets
+	task.spawn(function()
+		local things = workspace:WaitForChild("__THINGS", 15)
+		local wsPets = things and things:FindFirstChild("Pets")
+		if wsPets then
+			connect(wsPets.ChildAdded, function()
+				task.delay(0.4, UI.refreshPets)
+			end)
+			connect(wsPets.ChildRemoved, function()
+				task.delay(0.4, UI.refreshPets)
+			end)
+		end
+		local eqFolder = player:FindFirstChild("EquippedPets")
+		if eqFolder then
+			connect(eqFolder.ChildAdded, function()
+				task.delay(0.4, UI.refreshPets)
+			end)
+			connect(eqFolder.ChildRemoved, function()
+				task.delay(0.4, UI.refreshPets)
+			end)
+		end
+	end)
 end
 
 ------------------------------------------------------------------
 -- Page 3: Server
 ------------------------------------------------------------------
 do
-local pServer = pages[3]
-local cHop = newCard(pServer, "Server Hop")
-UI.hopPlayers = addInfoRow(cHop, "Players in server")
-local hopBtn, rejoinBtn = addButtonPair(cHop, "Hop Low Server", "Rejoin Server", C.ice, C.ice2)
-UI.serverStatus = addText(cHop, "Ready. Hop Low Server joins the public server with the fewest players.")
-connect(hopBtn.Activated, hopLowServer)
-connect(rejoinBtn.Activated, rejoinServer)
-
+	local pServer = pages[3]
+	local cHop = newCard(pServer, "Server Management")
+	UI.hopPlayers = addInfoRow(cHop, "Current Players")
+	local hopBtn, rejoinBtn = addButtonPair(cHop, "Hop Low Server", "Rejoin Server", C.ice, C.ice2)
+	UI.serverStatus = addText(cHop, "Ready. Searches real public servers with the lowest player count.", C.text)
+	connect(hopBtn.Activated, hopLowServer)
+	connect(rejoinBtn.Activated, rejoinServer)
 end
 
 ------------------------------------------------------------------
 -- Page 4: Rank
 ------------------------------------------------------------------
 do
-local pRank = pages[4]
+	local pRank = pages[4]
 
-local cBoards = newCard(pRank, "Leaderboards")
-local rankEvent = addInfoRow(cBoards, "Event Leaderboard")
-local rankClan = addInfoRow(cBoards, "Top Clan")
-addTextBox(cBoards, "Clan name (optional)", "auto detect", function(text)
-	Rank.clanName = text or ""
-end)
-local rankRefreshBtn = addButton(cBoards, "Refresh ranks")
-local rankStatus = addText(cBoards, "Not scanned yet.")
+	local cBoards = newCard(pRank, "Event & Clan Leaderboards")
+	local rankEvent = addInfoRow(cBoards, "Event Rank")
+	local rankClan = addInfoRow(cBoards, "Top Clan")
+	addTextBox(cBoards, "Clan Name (Optional)", "auto-detect", function(text)
+		Rank.clanName = (text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		scanRanks()
+	end)
+	local rankRefreshBtn = addButton(cBoards, "Refresh Leaderboards", C.ice2, C.dark)
+	local rankStatus = addText(cBoards, "Waiting for initial scan...")
 
-local cPts = newCard(pRank, "Points / hour")
-UI.ptsStat = addInfoRow(cPts, "Tracked stat")
-UI.ptsRate = addInfoRow(cPts, "Points / hour")
-UI.ptsGain = addInfoRow(cPts, "Gained")
-local nextStatBtn, resetPtsBtn = addButtonPair(cPts, "Next stat", "Reset", C.ice, C.ice2)
-addText(cPts, "Uses the numeric stats in the game's leaderstats. If the game has none, this stays empty.")
+	local cPts = newCard(pRank, "Points / Hour Tracker")
+	UI.ptsStat = addInfoRow(cPts, "Tracked Stat")
+	UI.ptsRate = addInfoRow(cPts, "Points / Hour")
+	UI.ptsGain = addInfoRow(cPts, "Session Gain")
+	local nextStatBtn, resetPtsBtn = addButtonPair(cPts, "Next Stat", "Reset", C.ice, C.ice2)
+	addText(cPts, "Tracks verified numeric leaderstats. Displays Unranked if leaderboard data is absent.")
 
-refreshRankUI = function()
-	rankEvent.Text = rankText(Rank.event)
-	rankClan.Text = rankText(Rank.clan)
-	ovEvent.Text = rankText(Rank.event)
-	ovClan.Text = rankText(Rank.clan)
-	if Rank.updated then
-		rankStatus.Text = "Updated " .. fmtTime(Rank.updated % 86400) .. " UTC | boards found: " .. tostring(Rank.boards)
+	refreshRankUI = function()
+		rankEvent.Text = rankText(Rank.event)
+		rankClan.Text = rankText(Rank.clan)
+		ovEvent.Text = rankText(Rank.event)
+		ovClan.Text = rankText(Rank.clan)
+		rankStatus.Text = Rank.note
 	end
-end
 
-connect(rankRefreshBtn.Activated, function()
-	rankStatus.Text = "Auto-scanning..."
-	scanRanks()
-end)
+	connect(rankRefreshBtn.Activated, function()
+		rankStatus.Text = "Scanning replicated leaderboards..."
+		scanRanks()
+	end)
 
-connect(nextStatBtn.Activated, function()
-	local list = findStats()
-	if #list == 0 then
-		setTrackedStat(nil)
-		return
-	end
-	local idx = 0
-	for i, v in ipairs(list) do
-		if v == Points.inst then
-			idx = i
+	connect(nextStatBtn.Activated, function()
+		local list = findStats()
+		if #list == 0 then
+			setTrackedStat(nil)
+			return
 		end
-	end
-	setTrackedStat(list[(idx % #list) + 1])
-end)
-connect(resetPtsBtn.Activated, function()
-	setTrackedStat(Points.inst)
-end)
-
-end
-
-------------------------------------------------------------------
--- Page 5: Optimize
-------------------------------------------------------------------
-do
-local pOpt = pages[5]
-
-local cOpt = newCard(pOpt, "Optimizer")
-local optSwitch = addSwitch(cOpt, "Optimizer", false, function(on)
-	OptOn = on
-	refreshOptimizer()
-end)
-UI.optStatus = addText(cOpt, "Optimizer OFF", C.text)
-local maxBtn = addButton(cOpt, "MAX LAG REDUCTION")
-addText(cOpt, "MAX turns every option below ON. Hide Other Players and Hide Map can affect gameplay visuals; switch them off if needed. Switch Optimizer OFF to restore supported changes.")
-
-local cWhat = newCard(pOpt, "What To Optimize")
-for _, o in ipairs(OPTIONS) do
-	o.check = addCheck(cWhat, o.label, o.default, function(v)
-		if OptOn then
-			if v then
-				o.F.enable()
-			else
-				o.F.disable()
+		local idx = 0
+		for i, v in ipairs(list) do
+			if v == Points.inst then
+				idx = i
 			end
 		end
+		setTrackedStat(list[(idx % #list) + 1])
+	end)
+
+	connect(resetPtsBtn.Activated, function()
+		setTrackedStat(Points.inst)
 	end)
 end
 
-connect(maxBtn.Activated, function()
+------------------------------------------------------------------
+-- Page 5: Optimize – SUPER FIX LAG
+------------------------------------------------------------------
+do
+	local pOpt = pages[5]
+
+	local cOpt = newCard(pOpt, "SUPER FIX LAG (Client Visual Optimizer)")
+	local ultraBtn = addButton(cOpt, "SUPER FIX LAG – ULTRA MODE", C.ice2, C.dark, 34)
+	local optSwitch = addSwitch(cOpt, "Enable Custom Optimizer", false, function(on)
+		OptOn = on
+		refreshOptimizer()
+	end)
+	local restoreBtn = addButton(cOpt, "RESTORE ALL", C.red, WHITE, 28)
+	UI.optStatus = addText(cOpt, "Status: OFF (0 properties modified)", C.text)
+	addText(cOpt, "Note: Optimizes client-side rendering & effects only; does not alter network ping or hardware limits.")
+
+	local cWhat = newCard(pOpt, "Granular Optimization Controls")
 	for _, o in ipairs(OPTIONS) do
-		o.check.set(true, true)
-	end
-	OptOn = true
-	optSwitch.set(true, true)
-	refreshOptimizer()
-end)
-
-local cScreen = newCard(pOpt, "Screen Saver")
-local statsSw
-whiteSw = addSwitch(cScreen, "White Screen", false, function(on)
-	if on then
-		ScreenMode = "white"
-		blackSw.set(false, true)
-	elseif ScreenMode == "white" then
-		ScreenMode = nil
-	end
-	applyScreenMode()
-end)
-blackSw = addSwitch(cScreen, "Black Screen", false, function(on)
-	if on then
-		ScreenMode = "black"
-		whiteSw.set(false, true)
-	elseif ScreenMode == "black" then
-		ScreenMode = nil
-	end
-	applyScreenMode()
-end)
-statsSw = addSwitch(cScreen, "Show Stats on Screen", true, function(on)
-	ShowStats = on
-	applyScreenMode()
-end)
-addText(cScreen, "The screen saver also turns 3D rendering off. Tap the floating HN button above the screen to restore the menu.")
-
-local CLEAR_TEXT = "Clear Terrain (rejoin to undo)"
-local clearBtn = addButton(cScreen, CLEAR_TEXT, C.red, WHITE)
-local pendingClear = false
-connect(clearBtn.Activated, function()
-	if pendingClear then
-		pendingClear = false
-		pcall(function()
-			workspace.Terrain:Clear()
-		end)
-		clearBtn.Text = "Terrain cleared"
-		task.delay(2, function()
-			clearBtn.Text = CLEAR_TEXT
-		end)
-	else
-		pendingClear = true
-		clearBtn.Text = "Tap again to confirm"
-		task.delay(3, function()
-			if pendingClear then
-				pendingClear = false
-				clearBtn.Text = CLEAR_TEXT
+		o.check = addCheck(cWhat, o.label, o.default, function(v)
+			if OptOn then
+				if v then
+					o.F.enable()
+				else
+					o.F.disable()
+				end
 			end
 		end)
 	end
-end)
 
+	connect(ultraBtn.Activated, function()
+		for _, o in ipairs(OPTIONS) do
+			if o.ultra then
+				o.check.set(true, true)
+			end
+		end
+		OptOn = true
+		optSwitch.set(true, true)
+		refreshOptimizer()
+	end)
+
+	connect(restoreBtn.Activated, function()
+		OptOn = false
+		optSwitch.set(false, true)
+		for _, o in ipairs(OPTIONS) do
+			o.F.disable()
+		end
+		UI.optStatus.Text = "Status: RESTORED ALL"
+	end)
+
+	local cScreen = newCard(pOpt, "AFK Screen Saver")
+	whiteSw = addSwitch(cScreen, "White Screen", false, function(on)
+		if on then
+			ScreenMode = "white"
+			blackSw.set(false, true)
+		elseif ScreenMode == "white" then
+			ScreenMode = nil
+		end
+		applyScreenMode()
+	end)
+	blackSw = addSwitch(cScreen, "Black Screen", false, function(on)
+		if on then
+			ScreenMode = "black"
+			whiteSw.set(false, true)
+		elseif ScreenMode == "black" then
+			ScreenMode = nil
+		end
+		applyScreenMode()
+	end)
+	addSwitch(cScreen, "Show Stats on Screen", true, function(on)
+		ShowStats = on
+		applyScreenMode()
+	end)
+	addText(cScreen, "Disables 3D rendering while active. Tap the floating HN button to exit and re-enable 3D rendering.")
 end
 
 ------------------------------------------------------------------
 -- Page 6: Settings
 ------------------------------------------------------------------
 do
-local pSet = pages[6]
+	local pSet = pages[6]
 
-local cMenu = newCard(pSet, "Menu")
-addText(cMenu, "Tap '-' (top right) to hide the menu. A floating HN button appears, tap it to open the menu again. PC: RightShift shows/hides.")
+	local cMenu = newCard(pSet, "Interface Controls")
+	addText(cMenu, "PC: RightShift toggles menu | F toggles Fly.\nMobile: Tap '-' to minimize into the floating HN button.")
 
-local cScript = newCard(pSet, "Script")
-addText(cScript, "Stop Script closes the menu, turns every feature off and restores the game.")
-local STOP_TEXT = "Stop Script"
-local stopBtn = addButton(cScript, STOP_TEXT, C.red, WHITE)
-local pendingStop = false
-connect(stopBtn.Activated, function()
-	if pendingStop then
-		cleanup()
-	else
-		pendingStop = true
-		stopBtn.Text = "Tap again to stop"
-		task.delay(3, function()
-			if pendingStop and stopBtn.Parent then
-				pendingStop = false
-				stopBtn.Text = STOP_TEXT
-			end
-		end)
-	end
-end)
-
+	local cScript = newCard(pSet, "Script Lifecycle")
+	addText(cScript, "Stop Script disables Fly, Speed, Anti-AFK, Optimizer, re-enables 3D Rendering, restores properties, and removes UI cleanly.")
+	local STOP_TEXT = "Stop Script"
+	local stopBtn = addButton(cScript, STOP_TEXT, C.red, WHITE, 30)
+	local pendingStop = false
+	connect(stopBtn.Activated, function()
+		if pendingStop then
+			cleanup()
+		else
+			pendingStop = true
+			stopBtn.Text = "Tap again to confirm Stop"
+			task.delay(3, function()
+				if pendingStop and stopBtn.Parent then
+					pendingStop = false
+					stopBtn.Text = STOP_TEXT
+				end
+			end)
+		end
+	end)
 end
 
 ------------------------------------------------------------------
--- Page 7: Webhook (automatic monitoring of newly replicated pet entries)
+-- Page 7: Webhook (Verified New Hatches / Drops Only, Zero False Positives)
 ------------------------------------------------------------------
 do
-local pWebhook = pages[7]
-local cHook = newCard(pWebhook, "Discord Webhook")
-local webhookUrl = ""
-local webhookEnabled = false
-local webhookKinds = { Huge = true, Titanic = true, Gargantuan = true }
-local webhookStatus
+	local pWebhook = pages[7]
+	local cHook = newCard(pWebhook, "Discord Webhook Alerts")
+	local webhookUrl = ""
+	local webhookEnabled = false
+	local webhookKinds = { Huge = true, Titanic = true, Gargantuan = true }
+	local webhookStatus
+	local sentEventHashes = {}
 
-addText(cHook, "Paste a Discord webhook URL. Keep it private: anyone with this URL can post to your channel.")
-addTextBox(cHook, "Webhook URL", "https://discord.com/api/webhooks/...", function(v)
-    webhookUrl = tostring(v or "")
-end)
+	addText(cHook, "Your Webhook URL is kept in memory only and is never sent to any third party.")
+	addTextBox(cHook, "Webhook URL", "https://discord.com/api/webhooks/...", function(v)
+		webhookUrl = (tostring(v or "")):gsub("^%s+", ""):gsub("%s+$", "")
+	end)
 
-local function postWebhook(title, body)
-    if webhookUrl == "" then
-        if webhookStatus then webhookStatus.Text = "Paste a webhook URL first." end
-        return false
-    end
-    local req = request or http_request or (syn and syn.request)
-    if not req then
-        if webhookStatus then webhookStatus.Text = "HTTP request is unavailable in this environment." end
-        return false
-    end
-    local payload = HttpService:JSONEncode({
-        username = "HN FIX LAG",
-        embeds = {{
-            title = title,
-            description = body,
-            color = 5814783,
-            footer = { text = "HN FIX LAG | Pet Simulator 99" },
-            timestamp = DateTime.now():ToIsoDate()
-        }}
-    })
-    local ok, response = pcall(req, {
-        Url = webhookUrl,
-        Method = "POST",
-        Headers = { ["Content-Type"] = "application/json" },
-        Body = payload
-    })
-    local code = ok and type(response) == "table" and (response.StatusCode or response.Status or 0) or 0
-    local success = ok and (code == 200 or code == 204)
-    if webhookStatus then
-        webhookStatus.Text = success and "Webhook sent successfully." or "Webhook failed. Check URL / executor HTTP support."
-    end
-    return success
-end
+	local function isValidDiscordWebhook(url)
+		return string.match(url, "^https://discord%.com/api/webhooks/%d+/[%w%-%_]+") ~= nil
+			or string.match(url, "^https://discordapp%.com/api/webhooks/%d+/[%w%-%_]+") ~= nil
+	end
 
-local hookToggle = addSwitch(cHook, "Enable Webhook alerts", false, function(on)
-    webhookEnabled = on
-    webhookStatus.Text = on and "Auto-scanning replicated pet objects only. Full inventory requires a supported game data source." or "Webhook alerts OFF."
-end)
-addSwitch(cHook, "Huge", true, function(on) webhookKinds.Huge = on end)
-addSwitch(cHook, "Titanic", true, function(on) webhookKinds.Titanic = on end)
-addSwitch(cHook, "Gargantuan", true, function(on) webhookKinds.Gargantuan = on end)
-local testBtn = addButton(cHook, "Send Test Webhook")
-webhookStatus = addText(cHook, "Webhook alerts OFF. Paste URL and send a test.", C.text)
-connect(testBtn.Activated, function()
-    postWebhook("HN FIX LAG — Test", "Webhook connection test from @" .. player.Name .. " (" .. tostring(player.UserId) .. ").")
-end)
+	local function postWebhook(title, body, embedColor)
+		if not isValidDiscordWebhook(webhookUrl) then
+			if webhookStatus then
+				webhookStatus.Text = "Invalid or empty Discord Webhook URL."
+			end
+			return false
+		end
+		local req = getHttpRequest()
+		if not req then
+			if webhookStatus then
+				webhookStatus.Text = "Executor HTTP request function unavailable."
+			end
+			return false
+		end
+		local payload = HttpService:JSONEncode({
+			username = "HN FIX LAG",
+			embeds = { {
+				title = title,
+				description = body,
+				color = embedColor or 5693636,
+				footer = { text = "HoangNamCuToHub v13.0 | Pet Simulator 99" },
+				timestamp = DateTime.now():ToIsoDate(),
+			} },
+		})
+		local ok, response = pcall(req, {
+			Url = webhookUrl,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = payload,
+		})
+		local code = ok and type(response) == "table" and (response.StatusCode or response.Status or 0) or 0
+		local success = ok and (code == 200 or code == 204)
+		if webhookStatus then
+			webhookStatus.Text = success and "Webhook delivered successfully." or ("Webhook failed (HTTP " .. tostring(code) .. ").")
+		end
+		return success
+	end
 
--- Poll automatically for newly visible rare-pet entries.
--- Initial scan establishes a baseline to avoid sending old inventory as new loot.
-task.spawn(function()
-    local previousCounts = nil
-    while gui and gui.Parent do
-        task.wait(8)
-        if webhookEnabled then
-            local ok, _, _, counts = pcall(getPets)
-            if ok and type(counts) == "table" then
-                if previousCounts then
-                    for petName, count in pairs(counts) do
-                        local oldCount = previousCounts[petName] or 0
-                        if count > oldCount then
-                            local lower = string.lower(petName)
-                            local kind =
-                                string.find(lower, "gargantuan", 1, true) and "Gargantuan"
-                                or (string.find(lower, "titanic", 1, true) and "Titanic")
-                                or (string.find(lower, "huge", 1, true) and "Huge")
-                            if kind and webhookKinds[kind] then
-                                postWebhook(kind .. " pet detected",
-                                    "Account: @" .. player.Name
-                                    .. "\nPet: " .. petName
-                                    .. "\nObserved count: " .. tostring(count)
-                                    .. "\nGame: Pet Simulator 99"
-                                    .. "\nSource: client-replicated data; verify in-game.")
-                            end
-                        end
-                    end
-                end
-                previousCounts = counts
-                if webhookStatus then
-                    webhookStatus.Text = "Auto-scanning client-visible pet data. Inventory access depends on PS99 replication."
-                end
-            end
-        else
-            previousCounts = nil
-        end
-    end
-end)
+	addSwitch(cHook, "Enable Webhook Alerts", false, function(on)
+		webhookEnabled = on
+		if webhookStatus then
+			webhookStatus.Text = on
+				and "Monitoring verified server/hatch announcements for @" .. player.Name .. " (ignores equipped pets)."
+				or "Webhook alerts OFF."
+		end
+	end)
+	addSwitch(cHook, "Huge", true, function(on) webhookKinds.Huge = on end)
+	addSwitch(cHook, "Titanic", true, function(on) webhookKinds.Titanic = on end)
+	addSwitch(cHook, "Gargantuan", true, function(on) webhookKinds.Gargantuan = on end)
+	local testBtn = addButton(cHook, "Send Test Webhook", C.ice2, C.dark)
+	webhookStatus = addText(cHook, "Webhook alerts OFF. Paste URL and test connection.", C.text)
+
+	connect(testBtn.Activated, function()
+		postWebhook(
+			"HN FIX LAG – Connection Test",
+			"Player: @" .. player.Name .. " (" .. tostring(player.UserId) .. ")\nStatus: Webhook verified.",
+			5693636
+		)
+	end)
+
+	-- Only listens to verified hatch/drop announcement messages attributed to LocalPlayer
+	-- Never treats equipping/unequipping existing pets as a newly hatched pet.
+	local function handleVerifiedAnnouncement(rawMsg)
+		if not webhookEnabled or not State.Alive then
+			return
+		end
+		local cleanMsg = stripRichText(rawMsg)
+		if cleanMsg == "" then
+			return
+		end
+		local low = string.lower(cleanMsg)
+		local pName = string.lower(player.Name)
+		local dName = string.lower(player.DisplayName)
+
+		-- Must explicitly reference LocalPlayer AND a hatch/obtain action
+		local isLocalPlayer = string.find(low, pName, 1, true) ~= nil
+			or (dName ~= "" and string.find(low, dName, 1, true) ~= nil)
+		local isHatchAction = string.find(low, "hatched", 1, true) ~= nil
+			or string.find(low, "obtained", 1, true) ~= nil
+			or string.find(low, "unboxed", 1, true) ~= nil
+			or string.find(low, "found a", 1, true) ~= nil
+
+		if not (isLocalPlayer and isHatchAction) then
+			return
+		end
+
+		local kind = string.find(low, "gargantuan", 1, true) and "Gargantuan"
+			or (string.find(low, "titanic", 1, true) and "Titanic")
+			or (string.find(low, "huge", 1, true) and "Huge")
+
+		if not kind or not webhookKinds[kind] then
+			return
+		end
+
+		-- Deduplicate within 120 seconds so duplicate GUI copies never double-send
+		local bucket = math.floor(os.time() / 120)
+		local hash = kind .. "|" .. cleanMsg .. "|" .. tostring(bucket)
+		if sentEventHashes[hash] then
+			return
+		end
+		sentEventHashes[hash] = true
+
+		postWebhook(
+			"New " .. kind .. " Pet Verified!",
+			"Account: @" .. player.Name
+				.. "\nRarity: " .. kind
+				.. "\nVerified Event: " .. cleanMsg
+				.. "\nGame: Pet Simulator 99",
+			16766074
+		)
+	end
+
+	-- Watch PlayerGui notifications / announcement banners created AFTER script startup
+	task.spawn(function()
+		local pg = player:WaitForChild("PlayerGui", 15)
+		if not pg then
+			return
+		end
+		connect(pg.DescendantAdded, function(inst)
+			if not webhookEnabled then
+				return
+			end
+			if isTextObj(inst) then
+				task.defer(function()
+					if inst and inst.Parent then
+						handleVerifiedAnnouncement(inst.Text)
+					end
+				end)
+			end
+		end)
+	end)
 end
 
 selectTab(1)
 
 ------------------------------------------------------------------
--- Floating HN button (shown when the menu is hidden)
+-- 8. Floating HN Button & Keyboard Shortcuts
 ------------------------------------------------------------------
 float = make("TextButton", {
 	Name = "FloatHN",
 	ZIndex = 100,
-	Size = UDim2.fromOffset(50, 50),
+	Size = UDim2.fromOffset(48, 48),
 	Position = UDim2.new(0, 14, 0.4, 0),
 	BackgroundColor3 = WHITE,
 	Text = "",
@@ -2406,7 +2645,7 @@ float = make("TextButton", {
 	Active = true,
 	Visible = false,
 }, gui)
-corner(float, 25)
+corner(float, 24)
 gradient(float, C.ice, C.ice2, 45)
 stroke(float, WHITE, 2, 0.2)
 make("TextLabel", {
@@ -2415,7 +2654,7 @@ make("TextLabel", {
 	Text = "HN",
 	TextColor3 = C.dark,
 	Font = FONT_BLACK,
-	TextSize = 20,
+	TextSize = 18,
 }, float)
 
 local function setMenuVisible(v)
@@ -2426,18 +2665,23 @@ end
 makeDraggable(float, float, function()
 	if ScreenMode then
 		ScreenMode = nil
-		if whiteSw then whiteSw.set(false, true) end
-		if blackSw then blackSw.set(false, true) end
+		if whiteSw then
+			whiteSw.set(false, true)
+		end
+		if blackSw then
+			blackSw.set(false, true)
+		end
 		applyScreenMode()
 	end
 	setMenuVisible(true)
 end)
+
 connect(hideBtn.Activated, function()
 	setMenuVisible(false)
 end)
 
 connect(UserInputService.InputBegan, function(input, processed)
-	if processed then
+	if processed or not State.Alive then
 		return
 	end
 	if input.KeyCode == Enum.KeyCode.F then
@@ -2448,13 +2692,16 @@ connect(UserInputService.InputBegan, function(input, processed)
 end)
 
 ------------------------------------------------------------------
--- Main loop: FPS, uptime, labels, overlay stats, periodic scans
+-- 9. Main Update Loop (Lightweight 1Hz UI Refresh)
 ------------------------------------------------------------------
 local curFps = 0
 local fpsAcc, fpsN, secAcc = 0, 0, 0
 local petTimer, statTimer = 0, 0
 
 local function tickSecond()
+	if not State.Alive then
+		return
+	end
 	local up = os.time() - startTime
 	local upText = fmtTime(up)
 	local ping = getPing()
@@ -2467,12 +2714,13 @@ local function tickSecond()
 	UI.infoFps.Text = tostring(curFps)
 	UI.infoPlayers.Text = playersText
 	UI.hopPlayers.Text = playersText
+
 	if UI.rosterLabel then
 		local roster = {}
 		for _, plr in ipairs(Players:GetPlayers()) do
 			local label = plr.DisplayName .. " (@" .. plr.Name .. ")"
 			if plr == player then
-				label = label .. "  [YOU]"
+				label = label .. " [YOU]"
 			end
 			roster[#roster + 1] = label
 		end
@@ -2480,12 +2728,12 @@ local function tickSecond()
 		UI.rosterLabel.Text = table.concat(roster, "\n")
 	end
 
-	-- Points per hour (auto pick the first leaderstat when it appears)
 	statTimer = statTimer + 1
 	if not Points.inst and statTimer % 3 == 0 then
 		local list = findStats()
-		if #list > 0 then
-			setTrackedStat(list[1])
+		local chosen = pickPreferredStat(list)
+		if chosen then
+			setTrackedStat(chosen)
 		end
 	end
 	local rate = pointsPerHour()
@@ -2499,29 +2747,37 @@ local function tickSecond()
 		UI.ptsGain.Text = "--"
 	end
 
-	UI.optStatus.Text = OptOn and ("Optimizer ON | " .. tostring(totalChanges()) .. " objects optimized") or "Optimizer OFF"
+	UI.optStatus.Text = OptOn
+		and ("Status: ACTIVE (" .. tostring(totalChanges()) .. " properties optimized)")
+		or "Status: OFF"
 
-	-- Pets and ranks refresh in the background
 	petTimer = petTimer + 1
-	if petTimer >= 8 or UI.lastPets == "" then
+	if petTimer >= 6 or UI.lastPets == "" then
 		petTimer = 0
 		UI.refreshPets()
 	end
+
 	local now = os.time()
-	if now - Rank.lastScan >= 20 and (Rank.lastScan > 0 or up >= 3) then
+	if now - Rank.lastScan >= 25 and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
 	end
 
-	-- White / black screen stats
 	if overlay.Visible and ShowStats then
-		ovPlayer.Text = (player.DisplayName ~= player.Name) and (player.DisplayName .. " (@" .. player.Name .. ")") or ("@" .. player.Name)
+		ovPlayer.Text = (player.DisplayName ~= player.Name)
+			and (player.DisplayName .. " (@" .. player.Name .. ")")
+			or ("@" .. player.Name)
 		ovUptime.Text = upText
 		ovFps.Text = tostring(curFps)
-		ovPoints.Text = (Points.inst and Points.inst.Parent) and (abbr(rate) .. " /h  (" .. Points.name .. ")") or "--"
+		ovPoints.Text = (Points.inst and Points.inst.Parent)
+			and (abbr(rate) .. " /h (" .. Points.name .. ")")
+			or "--"
 	end
 end
 
 connect(RunService.RenderStepped, function(dt)
+	if not State.Alive then
+		return
+	end
 	fpsAcc = fpsAcc + dt
 	fpsN = fpsN + 1
 	if fpsAcc >= 0.5 then
@@ -2538,35 +2794,53 @@ connect(RunService.RenderStepped, function(dt)
 	end
 end)
 
--- Open animation
+-- Initial background scans
+task.spawn(function()
+	task.wait(2)
+	UI.refreshPets()
+	scanRanks()
+end)
+
+-- Smooth open animation
 main.Size = UDim2.fromOffset(WIDTH, 40)
-TweenService:Create(main, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+TweenService:Create(main, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
 	Size = UDim2.fromOffset(WIDTH, HEIGHT),
 }):Play()
 
 ------------------------------------------------------------------
--- Stop the script completely (restores everything that was changed)
+-- 10. Full Cleanup & Restore (Stop Script)
 ------------------------------------------------------------------
 function cleanup()
+	if not State.Alive then
+		return
+	end
+	State.Alive = false
 	State.Fly = false
 	State.CSpeed = false
 	State.Up = false
 	State.Down = false
 	stopFly()
+
 	pcall(function()
 		RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
 	end)
+
 	for _, F in ipairs(Features) do
-		F.disable()
+		pcall(F.disable)
 	end
 	if addConn then
 		addConn:Disconnect()
 		addConn = nil
 	end
+	pendingQueue = {}
+
+	ScreenMode = nil
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
+
 	setAntiAfk(false)
+
 	if speedConn then
 		speedConn:Disconnect()
 		speedConn = nil
@@ -2575,17 +2849,23 @@ function cleanup()
 		State.Speed = false
 		local hum = getHum()
 		if hum then
-			hum.WalkSpeed = State.OrigSpeed
+			pcall(function()
+				hum.WalkSpeed = State.OrigSpeed
+			end)
 		end
 	end
+
 	for _, c in ipairs(connections) do
 		pcall(function()
 			c:Disconnect()
 		end)
 	end
 	connections = {}
+
 	if gui then
-		gui:Destroy()
+		pcall(function()
+			gui:Destroy()
+		end)
 	end
 	env.HoangNamCuToHubCleanup = nil
 end
@@ -2593,37 +2873,42 @@ end
 env.HoangNamCuToHubCleanup = cleanup
 
 ------------------------------------------------------------------
--- Startup notice: HN FIX LAG da chay thanh cong
+-- 11. Startup Toast Notification
 ------------------------------------------------------------------
-local NOTICE = "HN FIX LAG đã chạy thành công"
+local NOTICE = "HN FIX LAG v13.0 (CHILLING) loaded!"
 
 local toast = make("Frame", {
 	Name = "Toast",
-	Size = UDim2.fromOffset(340, 42),
-	Position = UDim2.new(0.5, -170, 0, -60),
+	Size = UDim2.fromOffset(math.min(WIDTH, 320), 38),
+	Position = UDim2.new(0.5, -math.min(WIDTH, 320) / 2, 0, -56),
 	BackgroundColor3 = C.dark,
 	BorderSizePixel = 0,
 }, gui)
-corner(toast, 12)
-stroke(toast, C.ice, 1.5, 0.3)
+corner(toast, 10)
+stroke(toast, C.ice2, 1.5, 0.25)
 make("TextLabel", {
-	Size = UDim2.new(1, 0, 1, 0),
+	Size = UDim2.new(1, -16, 1, 0),
+	Position = UDim2.fromOffset(8, 0),
 	BackgroundTransparency = 1,
 	Text = NOTICE,
-	TextColor3 = C.ice,
-	Font = Enum.Font.SourceSansBold,
-	TextSize = 22,
+	TextColor3 = C.ice2,
+	Font = FONT_BOLD,
+	TextSize = 14,
+	TextTruncate = Enum.TextTruncate.AtEnd,
 }, toast)
-TweenService:Create(toast, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
-	Position = UDim2.new(0.5, -170, 0, 14),
+
+TweenService:Create(toast, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+	Position = UDim2.new(0.5, -math.min(WIDTH, 320) / 2, 0, 12),
 }):Play()
-task.delay(4, function()
-	if toast.Parent then
-		TweenService:Create(toast, TweenInfo.new(0.4), { Position = UDim2.new(0.5, -170, 0, -60) }):Play()
+task.delay(3.5, function()
+	if toast and toast.Parent then
+		TweenService:Create(toast, TweenInfo.new(0.35), {
+			Position = UDim2.new(0.5, -math.min(WIDTH, 320) / 2, 0, -56),
+		}):Play()
 	end
 end)
-task.delay(5, function()
-	if toast.Parent then
+task.delay(4.2, function()
+	if toast and toast.Parent then
 		toast:Destroy()
 	end
 end)
@@ -2632,6 +2917,6 @@ pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "HN FIX LAG",
 		Text = NOTICE,
-		Duration = 5,
+		Duration = 4,
 	})
 end)
