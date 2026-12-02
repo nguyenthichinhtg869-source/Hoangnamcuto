@@ -1,11 +1,15 @@
 --[[
-    HoangNamCuToHub v4
+    HoangNamCuToHub v5
     Tab Move  : Fly (CFrame based) + Player Speed (WalkSpeed lock + CFrame speed)
     Tab Visual: Super Optimize (FPS boost), Delete Map (hide map), Clear Terrain, FPS counter
-    Everything is client side (only you see the changes) and uses standard Roblox
-    APIs, so it works on Delta and other executors.
+    Tab Info  : Game name, Roblox username, uptime, Stop Script button
+    Red x button hides the menu and shows a floating "HN" button (tap it to reopen).
+    Stop Script (Info tab) fully stops the script and restores everything.
+    Everything is client side and uses standard Roblox APIs, so it works on Delta
+    and other executors.
     Controls:
-      PC     : F = toggle Fly | WASD = move | Space/E = up | Q/Ctrl = down
+      PC     : F = toggle Fly | RightShift = show/hide menu
+               WASD = move | Space/E = up | Q/Ctrl = down
       Mobile : joystick to move, hold the Up / Down buttons in the menu
 ]]
 
@@ -15,9 +19,11 @@ local UserInputService = game:GetService("UserInputService")
 local StarterGui = game:GetService("StarterGui")
 local TweenService = game:GetService("TweenService")
 local Lighting = game:GetService("Lighting")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
+local startTime = os.time()
 
 -- Clean up an older copy if the script is executed twice
 if env.HoangNamCuToHubCleanup then
@@ -47,6 +53,8 @@ local function connect(signal, fn)
 	table.insert(connections, c)
 	return c
 end
+
+local cleanup -- defined at the bottom (full stop of the script)
 
 ------------------------------------------------------------------
 -- Helpers
@@ -459,6 +467,13 @@ local C_FLY2 = Color3.fromRGB(130, 110, 255)
 local C_SPEED = Color3.fromRGB(255, 110, 175)
 local C_GREEN = Color3.fromRGB(70, 225, 125)
 local C_ORANGE = Color3.fromRGB(255, 170, 60)
+local C_GOLD = Color3.fromRGB(255, 205, 0)
+local C_RED = Color3.fromRGB(255, 80, 90)
+
+local FONT_BLACK = Enum.Font.GothamBlack
+local FONT_BOLD = Enum.Font.GothamBold
+local FONT_MED = Enum.Font.GothamMedium
+local FONT_REG = Enum.Font.Gotham
 
 local RAINBOW = ColorSequence.new({
 	ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 60, 90)),
@@ -467,6 +482,12 @@ local RAINBOW = ColorSequence.new({
 	ColorSequenceKeypoint.new(0.60, Color3.fromRGB(0, 200, 255)),
 	ColorSequenceKeypoint.new(0.80, Color3.fromRGB(150, 90, 255)),
 	ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 60, 90)),
+})
+
+local TITLE_GRADIENT = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.0, Color3.fromRGB(0, 225, 255)),
+	ColorSequenceKeypoint.new(0.5, Color3.fromRGB(180, 125, 255)),
+	ColorSequenceKeypoint.new(1.0, Color3.fromRGB(255, 120, 180)),
 })
 
 local function darken(c, f)
@@ -505,6 +526,42 @@ local function gradient(inst, c1, c2, rot)
 	g.Rotation = rot or 90
 	g.Parent = inst
 	return g
+end
+
+local function isPress(input)
+	return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+end
+
+-- Drag handle moves target. onTap runs when released without moving (a tap).
+local function makeDraggable(handle, target, onTap)
+	local dragging, dragStart, startPos, moved
+	connect(handle.InputBegan, function(input)
+		if isPress(input) then
+			dragging = true
+			moved = false
+			dragStart = input.Position
+			startPos = target.Position
+			local ch
+			ch = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					ch:Disconnect()
+					if onTap and not moved then
+						onTap()
+					end
+				end
+			end)
+		end
+	end)
+	connect(UserInputService.InputChanged, function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			local d = input.Position - dragStart
+			if d.Magnitude > 6 then
+				moved = true
+			end
+			target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+		end
+	end)
 end
 
 ------------------------------------------------------------------
@@ -566,10 +623,15 @@ local titleLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
 	Text = "HoangNamCuToHub",
 	TextColor3 = WHITE,
-	Font = Enum.Font.GothamBold,
+	Font = FONT_BLACK,
 	TextSize = 18,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, title)
+do
+	local tg = Instance.new("UIGradient")
+	tg.Color = TITLE_GRADIENT
+	tg.Parent = titleLabel
+end
 
 local minBtn = make("TextButton", {
 	Size = UDim2.fromOffset(22, 22),
@@ -577,7 +639,7 @@ local minBtn = make("TextButton", {
 	BackgroundColor3 = Color3.fromRGB(255, 189, 46),
 	Text = "-",
 	TextColor3 = Color3.fromRGB(70, 40, 0),
-	Font = Enum.Font.GothamBold,
+	Font = FONT_BOLD,
 	TextSize = 16,
 	AutoButtonColor = true,
 }, title)
@@ -589,7 +651,7 @@ local closeBtn = make("TextButton", {
 	BackgroundColor3 = Color3.fromRGB(255, 95, 87),
 	Text = "x",
 	TextColor3 = Color3.fromRGB(90, 10, 10),
-	Font = Enum.Font.GothamBold,
+	Font = FONT_BOLD,
 	TextSize = 14,
 	AutoButtonColor = true,
 }, title)
@@ -602,30 +664,49 @@ local content = make("Frame", {
 	BackgroundTransparency = 1,
 }, main)
 
--- Drag (mouse + touch)
+makeDraggable(title, main, nil)
+
+-- Floating "HN" button (shown when the menu is hidden)
+local float = make("TextButton", {
+	Name = "FloatHN",
+	Size = UDim2.fromOffset(50, 50),
+	Position = UDim2.new(0, 14, 0.4, 0),
+	BackgroundColor3 = WHITE,
+	Text = "",
+	AutoButtonColor = false,
+	Active = true,
+	Visible = false,
+}, gui)
+corner(float, 25)
+gradient(float, Color3.fromRGB(44, 32, 82), Color3.fromRGB(16, 14, 38), 90)
+local floatRim = stroke(float, WHITE, 2.5, 0)
+local floatGrad = Instance.new("UIGradient")
+floatGrad.Color = RAINBOW
+floatGrad.Parent = floatRim
+
+local floatText = make("TextLabel", {
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Text = "HN",
+	TextColor3 = WHITE,
+	Font = FONT_BLACK,
+	TextSize = 20,
+}, float)
 do
-	local dragging, dragStart, startPos
-	connect(title.InputBegan, function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			dragStart = input.Position
-			startPos = main.Position
-			local changed
-			changed = input.Changed:Connect(function()
-				if input.UserInputState == Enum.UserInputState.End then
-					dragging = false
-					changed:Disconnect()
-				end
-			end)
-		end
-	end)
-	connect(UserInputService.InputChanged, function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			local d = input.Position - dragStart
-			main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-		end
-	end)
+	local fg = Instance.new("UIGradient")
+	fg.Color = TITLE_GRADIENT
+	fg.Rotation = 45
+	fg.Parent = floatText
 end
+
+local function setMenuVisible(v)
+	main.Visible = v
+	float.Visible = not v
+end
+
+makeDraggable(float, float, function()
+	setMenuVisible(true)
+end)
 
 -- Tabs
 local tabBar = make("Frame", {
@@ -634,20 +715,19 @@ local tabBar = make("Frame", {
 	BackgroundTransparency = 1,
 }, content)
 
-local pageMove = make("Frame", {
-	Name = "PageMove",
-	Size = UDim2.new(1, 0, 0, PAGE_H),
-	Position = UDim2.fromOffset(0, TABH),
-	BackgroundTransparency = 1,
-}, content)
+local function makePage(name, visible)
+	return make("Frame", {
+		Name = name,
+		Size = UDim2.new(1, 0, 0, PAGE_H),
+		Position = UDim2.fromOffset(0, TABH),
+		BackgroundTransparency = 1,
+		Visible = visible,
+	}, content)
+end
 
-local pageVisual = make("Frame", {
-	Name = "PageVisual",
-	Size = UDim2.new(1, 0, 0, PAGE_H),
-	Position = UDim2.fromOffset(0, TABH),
-	BackgroundTransparency = 1,
-	Visible = false,
-}, content)
+local pageMove = makePage("PageMove", true)
+local pageVisual = makePage("PageVisual", false)
+local pageInfo = makePage("PageInfo", false)
 
 local tabs = {}
 local function selectTab(idx)
@@ -665,13 +745,13 @@ end
 
 local function makeTab(idx, text, x, page, accent)
 	local btn = make("TextButton", {
-		Size = UDim2.fromOffset(139, 26),
+		Size = UDim2.fromOffset(90, 26),
 		Position = UDim2.fromOffset(x, 2),
 		BackgroundColor3 = WHITE,
 		Text = text,
 		TextColor3 = MUTED,
-		Font = Enum.Font.GothamBold,
-		TextSize = 14,
+		Font = FONT_BOLD,
+		TextSize = 13,
 		AutoButtonColor = false,
 	}, tabBar)
 	corner(btn, 8)
@@ -683,7 +763,8 @@ local function makeTab(idx, text, x, page, accent)
 end
 
 makeTab(1, "Move", 8, pageMove, C_FLY)
-makeTab(2, "Visual", 8 + 139 + 6, pageVisual, C_GREEN)
+makeTab(2, "Visual", 105, pageVisual, C_GREEN)
+makeTab(3, "Info", 202, pageInfo, C_GOLD)
 selectTab(1)
 
 -- Card with colored side bar
@@ -715,7 +796,7 @@ local function makeSwitch(card, y, text, accent, onChange)
 		BackgroundTransparency = 1,
 		Text = text,
 		TextColor3 = TXT,
-		Font = Enum.Font.GothamBold,
+		Font = FONT_MED,
 		TextSize = 14,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, card)
@@ -755,17 +836,17 @@ local function makeSwitch(card, y, text, accent, onChange)
 end
 
 -- Glossy colored button
-local function makeButton(card, x, y, w, h, text, accent, textSize)
+local function makeButton(parent, x, y, w, h, text, accent, textSize)
 	local btn = make("TextButton", {
 		Size = UDim2.fromOffset(w, h),
 		Position = UDim2.fromOffset(x, y),
 		BackgroundColor3 = WHITE,
 		Text = text,
 		TextColor3 = WHITE,
-		Font = Enum.Font.GothamBold,
+		Font = FONT_BOLD,
 		TextSize = textSize or 16,
 		AutoButtonColor = true,
-	}, card)
+	}, parent)
 	corner(btn, 8)
 	gradient(btn, accent, darken(accent, 0.6), 90)
 	return btn
@@ -779,7 +860,7 @@ local function makeStepper(card, y, labelText, accent, initial, step, onChange)
 		BackgroundTransparency = 1,
 		Text = labelText,
 		TextColor3 = TXT,
-		Font = Enum.Font.GothamBold,
+		Font = FONT_MED,
 		TextSize = 14,
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, card)
@@ -794,7 +875,7 @@ local function makeStepper(card, y, labelText, accent, initial, step, onChange)
 		PlaceholderText = "number",
 		PlaceholderColor3 = MUTED,
 		TextColor3 = accent,
-		Font = Enum.Font.GothamBold,
+		Font = FONT_BOLD,
 		TextSize = 15,
 		ClearTextOnFocus = false,
 	}, card)
@@ -823,9 +904,6 @@ end
 -- Hold button (for Up / Down on mobile)
 local function makeHold(card, x, y, w, text, accent, key)
 	local btn = makeButton(card, x, y, w, 28, text, accent, 14)
-	local function isPress(input)
-		return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
-	end
 	connect(btn.InputBegan, function(input)
 		if isPress(input) then
 			State[key] = true
@@ -919,7 +997,7 @@ make("TextLabel", {
 	BackgroundTransparency = 1,
 	Text = "FPS",
 	TextColor3 = TXT,
-	Font = Enum.Font.GothamBold,
+	Font = FONT_MED,
 	TextSize = 14,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, visCard)
@@ -930,7 +1008,7 @@ local fpsLabel = make("TextLabel", {
 	BackgroundTransparency = 1,
 	Text = "--",
 	TextColor3 = C_GREEN,
-	Font = Enum.Font.GothamBold,
+	Font = FONT_BOLD,
 	TextSize = 16,
 	TextXAlignment = Enum.TextXAlignment.Right,
 }, visCard)
@@ -966,7 +1044,7 @@ make("TextLabel", {
 	BackgroundTransparency = 1,
 	Text = "Delete Map hides the map (players stay visible) and you still stand on it. Only you see these changes. Switch OFF to restore.",
 	TextColor3 = MUTED,
-	Font = Enum.Font.Gotham,
+	Font = FONT_REG,
 	TextSize = 12,
 	TextWrapped = true,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -974,7 +1052,117 @@ make("TextLabel", {
 }, pageVisual)
 
 ------------------------------------------------------------------
--- Minimize / keyboard / animation
+-- Tab 3 (Info): game, username, uptime, Stop Script
+------------------------------------------------------------------
+local infoCard = makeCard(pageInfo, 8, 150, C_GOLD)
+
+local function caption(y, text)
+	make("TextLabel", {
+		Size = UDim2.fromOffset(CARD_W - 28, 14),
+		Position = UDim2.fromOffset(14, y),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = MUTED,
+		Font = FONT_BOLD,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, infoCard)
+end
+
+caption(8, "GAME")
+local gameLabel = make("TextLabel", {
+	Size = UDim2.fromOffset(CARD_W - 28, 34),
+	Position = UDim2.fromOffset(14, 22),
+	BackgroundTransparency = 1,
+	Text = "Loading...",
+	TextColor3 = TXT,
+	Font = FONT_BOLD,
+	TextSize = 14,
+	TextWrapped = true,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, infoCard)
+
+caption(60, "ROBLOX USERNAME")
+local userText = "@" .. player.Name
+if player.DisplayName ~= player.Name then
+	userText = userText .. "  (" .. player.DisplayName .. ")"
+end
+make("TextLabel", {
+	Size = UDim2.fromOffset(CARD_W - 28, 20),
+	Position = UDim2.fromOffset(14, 74),
+	BackgroundTransparency = 1,
+	Text = userText,
+	TextColor3 = C_FLY,
+	Font = FONT_BOLD,
+	TextSize = 15,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, infoCard)
+
+caption(100, "UPTIME (since script started)")
+local uptimeLabel = make("TextLabel", {
+	Size = UDim2.fromOffset(CARD_W - 28, 28),
+	Position = UDim2.fromOffset(14, 114),
+	BackgroundTransparency = 1,
+	Text = "00:00:00",
+	TextColor3 = C_GREEN,
+	Font = Enum.Font.RobotoMono,
+	TextSize = 22,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, infoCard)
+
+-- Game name (needs one web request, so it loads in the background)
+task.spawn(function()
+	local name
+	local ok, info = pcall(function()
+		return MarketplaceService:GetProductInfo(game.PlaceId)
+	end)
+	if ok and type(info) == "table" and type(info.Name) == "string" and info.Name ~= "" then
+		name = info.Name
+	else
+		name = game.Name
+	end
+	if gameLabel and gameLabel.Parent then
+		gameLabel.Text = name
+	end
+end)
+
+-- Stop Script (two taps so it cannot be pressed by accident)
+local STOP_TEXT = "Stop Script"
+local stopBtn = makeButton(pageInfo, 8, 166, CARD_W, 34, STOP_TEXT, C_RED, 15)
+local pendingStop = false
+connect(stopBtn.Activated, function()
+	if pendingStop then
+		cleanup()
+	else
+		pendingStop = true
+		stopBtn.Text = "Tap again to stop"
+		task.delay(3, function()
+			if pendingStop and stopBtn.Parent then
+				pendingStop = false
+				stopBtn.Text = STOP_TEXT
+			end
+		end)
+	end
+end)
+
+make("TextLabel", {
+	Size = UDim2.new(1, -24, 0, 30),
+	Position = UDim2.fromOffset(12, 206),
+	BackgroundTransparency = 1,
+	Text = "Stop Script closes the menu, turns every feature off and restores the game.",
+	TextColor3 = MUTED,
+	Font = FONT_REG,
+	TextSize = 12,
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, pageInfo)
+
+------------------------------------------------------------------
+-- Minimize / hide / keyboard / animation
 ------------------------------------------------------------------
 local minimized = false
 connect(minBtn.Activated, function()
@@ -995,28 +1183,43 @@ connect(minBtn.Activated, function()
 	minBtn.Text = minimized and "+" or "-"
 end)
 
--- Keyboard shortcut: F toggles Fly
+-- Red x: hide the menu, the floating HN button appears
+connect(closeBtn.Activated, function()
+	setMenuVisible(false)
+end)
+
 connect(UserInputService.InputBegan, function(input, processed)
 	if processed then
 		return
 	end
 	if input.KeyCode == Enum.KeyCode.F then
 		setFly(not State.Fly)
+	elseif input.KeyCode == Enum.KeyCode.RightShift then
+		setMenuVisible(not main.Visible)
 	end
 end)
 
--- Rainbow border + color-cycling title + FPS counter
+-- Rainbow borders + FPS counter + uptime
+local anim = 0
 local fpsAcc, fpsN = 0, 0
+local lastUp = -1
 connect(RunService.RenderStepped, function(dt)
-	local t = os.clock()
-	rimGrad.Rotation = (t * 80) % 360
-	titleLabel.TextColor3 = Color3.fromHSV((t * 0.2) % 1, 0.6, 1)
+	anim = anim + dt
+	local rot = (anim * 80) % 360
+	rimGrad.Rotation = rot
+	floatGrad.Rotation = rot
 
 	fpsAcc = fpsAcc + dt
 	fpsN = fpsN + 1
 	if fpsAcc >= 0.5 then
 		fpsLabel.Text = tostring(math.floor(fpsN / fpsAcc + 0.5))
 		fpsAcc, fpsN = 0, 0
+	end
+
+	local up = os.time() - startTime
+	if up ~= lastUp then
+		lastUp = up
+		uptimeLabel.Text = string.format("%02d:%02d:%02d", math.floor(up / 3600), math.floor((up % 3600) / 60), up % 60)
 	end
 end)
 
@@ -1026,9 +1229,9 @@ TweenService:Create(main, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingD
 }):Play()
 
 ------------------------------------------------------------------
--- Close / cleanup (restores everything that was changed)
+-- Stop the script completely (restores everything that was changed)
 ------------------------------------------------------------------
-local function cleanup()
+function cleanup()
 	State.Fly = false
 	State.CSpeed = false
 	State.Up = false
@@ -1063,12 +1266,11 @@ local function cleanup()
 end
 
 env.HoangNamCuToHubCleanup = cleanup
-closeBtn.Activated:Connect(cleanup)
 
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "HoangNamCuToHub",
-		Text = "v4 loaded! Move + Visual tabs ready.",
+		Text = "v5 loaded! Move / Visual / Info ready.",
 		Duration = 4,
 	})
 end)
