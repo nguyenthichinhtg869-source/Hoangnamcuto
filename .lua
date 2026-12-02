@@ -368,20 +368,76 @@ end
 
 RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
+local afkActive = false
 local afkConn
-local function setAntiAfk(on)
-	if on then
-		if not afkConn then
-			afkConn = player.Idled:Connect(function()
-				pcall(function()
-					VirtualUser:CaptureController()
-					VirtualUser:ClickButton2(Vector2.new(0, 0))
-				end)
+local afkHeartbeatConn
+local afkLastPulse = 0
+local afkPulseCount = 0
+
+local function pulseAntiAfk()
+	if not afkActive or not State.Alive then
+		return
+	end
+	afkPulseCount = afkPulseCount + 1
+	afkLastPulse = os.time()
+
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new(0, 0))
+	end)
+	pcall(function()
+		VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera and workspace.CurrentCamera.CFrame or CFrame.new())
+		task.delay(0.05, function()
+			pcall(function()
+				VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera and workspace.CurrentCamera.CFrame or CFrame.new())
+			end)
+		end)
+	end)
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		if cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+			local cf = cam.CFrame
+			cam.CFrame = cf * CFrame.Angles(0, 0.0005, 0)
+			task.delay(0.05, function()
+				if afkActive and State.Alive and workspace.CurrentCamera == cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+					cam.CFrame = cf
+				end
 			end)
 		end
-	elseif afkConn then
-		afkConn:Disconnect()
-		afkConn = nil
+	end)
+end
+
+local function setAntiAfk(on)
+	afkActive = on and true or false
+	if afkActive then
+		if not afkConn and player and player.Idled then
+			afkConn = player.Idled:Connect(function()
+				pulseAntiAfk()
+			end)
+		end
+		if not afkHeartbeatConn then
+			local nextPulseAt = os.clock() + 45
+			afkHeartbeatConn = RunService.Heartbeat:Connect(function()
+				if not afkActive or not State.Alive then
+					return
+				end
+				local now = os.clock()
+				if now >= nextPulseAt then
+					nextPulseAt = now + 45
+					pulseAntiAfk()
+				end
+			end)
+		end
+		pulseAntiAfk()
+	else
+		if afkConn then
+			afkConn:Disconnect()
+			afkConn = nil
+		end
+		if afkHeartbeatConn then
+			afkHeartbeatConn:Disconnect()
+			afkHeartbeatConn = nil
+		end
 	end
 end
 
@@ -2212,9 +2268,15 @@ do
 	end)
 
 	local cAfk = newCard(pMain, "Session Protection")
-	UI.afkSwitch = addSwitch(cAfk, "Anti AFK (Disconnects cleanly when OFF)", false, function(on)
+	UI.afkSwitch = addSwitch(cAfk, "Anti AFK (Keepalive + Idled)", false, function(on)
 		setAntiAfk(on)
+		if UI.afkStatus then
+			UI.afkStatus.Text = on
+				and ("Anti AFK: ON (Pulses: " .. tostring(afkPulseCount) .. ")")
+				or "Anti AFK: OFF"
+		end
 	end)
+	UI.afkStatus = addText(cAfk, "Anti AFK: OFF", C.muted)
 end
 
 ------------------------------------------------------------------
@@ -2747,6 +2809,11 @@ local function tickSecond()
 		UI.ptsGain.Text = "--"
 	end
 
+	if UI.afkStatus then
+		UI.afkStatus.Text = afkActive
+			and ("Anti AFK: ON | Pulses: " .. tostring(afkPulseCount) .. (afkLastPulse > 0 and (" | Last: " .. fmtTime(os.time() - afkLastPulse) .. " ago") or ""))
+			or "Anti AFK: OFF"
+	end
 	UI.optStatus.Text = OptOn
 		and ("Status: ACTIVE (" .. tostring(totalChanges()) .. " properties optimized)")
 		or "Status: OFF"
