@@ -1,8 +1,9 @@
 --[[
-    HoangNamCuToHub v3
-    Fly (CFrame based) + Player Speed (WalkSpeed lock + optional CFrame speed)
-    Colorful animated menu: rainbow border, switches, gradient cards.
-    Uses only standard Roblox APIs, so it works on Delta and other executors.
+    HoangNamCuToHub v4
+    Tab Move  : Fly (CFrame based) + Player Speed (WalkSpeed lock + CFrame speed)
+    Tab Visual: Super Optimize (FPS boost), Delete Map (hide map), Clear Terrain, FPS counter
+    Everything is client side (only you see the changes) and uses standard Roblox
+    APIs, so it works on Delta and other executors.
     Controls:
       PC     : F = toggle Fly | WASD = move | Space/E = up | Q/Ctrl = down
       Mobile : joystick to move, hold the Up / Down buttons in the menu
@@ -13,6 +14,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local StarterGui = game:GetService("StarterGui")
 local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
 
 local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
@@ -256,6 +258,195 @@ end
 RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
 ------------------------------------------------------------------
+-- Super Optimize / Delete Map
+-- Client side only. Every change is recorded so switching OFF restores it.
+-- Big maps are processed in small chunks so the game never freezes.
+------------------------------------------------------------------
+local function rawGet(i, p)
+	return i[p]
+end
+
+local function rawSet(i, p, v)
+	i[p] = v
+end
+
+-- Sets a property and remembers the old value in list
+local function setProp(list, inst, prop, value)
+	local ok, old = pcall(rawGet, inst, prop)
+	if ok and old ~= value then
+		if pcall(rawSet, inst, prop, value) then
+			list[#list + 1] = { inst, prop, old }
+		end
+	end
+end
+
+-- True if inst belongs to a character (players and NPCs stay untouched)
+local function isCharacterPart(inst)
+	local p = inst.Parent
+	while p and p ~= workspace do
+		if p:FindFirstChildOfClass("Humanoid") then
+			return true
+		end
+		p = p.Parent
+	end
+	return false
+end
+
+local function optimizeInstance(inst, list)
+	if inst:IsA("BasePart") then
+		if not inst:IsA("Terrain") and not isCharacterPart(inst) then
+			setProp(list, inst, "Material", Enum.Material.SmoothPlastic)
+			setProp(list, inst, "Reflectance", 0)
+			setProp(list, inst, "CastShadow", false)
+			if inst:IsA("MeshPart") then
+				setProp(list, inst, "RenderFidelity", Enum.RenderFidelity.Performance)
+			end
+		end
+	elseif
+		inst:IsA("ParticleEmitter")
+		or inst:IsA("Trail")
+		or inst:IsA("Beam")
+		or inst:IsA("Smoke")
+		or inst:IsA("Fire")
+		or inst:IsA("Sparkles")
+		or inst:IsA("PointLight")
+		or inst:IsA("SpotLight")
+		or inst:IsA("SurfaceLight")
+	then
+		setProp(list, inst, "Enabled", false)
+	end
+end
+
+local function optimizeGlobals(list)
+	setProp(list, Lighting, "GlobalShadows", false)
+	for _, e in ipairs(Lighting:GetChildren()) do
+		if
+			e:IsA("BlurEffect")
+			or e:IsA("BloomEffect")
+			or e:IsA("SunRaysEffect")
+			or e:IsA("ColorCorrectionEffect")
+			or e:IsA("DepthOfFieldEffect")
+		then
+			setProp(list, e, "Enabled", false)
+		elseif e:IsA("Atmosphere") then
+			setProp(list, e, "Density", 0)
+			setProp(list, e, "Haze", 0)
+		end
+	end
+
+	local terrain = workspace:FindFirstChildOfClass("Terrain")
+	if terrain then
+		setProp(list, terrain, "WaterWaveSize", 0)
+		setProp(list, terrain, "WaterWaveSpeed", 0)
+		setProp(list, terrain, "WaterReflectance", 0)
+		if sethiddenproperty and gethiddenproperty then
+			local ok, old = pcall(gethiddenproperty, terrain, "Decoration")
+			if ok and old ~= false then
+				pcall(sethiddenproperty, terrain, "Decoration", false)
+				list[#list + 1] = {
+					function()
+						sethiddenproperty(terrain, "Decoration", old)
+					end,
+				}
+			end
+		end
+	end
+
+	local okR, rs = pcall(function()
+		return settings().Rendering
+	end)
+	if okR and rs then
+		setProp(list, rs, "QualityLevel", Enum.QualityLevel.Level01)
+	end
+end
+
+local function hideInstance(inst, list)
+	if inst:IsA("BasePart") then
+		if not inst:IsA("Terrain") and not isCharacterPart(inst) then
+			setProp(list, inst, "LocalTransparencyModifier", 1)
+		end
+	elseif inst:IsA("Decal") then
+		if not isCharacterPart(inst) then
+			setProp(list, inst, "Transparency", 1)
+		end
+	end
+end
+
+-- A feature = apply function for every instance (+ optional one-time globals)
+local function makeFeature(applyFn, globalFn)
+	local F = { on = false, list = {}, gen = 0, conn = nil }
+
+	function F.enable()
+		if F.on then
+			return
+		end
+		F.on = true
+		F.gen = F.gen + 1
+		local gen = F.gen
+		local list = F.list
+
+		if globalFn then
+			pcall(globalFn, list)
+		end
+
+		-- Things that spawn later get the same treatment
+		F.conn = workspace.DescendantAdded:Connect(function(inst)
+			task.defer(function()
+				if F.on and F.gen == gen and inst.Parent then
+					pcall(applyFn, inst, list)
+				end
+			end)
+		end)
+
+		task.spawn(function()
+			local n = 0
+			for _, inst in ipairs(workspace:GetDescendants()) do
+				if not F.on or F.gen ~= gen then
+					return
+				end
+				pcall(applyFn, inst, list)
+				n = n + 1
+				if n % 300 == 0 then
+					task.wait()
+				end
+			end
+		end)
+	end
+
+	function F.disable()
+		if not F.on then
+			return
+		end
+		F.on = false
+		F.gen = F.gen + 1
+		if F.conn then
+			F.conn:Disconnect()
+			F.conn = nil
+		end
+		local list = F.list
+		F.list = {}
+		task.spawn(function()
+			for i = #list, 1, -1 do
+				local rec = list[i]
+				if type(rec[1]) == "function" then
+					pcall(rec[1])
+				else
+					pcall(rawSet, rec[1], rec[2], rec[3])
+				end
+				if i % 500 == 0 then
+					task.wait()
+				end
+			end
+		end)
+	end
+
+	return F
+end
+
+local OptFeature = makeFeature(optimizeInstance, optimizeGlobals)
+local MapFeature = makeFeature(hideInstance, nil)
+
+------------------------------------------------------------------
 -- GUI style helpers
 ------------------------------------------------------------------
 local WHITE = Color3.fromRGB(255, 255, 255)
@@ -331,7 +522,8 @@ local gui = make("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
 
-local WIDTH, HEIGHT, BAR = 300, 306, 38
+local WIDTH, BAR, TABH, PAGE_H = 300, 38, 30, 246
+local HEIGHT = BAR + TABH + PAGE_H
 local CARD_W = WIDTH - 16
 
 local main = make("Frame", {
@@ -435,15 +627,74 @@ do
 	end)
 end
 
+-- Tabs
+local tabBar = make("Frame", {
+	Name = "Tabs",
+	Size = UDim2.new(1, 0, 0, TABH),
+	BackgroundTransparency = 1,
+}, content)
+
+local pageMove = make("Frame", {
+	Name = "PageMove",
+	Size = UDim2.new(1, 0, 0, PAGE_H),
+	Position = UDim2.fromOffset(0, TABH),
+	BackgroundTransparency = 1,
+}, content)
+
+local pageVisual = make("Frame", {
+	Name = "PageVisual",
+	Size = UDim2.new(1, 0, 0, PAGE_H),
+	Position = UDim2.fromOffset(0, TABH),
+	BackgroundTransparency = 1,
+	Visible = false,
+}, content)
+
+local tabs = {}
+local function selectTab(idx)
+	for i, t in ipairs(tabs) do
+		local active = (i == idx)
+		t.page.Visible = active
+		t.btn.TextColor3 = active and WHITE or MUTED
+		if active then
+			t.grad.Color = ColorSequence.new(t.accent, darken(t.accent, 0.55))
+		else
+			t.grad.Color = ColorSequence.new(Color3.fromRGB(52, 46, 92), Color3.fromRGB(36, 32, 66))
+		end
+	end
+end
+
+local function makeTab(idx, text, x, page, accent)
+	local btn = make("TextButton", {
+		Size = UDim2.fromOffset(139, 26),
+		Position = UDim2.fromOffset(x, 2),
+		BackgroundColor3 = WHITE,
+		Text = text,
+		TextColor3 = MUTED,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		AutoButtonColor = false,
+	}, tabBar)
+	corner(btn, 8)
+	local grad = gradient(btn, WHITE, WHITE, 90)
+	tabs[idx] = { btn = btn, grad = grad, page = page, accent = accent }
+	connect(btn.Activated, function()
+		selectTab(idx)
+	end)
+end
+
+makeTab(1, "Move", 8, pageMove, C_FLY)
+makeTab(2, "Visual", 8 + 139 + 6, pageVisual, C_GREEN)
+selectTab(1)
+
 -- Card with colored side bar
-local function makeCard(y, h, accent)
+local function makeCard(parent, y, h, accent)
 	local card = make("Frame", {
 		Size = UDim2.fromOffset(CARD_W, h),
 		Position = UDim2.fromOffset(8, y),
 		BackgroundColor3 = WHITE,
 		BorderSizePixel = 0,
 		ClipsDescendants = true,
-	}, content)
+	}, parent)
 	corner(card, 10)
 	gradient(card, Color3.fromRGB(48, 41, 88), Color3.fromRGB(30, 27, 58), 90)
 	stroke(card, accent, 1.2, 0.5)
@@ -572,22 +823,32 @@ end
 -- Hold button (for Up / Down on mobile)
 local function makeHold(card, x, y, w, text, accent, key)
 	local btn = makeButton(card, x, y, w, 28, text, accent, 14)
+	local function isPress(input)
+		return input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch
+	end
 	connect(btn.InputBegan, function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if isPress(input) then
 			State[key] = true
+			local ch
+			ch = input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					State[key] = false
+					ch:Disconnect()
+				end
+			end)
 		end
 	end)
 	connect(btn.InputEnded, function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if isPress(input) then
 			State[key] = false
 		end
 	end)
 end
 
 ------------------------------------------------------------------
--- Card 1: Fly
+-- Tab 1 (Move): Fly card + Speed card
 ------------------------------------------------------------------
-local flyCard = makeCard(8, 112, C_FLY)
+local flyCard = makeCard(pageMove, 8, 112, C_FLY)
 
 local setFly = makeSwitch(flyCard, 8, "Fly", C_FLY, function(on)
 	State.Fly = on
@@ -606,10 +867,7 @@ local HOLD_W = (CARD_W - 28 - 8) / 2
 makeHold(flyCard, 14, 76, HOLD_W, "Up (hold)", C_FLY, "Up")
 makeHold(flyCard, 14 + HOLD_W + 8, 76, HOLD_W, "Down (hold)", C_FLY2, "Down")
 
-------------------------------------------------------------------
--- Card 2: Speed
-------------------------------------------------------------------
-local speedCard = makeCard(128, 110, C_SPEED)
+local speedCard = makeCard(pageMove, 128, 110, C_SPEED)
 
 makeSwitch(speedCard, 8, "Speed", C_GREEN, function(on)
 	if on then
@@ -634,15 +892,86 @@ makeStepper(speedCard, 74, "Speed", C_SPEED, State.WalkSpeed, 10, function(v)
 	State.WalkSpeed = v
 end)
 
+------------------------------------------------------------------
+-- Tab 2 (Visual): Super Optimize, Delete Map, FPS, Clear Terrain
+------------------------------------------------------------------
+local visCard = makeCard(pageVisual, 8, 146, C_GREEN)
+
+makeSwitch(visCard, 8, "Super Optimize", C_GREEN, function(on)
+	if on then
+		OptFeature.enable()
+	else
+		OptFeature.disable()
+	end
+end)
+
+makeSwitch(visCard, 40, "Delete Map", C_ORANGE, function(on)
+	if on then
+		MapFeature.enable()
+	else
+		MapFeature.disable()
+	end
+end)
+
 make("TextLabel", {
-	Size = UDim2.new(1, -16, 0, 18),
-	Position = UDim2.fromOffset(8, 244),
+	Size = UDim2.fromOffset(84, 28),
+	Position = UDim2.fromOffset(14, 74),
 	BackgroundTransparency = 1,
-	Text = "PC: F = Fly  |  Space/E up  |  Q/Ctrl down",
+	Text = "FPS",
+	TextColor3 = TXT,
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	TextXAlignment = Enum.TextXAlignment.Left,
+}, visCard)
+
+local fpsLabel = make("TextLabel", {
+	Size = UDim2.fromOffset(100, 28),
+	Position = UDim2.fromOffset(CARD_W - 14 - 100, 74),
+	BackgroundTransparency = 1,
+	Text = "--",
+	TextColor3 = C_GREEN,
+	Font = Enum.Font.GothamBold,
+	TextSize = 16,
+	TextXAlignment = Enum.TextXAlignment.Right,
+}, visCard)
+
+local CLEAR_TEXT = "Clear Terrain (rejoin to undo)"
+local clearBtn = makeButton(visCard, 14, 108, CARD_W - 28, 30, CLEAR_TEXT, C_SPEED, 13)
+local pendingClear = false
+connect(clearBtn.Activated, function()
+	if pendingClear then
+		pendingClear = false
+		pcall(function()
+			workspace.Terrain:Clear()
+		end)
+		clearBtn.Text = "Terrain cleared"
+		task.delay(2, function()
+			clearBtn.Text = CLEAR_TEXT
+		end)
+	else
+		pendingClear = true
+		clearBtn.Text = "Tap again to confirm"
+		task.delay(3, function()
+			if pendingClear then
+				pendingClear = false
+				clearBtn.Text = CLEAR_TEXT
+			end
+		end)
+	end
+end)
+
+make("TextLabel", {
+	Size = UDim2.new(1, -24, 0, 44),
+	Position = UDim2.fromOffset(12, 162),
+	BackgroundTransparency = 1,
+	Text = "Delete Map hides the map (players stay visible) and you still stand on it. Only you see these changes. Switch OFF to restore.",
 	TextColor3 = MUTED,
 	Font = Enum.Font.Gotham,
 	TextSize = 12,
-}, content)
+	TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	TextYAlignment = Enum.TextYAlignment.Top,
+}, pageVisual)
 
 ------------------------------------------------------------------
 -- Minimize / keyboard / animation
@@ -676,11 +1005,19 @@ connect(UserInputService.InputBegan, function(input, processed)
 	end
 end)
 
--- Rainbow border + color-cycling title
-connect(RunService.RenderStepped, function()
+-- Rainbow border + color-cycling title + FPS counter
+local fpsAcc, fpsN = 0, 0
+connect(RunService.RenderStepped, function(dt)
 	local t = os.clock()
 	rimGrad.Rotation = (t * 80) % 360
 	titleLabel.TextColor3 = Color3.fromHSV((t * 0.2) % 1, 0.6, 1)
+
+	fpsAcc = fpsAcc + dt
+	fpsN = fpsN + 1
+	if fpsAcc >= 0.5 then
+		fpsLabel.Text = tostring(math.floor(fpsN / fpsAcc + 0.5))
+		fpsAcc, fpsN = 0, 0
+	end
 end)
 
 -- Open animation
@@ -689,7 +1026,7 @@ TweenService:Create(main, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingD
 }):Play()
 
 ------------------------------------------------------------------
--- Close / cleanup
+-- Close / cleanup (restores everything that was changed)
 ------------------------------------------------------------------
 local function cleanup()
 	State.Fly = false
@@ -700,6 +1037,8 @@ local function cleanup()
 	pcall(function()
 		RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
 	end)
+	OptFeature.disable()
+	MapFeature.disable()
 	if speedConn then
 		speedConn:Disconnect()
 		speedConn = nil
@@ -729,7 +1068,7 @@ closeBtn.Activated:Connect(cleanup)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "HoangNamCuToHub",
-		Text = "v3 loaded! Fly + Speed ready.",
+		Text = "v4 loaded! Move + Visual tabs ready.",
 		Duration = 4,
 	})
 end)
