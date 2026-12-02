@@ -1,13 +1,13 @@
 --[[
-    HoangNamCuToHub v6  -  HN FIX LAG
-    Tabs: Main | Info | Server | Rank | Optimize | Settings
+    HoangNamCuToHub v11 CHILLING  -  HN FIX LAG
+    Tabs: Main | Info | Server | Rank | Optimize | Settings | Webhook
       Main     : Fly, Speed (WalkSpeed lock / CFrame), Anti AFK
       Info     : player info, game, players in server, ping, FPS, uptime, equipped pets
       Server   : Hop to a low-player server, Rejoin server
       Rank     : Event Leaderboard + Top Clan rank (Unranked if not in the top), Points/h
       Optimize : max lag reduction (every option can be restored), White/Black screen with stats
       Settings : Stop Script (stops everything and restores the game)
-    Everything is client side and uses standard Roblox APIs (works on Delta and other executors).
+    Client-side UI and visual helpers. Auto-scans client-replicated pet data; PS99 authoritative inventory may remain server-side.
     Controls:
       PC     : F = Fly | RightShift = show/hide menu | Space/E up | Q/Ctrl down
       Mobile : "-" hides the menu and shows the floating HN button (tap it to reopen)
@@ -575,17 +575,6 @@ local function qualityGlobal(list)
 	end
 end
 
-local function fpsGlobal(list)
-	if setfpscap then
-		pcall(setfpscap, 999)
-		list[#list + 1] = {
-			function()
-				pcall(setfpscap, 60)
-			end,
-		}
-	end
-end
-
 local function texturesInst(inst, list)
 	if inst:IsA("Decal") and not isCharacterPart(inst) then
 		setProp(list, inst, "Transparency", 1)
@@ -620,15 +609,60 @@ local function mapInst(inst, list)
 	end
 end
 
+
+
+-- Pet Simulator 99: hide local Lootbag / Coin Drop visuals without destroying instances.
+-- This is a visual-only client optimization; original properties are restored when disabled.
+local function hasNamedAncestor(inst, keywords)
+	local node = inst
+	for _ = 1, 6 do
+		if not node or node == workspace then
+			break
+		end
+		local name = string.lower(node.Name):gsub("[%s_%-]", "")
+		for _, key in ipairs(keywords) do
+			if string.find(name, key, 1, true) then
+				return true
+			end
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+local function hideDropVisual(inst, list, keywords)
+	if not hasNamedAncestor(inst, keywords) then
+		return
+	end
+	if inst:IsA("BasePart") then
+		setProp(list, inst, "LocalTransparencyModifier", 1)
+	elseif inst:IsA("Decal") or inst:IsA("Texture") then
+		setProp(list, inst, "Transparency", 1)
+	elseif inst:IsA("BillboardGui") or inst:IsA("SurfaceGui")
+		or inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+		or inst:IsA("Highlight") then
+		setProp(list, inst, "Enabled", false)
+	end
+end
+
+local function lootbagInst(inst, list)
+	hideDropVisual(inst, list, { "lootbag", "lootbags" })
+end
+
+local function coinDropInst(inst, list)
+	hideDropVisual(inst, list, { "coindrop", "coindrops", "coin", "currencydrop" })
+end
+
 local OPTIONS = {
 	{ label = "No Shadows", inst = shadowsInst, glob = shadowsGlobal, default = true },
 	{ label = "Particles & Effects Off", inst = effectsInst, glob = effectsGlobal, default = true },
 	{ label = "Simple Materials", inst = matsInst, glob = nil, default = true },
 	{ label = "Low Render Quality", inst = nil, glob = qualityGlobal, default = true },
-	{ label = "Unlock FPS", inst = nil, glob = fpsGlobal, default = true },
 	{ label = "Hide Textures / Decals", inst = texturesInst, glob = nil, default = true },
 	{ label = "Hide Other Players", inst = playersInst, glob = nil, default = false },
-	{ label = "Hide Map (Delete Map)", inst = mapInst, glob = nil, default = false },
+	{ label = "Hide Map (Local)", inst = mapInst, glob = nil, default = false },
+	{ label = "Remove Lootbag Effects (PS99)", inst = lootbagInst, glob = nil, default = false },
+	{ label = "Remove Coin Drop Effects (PS99)", inst = coinDropInst, glob = nil, default = false },
 }
 for _, o in ipairs(OPTIONS) do
 	o.F = makeFeature(o.inst, o.glob)
@@ -828,14 +862,20 @@ local function scanRanks()
 	Rank.lastScan = os.time()
 	task.spawn(function()
 		local ok = pcall(function()
-			local guis = {}
-			local n = 0
+			local candidates, seen = {}, {}
 			local function consider(inst)
-				local c = inst.ClassName
-				if c == "SurfaceGui" or c == "BillboardGui" or c == "ScreenGui" then
-					guis[#guis + 1] = inst
+				if not inst or seen[inst] then
+					return
+				end
+				local class = inst.ClassName
+				local namedBoard = nameMatches(inst, EVENT_KEYS) or nameMatches(inst, CLAN_KEYS)
+				if class == "SurfaceGui" or class == "BillboardGui" or class == "ScreenGui" or namedBoard then
+					seen[inst] = true
+					candidates[#candidates + 1] = inst
 				end
 			end
+
+			local n = 0
 			for _, d in ipairs(workspace:GetDescendants()) do
 				consider(d)
 				n = n + 1
@@ -845,7 +885,8 @@ local function scanRanks()
 			end
 			local pg = player:FindFirstChild("PlayerGui")
 			if pg then
-				for _, d in ipairs(pg:GetChildren()) do
+				consider(pg)
+				for _, d in ipairs(pg:GetDescendants()) do
 					consider(d)
 				end
 			end
@@ -854,18 +895,19 @@ local function scanRanks()
 			if clanName == "" then
 				clanName = detectClanName()
 			end
-
 			local eventRank, clanRank, found = nil, nil, 0
-			for _, g in ipairs(guis) do
-				if nameMatches(g, CLAN_KEYS) then
+			for _, board in ipairs(candidates) do
+				if nameMatches(board, CLAN_KEYS) then
 					found = found + 1
-					local r = findRankIn(g, clanName)
-					if r and (not clanRank or r < clanRank) then
-						clanRank = r
+					if clanName ~= "" then
+						local r = findRankIn(board, clanName)
+						if r and (not clanRank or r < clanRank) then
+							clanRank = r
+						end
 					end
-				elseif nameMatches(g, EVENT_KEYS) then
+				elseif nameMatches(board, EVENT_KEYS) then
 					found = found + 1
-					local r = findRankIn(g, player.Name) or findRankIn(g, player.DisplayName)
+					local r = findRankIn(board, player.Name) or findRankIn(board, player.DisplayName)
 					if r and (not eventRank or r < eventRank) then
 						eventRank = r
 					end
@@ -888,87 +930,117 @@ local function rankText(r)
 	return r and ("#" .. tostring(r)) or "Unranked"
 end
 
--- Pets (best effort: pet models owned by you, or Backpack tools)
-local function ownerMatches(m)
-	local keys = { "Owner", "OwnerId", "OwnerName", "Player", "PlayerName", "UserId" }
-	for _, k in ipairs(keys) do
-		local a = m:GetAttribute(k)
-		if a ~= nil and (a == player.UserId or a == player.Name or a == player.DisplayName or tostring(a) == tostring(player.UserId)) then
-			return true
-		end
-		local v = m:FindFirstChild(k)
-		if v and v:IsA("ValueBase") then
-			local val = v.Value
-			if val == player or val == player.UserId or val == player.Name then
-				return true
-			end
-		end
-	end
-	return false
-end
-
+-- Automatic pet reader (client-replicated data only).
+-- PS99's authoritative inventory is server-side; this scanner does not invoke
+-- undocumented remotes or claim access to data the client has not received.
 local function getPets()
-	local counts, order = {}, {}
-	local total = 0
-	local function add(n)
-		n = tostring(n)
-		if not counts[n] then
-			counts[n] = 0
-			order[#order + 1] = n
-		end
-		counts[n] = counts[n] + 1
-		total = total + 1
-	end
+    local counts, order = {}, {}
+    local total = 0
+    local sources = {}
 
-	local roots = { workspace }
-	local things = workspace:FindFirstChild("__THINGS")
-	if things then
-		roots[#roots + 1] = things
-	end
-	for _, r in ipairs(roots) do
-		for _, c in ipairs(r:GetChildren()) do
-			if (c:IsA("Folder") or c:IsA("Model")) and string.find(string.lower(c.Name), "pet", 1, true) then
-				for _, m in ipairs(c:GetChildren()) do
-					if ownerMatches(m) then
-						add(m:GetAttribute("PetName") or m:GetAttribute("Name") or m.Name)
-					end
-				end
-			end
-		end
-	end
+    local function add(name, source)
+        if name == nil then return end
+        name = tostring(name)
+        if name == "" or #name > 100 then return end
+        if not counts[name] then
+            counts[name] = 0
+            order[#order + 1] = name
+        end
+        counts[name] = counts[name] + 1
+        total = total + 1
+        sources[source] = true
+    end
 
-	local label = "Pets"
-	if total == 0 then
-		label = "Tools"
-		local bp = player:FindFirstChild("Backpack")
-		if bp then
-			for _, t in ipairs(bp:GetChildren()) do
-				if t:IsA("Tool") then
-					add(t.Name)
-				end
-			end
-		end
-		if player.Character then
-			for _, t in ipairs(player.Character:GetChildren()) do
-				if t:IsA("Tool") then
-					add(t.Name)
-				end
-			end
-		end
-	end
+    local function valueOf(container, keys)
+        for _, key in ipairs(keys) do
+            local attr = container:GetAttribute(key)
+            if attr ~= nil and (type(attr) == "string" or type(attr) == "number") then
+                return attr
+            end
+            local child = container:FindFirstChild(key)
+            if child and child:IsA("ValueBase") then
+                local value = child.Value
+                if type(value) == "string" or type(value) == "number" then
+                    return value
+                end
+            end
+        end
+        return nil
+    end
 
-	if total == 0 then
-		return "No pet data detected (depends on the game)", 0
-	end
-	local parts = {}
-	for i, n in ipairs(order) do
-		if i > 12 then
-			parts[#parts + 1] = "..."
-			break
-		end
-		parts[#parts + 1] = counts[n] > 1 and (n .. " x" .. counts[n]) or n
-	end
-	return label .. " (" .. total .. "): " .. table.concat(parts, ", "), total
+    local function belongsToLocalPlayer(inst)
+        local owner = valueOf(inst, {"Owner", "OwnerId", "OwnerName", "Player", "PlayerName", "UserId"})
+        if owner == nil then return true end
+        return owner == player.UserId
+            or tostring(owner) == tostring(player.UserId)
+            or tostring(owner) == player.Name
+            or tostring(owner) == player.DisplayName
+    end
+
+    local function petName(inst)
+        return valueOf(inst, {"PetName", " petName", "Name", "DisplayName"})
+            or inst:GetAttribute("PetId")
+            or inst.Name
+    end
+
+    local function scanPetContainer(container, source)
+        if not container then return end
+        for _, inst in ipairs(container:GetDescendants()) do
+            if inst:IsA("Model") or inst:IsA("Tool") then
+                local n = petName(inst)
+                local lower = string.lower(tostring(n or ""))
+                local tagged = inst:GetAttribute("PetName") ~= nil
+                    or inst:GetAttribute("PetId") ~= nil
+                    or inst:FindFirstChild("PetName") ~= nil
+                    or string.find(lower, "huge", 1, true) ~= nil
+                    or string.find(lower, "titanic", 1, true) ~= nil
+                    or string.find(lower, "gargantuan", 1, true) ~= nil
+                if tagged and belongsToLocalPlayer(inst) then
+                    add(n, source)
+                end
+            end
+        end
+    end
+
+    -- Scan only replicated, client-visible locations; no private server calls.
+    scanPetContainer(player:FindFirstChild("Inventory"), "Player.Inventory")
+    scanPetContainer(player:FindFirstChild("Pets"), "Player.Pets")
+    scanPetContainer(player:FindFirstChild("EquippedPets"), "Player.EquippedPets")
+    scanPetContainer(player:FindFirstChild("Backpack"), "Backpack")
+    if player.Character then
+        scanPetContainer(player.Character, "Character")
+    end
+
+    local things = workspace:FindFirstChild("__THINGS")
+    if things then
+        for _, child in ipairs(things:GetChildren()) do
+            if string.find(string.lower(child.Name), "pet", 1, true) then
+                scanPetContainer(child, "Workspace.__THINGS." .. child.Name)
+            end
+        end
+    end
+
+    if total == 0 then
+        return "No replicated pet inventory data detected. PS99 may keep inventory server-side.", 0, {}, {}
+    end
+
+    local parts = {}
+    for i, name in ipairs(order) do
+        if i > 30 then
+            parts[#parts + 1] = "..."
+            break
+        end
+        parts[#parts + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
+    end
+
+    local sourceNames = {}
+    for source in pairs(sources) do
+        sourceNames[#sourceNames + 1] = source
+    end
+    table.sort(sourceNames)
+
+    return "Client-visible pets (" .. total .. "): " .. table.concat(parts, ", ")
+        .. "\nSources: " .. table.concat(sourceNames, ", "), total, counts, sources
 end
 
 -- Server hop / rejoin
@@ -981,38 +1053,56 @@ end
 local function hopLowServer()
 	task.spawn(function()
 		setServerStatus("Searching low-player servers...")
-		local url = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId) .. "/servers/Public?sortOrder=Asc&limit=100"
-		local body = httpGet(url)
-		if not body then
-			setServerStatus("Could not load the server list (HTTP blocked?)")
-			return
-		end
-		local ok, data = pcall(function()
-			return HttpService:JSONDecode(body)
-		end)
-		if not ok or type(data) ~= "table" or type(data.data) ~= "table" then
-			setServerStatus("Bad server list response, try again")
-			return
-		end
-		local best
-		for _, s in ipairs(data.data) do
-			if
-				type(s) == "table"
-				and s.id ~= game.JobId
-				and type(s.playing) == "number"
-				and type(s.maxPlayers) == "number"
-				and s.playing < s.maxPlayers - 1
-			then
-				if not best or s.playing < best.playing then
-					best = s
+		local baseUrl = "https://games.roblox.com/v1/games/" .. tostring(game.PlaceId)
+			.. "/servers/Public?sortOrder=Asc&limit=100"
+		local cursor, best = nil, nil
+		-- Scan several pages so the choice is not limited to the first 100 server IDs.
+		for page = 1, 5 do
+			local url = baseUrl
+			if cursor and cursor ~= "" then
+				url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
+			end
+			local body = httpGet(url)
+			if not body then
+				if page == 1 then
+					setServerStatus("Could not load server list (HTTP unavailable)")
+					return
 				end
+				break
+			end
+			local ok, data = pcall(function()
+				return HttpService:JSONDecode(body)
+			end)
+			if not ok or type(data) ~= "table" or type(data.data) ~= "table" then
+				if page == 1 then
+					setServerStatus("Invalid server-list response")
+					return
+				end
+				break
+			end
+			for _, server in ipairs(data.data) do
+				if type(server) == "table"
+					and type(server.id) == "string"
+					and server.id ~= game.JobId
+					and type(server.playing) == "number"
+					and type(server.maxPlayers) == "number"
+					and server.playing < server.maxPlayers
+				then
+					if not best or server.playing < best.playing then
+						best = server
+					end
+				end
+			end
+			cursor = data.nextPageCursor
+			if not cursor or cursor == "" then
+				break
 			end
 		end
 		if not best then
-			setServerStatus("No other server found")
+			setServerStatus("No other public server found")
 			return
 		end
-		setServerStatus("Joining a server with " .. best.playing .. "/" .. best.maxPlayers .. " players...")
+		setServerStatus("Joining server: " .. best.playing .. "/" .. best.maxPlayers .. " players...")
 		local okT, err = pcall(function()
 			TeleportService:TeleportToPlaceInstance(game.PlaceId, best.id, player)
 		end)
@@ -1046,21 +1136,22 @@ end)
 -- GUI helpers
 ------------------------------------------------------------------
 local WHITE = Color3.fromRGB(255, 255, 255)
+-- CHILLING theme: deep charcoal / violet with a relaxed mint accent.
 local C = {
-	bg1 = Color3.fromRGB(12, 26, 52),
-	bg2 = Color3.fromRGB(7, 15, 33),
-	side = Color3.fromRGB(8, 18, 38),
-	card = Color3.fromRGB(14, 30, 58),
-	cardStroke = Color3.fromRGB(46, 90, 150),
-	ice = Color3.fromRGB(189, 228, 255),
-	ice2 = Color3.fromRGB(100, 175, 245),
-	text = Color3.fromRGB(226, 238, 255),
-	muted = Color3.fromRGB(120, 150, 190),
-	green = Color3.fromRGB(90, 230, 160),
-	red = Color3.fromRGB(255, 95, 110),
-	gold = Color3.fromRGB(255, 205, 90),
-	track = Color3.fromRGB(36, 58, 96),
-	dark = Color3.fromRGB(7, 16, 34),
+	bg1 = Color3.fromRGB(25, 23, 43),
+	bg2 = Color3.fromRGB(10, 13, 27),
+	side = Color3.fromRGB(16, 17, 34),
+	card = Color3.fromRGB(27, 27, 49),
+	cardStroke = Color3.fromRGB(83, 75, 126),
+	ice = Color3.fromRGB(190, 174, 255),
+	ice2 = Color3.fromRGB(91, 211, 190),
+	text = Color3.fromRGB(237, 234, 255),
+	muted = Color3.fromRGB(153, 151, 185),
+	green = Color3.fromRGB(91, 220, 171),
+	red = Color3.fromRGB(255, 105, 130),
+	gold = Color3.fromRGB(255, 211, 125),
+	track = Color3.fromRGB(55, 52, 82),
+	dark = Color3.fromRGB(15, 15, 30),
 }
 
 local FONT_BLACK = Enum.Font.GothamBlack
@@ -1185,6 +1276,7 @@ local gui = make("ScreenGui", {
 
 local overlay = make("Frame", {
 	Name = "Overlay",
+	ZIndex = 50,
 	Size = UDim2.new(1, 0, 1, 0),
 	BackgroundColor3 = WHITE,
 	BorderSizePixel = 0,
@@ -1193,6 +1285,7 @@ local overlay = make("Frame", {
 }, gui)
 
 local ovPanel = make("Frame", {
+	ZIndex = 51,
 	Size = UDim2.fromOffset(360, 0),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	AnchorPoint = Vector2.new(0.5, 0.5),
@@ -1206,6 +1299,7 @@ make("UIListLayout", {
 }, ovPanel)
 
 local ovTitle = make("TextLabel", {
+	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 36),
 	BackgroundTransparency = 1,
 	Text = "HN FIX LAG",
@@ -1217,11 +1311,13 @@ local ovTitle = make("TextLabel", {
 local ovLabels, ovValues = {}, {}
 local function addOvRow(label)
 	local row = make("Frame", {
+		ZIndex = 52,
 		Size = UDim2.new(1, 0, 0, 22),
 		BackgroundTransparency = 1,
 		LayoutOrder = ord(ovPanel),
 	}, ovPanel)
 	ovLabels[#ovLabels + 1] = make("TextLabel", {
+		ZIndex = 53,
 		Size = UDim2.new(0.5, 0, 1, 0),
 		BackgroundTransparency = 1,
 		Text = label,
@@ -1230,6 +1326,7 @@ local function addOvRow(label)
 		TextXAlignment = LEFT,
 	}, row)
 	local v = make("TextLabel", {
+		ZIndex = 53,
 		Size = UDim2.new(0.5, 0, 1, 0),
 		Position = UDim2.fromScale(0.5, 0),
 		BackgroundTransparency = 1,
@@ -1251,6 +1348,7 @@ local ovEvent = addOvRow("Event Leaderboard")
 local ovClan = addOvRow("Top Clan")
 
 local ovPets = make("TextLabel", {
+	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 20),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1,
@@ -1265,6 +1363,9 @@ local ovPets = make("TextLabel", {
 
 local ScreenMode = nil -- nil / "white" / "black"
 local ShowStats = true
+local float
+local main
+local whiteSw, blackSw
 
 local function applyScreenMode()
 	local on = ScreenMode ~= nil
@@ -1287,19 +1388,22 @@ local function applyScreenMode()
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not on)
 	end)
+	if float then
+		float.Visible = on or not main.Visible
+	end
 end
 
 ------------------------------------------------------------------
 -- GUI: main window (sidebar + header + pages)
 ------------------------------------------------------------------
-local WIDTH, HEIGHT = 560, 300
+local WIDTH, HEIGHT = 560, 316
 local SIDEBAR_W = 136
 local CONTENT_X = SIDEBAR_W + 8
 local CONTENT_W = WIDTH - CONTENT_X - 8
 local PAGE_Y = 44
 local PAGE_H = HEIGHT - PAGE_Y - 8
 
-local main = make("Frame", {
+main = make("Frame", {
 	Name = "Main",
 	Size = UDim2.fromOffset(WIDTH, HEIGHT),
 	Position = UDim2.new(0.5, -WIDTH / 2, 0.5, -HEIGHT / 2),
@@ -1337,6 +1441,7 @@ local logo = make("Frame", {
 corner(logo, 9)
 gradient(logo, C.ice, C.ice2, 45)
 make("TextLabel", {
+	ZIndex = 101,
 	Size = UDim2.new(1, 0, 1, 0),
 	BackgroundTransparency = 1,
 	Text = "HN",
@@ -1359,7 +1464,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(84, 14),
 	Position = UDim2.fromOffset(50, 28),
 	BackgroundTransparency = 1,
-	Text = "v6",
+	Text = "CHILLING  |  v11",
 	TextColor3 = C.muted,
 	Font = FONT_MED,
 	TextSize = 10,
@@ -1480,7 +1585,7 @@ makeDraggable(header, main, nil)
 makeDraggable(sidebar, main, nil)
 
 -- Pages + sidebar navigation
-local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings" }
+local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook" }
 local pages, navButtons = {}, {}
 
 for i, name in ipairs(TAB_NAMES) do
@@ -1928,9 +2033,11 @@ UI.infoPlayers = addInfoRow(cServer, "Players in server")
 UI.infoPing = addInfoRow(cServer, "Ping")
 UI.infoFps = addInfoRow(cServer, "FPS")
 UI.infoUptime = addInfoRow(cServer, "Uptime (script)")
+local cRoster = newCard(pInfo, "Players in this server")
+UI.rosterLabel = addText(cRoster, "Loading player list...", C.text)
 
-local cPets = newCard(pInfo, "Equipped Pets")
-UI.petsLabel = addText(cPets, "Scanning...", C.text)
+local cPets = newCard(pInfo, "Auto-scanned Pets (client-visible data)")
+UI.petsLabel = addText(cPets, "Auto-scanning...", C.text)
 local petsBtn = addButton(cPets, "Refresh pets")
 
 -- Game name needs one web request, so it loads in the background
@@ -2010,7 +2117,7 @@ refreshRankUI = function()
 end
 
 connect(rankRefreshBtn.Activated, function()
-	rankStatus.Text = "Scanning..."
+	rankStatus.Text = "Auto-scanning..."
 	scanRanks()
 end)
 
@@ -2047,7 +2154,7 @@ local optSwitch = addSwitch(cOpt, "Optimizer", false, function(on)
 end)
 UI.optStatus = addText(cOpt, "Optimizer OFF", C.text)
 local maxBtn = addButton(cOpt, "MAX LAG REDUCTION")
-addText(cOpt, "MAX turns every option below ON. Switch Optimizer OFF to restore everything.")
+addText(cOpt, "MAX turns every option below ON. Hide Other Players and Hide Map can affect gameplay visuals; switch them off if needed. Switch Optimizer OFF to restore supported changes.")
 
 local cWhat = newCard(pOpt, "What To Optimize")
 for _, o in ipairs(OPTIONS) do
@@ -2072,7 +2179,7 @@ connect(maxBtn.Activated, function()
 end)
 
 local cScreen = newCard(pOpt, "Screen Saver")
-local whiteSw, blackSw, statsSw
+local statsSw
 whiteSw = addSwitch(cScreen, "White Screen", false, function(on)
 	if on then
 		ScreenMode = "white"
@@ -2095,7 +2202,7 @@ statsSw = addSwitch(cScreen, "Show Stats on Screen", true, function(on)
 	ShowStats = on
 	applyScreenMode()
 end)
-addText(cScreen, "The screen saver also turns 3D rendering off. Tap the HN button to open the menu again.")
+addText(cScreen, "The screen saver also turns 3D rendering off. Tap the floating HN button above the screen to restore the menu.")
 
 local CLEAR_TEXT = "Clear Terrain (rejoin to undo)"
 local clearBtn = addButton(cScreen, CLEAR_TEXT, C.red, WHITE)
@@ -2155,13 +2262,118 @@ end)
 
 end
 
+------------------------------------------------------------------
+-- Page 7: Webhook (automatic monitoring of newly replicated pet entries)
+------------------------------------------------------------------
+do
+local pWebhook = pages[7]
+local cHook = newCard(pWebhook, "Discord Webhook")
+local webhookUrl = ""
+local webhookEnabled = false
+local webhookKinds = { Huge = true, Titanic = true, Gargantuan = true }
+local webhookStatus
+
+addText(cHook, "Paste a Discord webhook URL. Keep it private: anyone with this URL can post to your channel.")
+addTextBox(cHook, "Webhook URL", "https://discord.com/api/webhooks/...", function(v)
+    webhookUrl = tostring(v or "")
+end)
+
+local function postWebhook(title, body)
+    if webhookUrl == "" then
+        if webhookStatus then webhookStatus.Text = "Paste a webhook URL first." end
+        return false
+    end
+    local req = request or http_request or (syn and syn.request)
+    if not req then
+        if webhookStatus then webhookStatus.Text = "HTTP request is unavailable in this environment." end
+        return false
+    end
+    local payload = HttpService:JSONEncode({
+        username = "HN FIX LAG",
+        embeds = {{
+            title = title,
+            description = body,
+            color = 5814783,
+            footer = { text = "HN FIX LAG | Pet Simulator 99" },
+            timestamp = DateTime.now():ToIsoDate()
+        }}
+    })
+    local ok, response = pcall(req, {
+        Url = webhookUrl,
+        Method = "POST",
+        Headers = { ["Content-Type"] = "application/json" },
+        Body = payload
+    })
+    local code = ok and type(response) == "table" and (response.StatusCode or response.Status or 0) or 0
+    local success = ok and (code == 200 or code == 204)
+    if webhookStatus then
+        webhookStatus.Text = success and "Webhook sent successfully." or "Webhook failed. Check URL / executor HTTP support."
+    end
+    return success
+end
+
+local hookToggle = addSwitch(cHook, "Enable Webhook alerts", false, function(on)
+    webhookEnabled = on
+    webhookStatus.Text = on and "Auto-scanning client-visible pet data. PS99 inventory access depends on replication." or "Webhook alerts OFF."
+end)
+addSwitch(cHook, "Huge", true, function(on) webhookKinds.Huge = on end)
+addSwitch(cHook, "Titanic", true, function(on) webhookKinds.Titanic = on end)
+addSwitch(cHook, "Gargantuan", true, function(on) webhookKinds.Gargantuan = on end)
+local testBtn = addButton(cHook, "Send Test Webhook")
+webhookStatus = addText(cHook, "Webhook alerts OFF. Paste URL and send a test.", C.text)
+connect(testBtn.Activated, function()
+    postWebhook("HN FIX LAG — Test", "Webhook connection test from @" .. player.Name .. " (" .. tostring(player.UserId) .. ").")
+end)
+
+-- Poll automatically for newly visible rare-pet entries.
+-- Initial scan establishes a baseline to avoid sending old inventory as new loot.
+task.spawn(function()
+    local previousCounts = nil
+    while gui and gui.Parent do
+        task.wait(8)
+        if webhookEnabled then
+            local ok, _, _, counts = pcall(getPets)
+            if ok and type(counts) == "table" then
+                if previousCounts then
+                    for petName, count in pairs(counts) do
+                        local oldCount = previousCounts[petName] or 0
+                        if count > oldCount then
+                            local lower = string.lower(petName)
+                            local kind =
+                                string.find(lower, "gargantuan", 1, true) and "Gargantuan"
+                                or (string.find(lower, "titanic", 1, true) and "Titanic")
+                                or (string.find(lower, "huge", 1, true) and "Huge")
+                            if kind and webhookKinds[kind] then
+                                postWebhook(kind .. " pet detected",
+                                    "Account: @" .. player.Name
+                                    .. "\nPet: " .. petName
+                                    .. "\nObserved count: " .. tostring(count)
+                                    .. "\nGame: Pet Simulator 99"
+                                    .. "\nSource: client-replicated data; verify in-game.")
+                            end
+                        end
+                    end
+                end
+                previousCounts = counts
+                if webhookStatus then
+                    webhookStatus.Text = "Auto-scanning client-visible pet data. Inventory access depends on PS99 replication."
+                end
+            end
+        else
+            previousCounts = nil
+        end
+    end
+end)
+end
+
 selectTab(1)
 
 ------------------------------------------------------------------
 -- Floating HN button (shown when the menu is hidden)
 ------------------------------------------------------------------
-local float = make("TextButton", {
+float = make("TextButton", {
 	Name = "FloatHN",
+	ZIndex = 100,
 	Size = UDim2.fromOffset(50, 50),
 	Position = UDim2.new(0, 14, 0.4, 0),
 	BackgroundColor3 = WHITE,
@@ -2184,10 +2396,16 @@ make("TextLabel", {
 
 local function setMenuVisible(v)
 	main.Visible = v
-	float.Visible = not v
+	float.Visible = not v or ScreenMode ~= nil
 end
 
 makeDraggable(float, float, function()
+	if ScreenMode then
+		ScreenMode = nil
+		if whiteSw then whiteSw.set(false, true) end
+		if blackSw then blackSw.set(false, true) end
+		applyScreenMode()
+	end
 	setMenuVisible(true)
 end)
 connect(hideBtn.Activated, function()
@@ -2225,6 +2443,18 @@ local function tickSecond()
 	UI.infoFps.Text = tostring(curFps)
 	UI.infoPlayers.Text = playersText
 	UI.hopPlayers.Text = playersText
+	if UI.rosterLabel then
+		local roster = {}
+		for _, plr in ipairs(Players:GetPlayers()) do
+			local label = plr.DisplayName .. " (@" .. plr.Name .. ")"
+			if plr == player then
+				label = label .. "  [YOU]"
+			end
+			roster[#roster + 1] = label
+		end
+		table.sort(roster)
+		UI.rosterLabel.Text = table.concat(roster, "\n")
+	end
 
 	-- Points per hour (auto pick the first leaderstat when it appears)
 	statTimer = statTimer + 1
@@ -2249,7 +2479,7 @@ local function tickSecond()
 
 	-- Pets and ranks refresh in the background
 	petTimer = petTimer + 1
-	if petTimer >= 10 or UI.lastPets == "" then
+	if petTimer >= 8 or UI.lastPets == "" then
 		petTimer = 0
 		UI.refreshPets()
 	end
