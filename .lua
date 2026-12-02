@@ -1,6 +1,7 @@
 --[[
-    HoangNamCuToHub
-    Features: Fly (adjustable speed) + Player Speed (adjustable, no cap)
+    HoangNamCuToHub v3
+    Fly (CFrame based) + Player Speed (WalkSpeed lock + optional CFrame speed)
+    Colorful animated menu: rainbow border, switches, gradient cards.
     Uses only standard Roblox APIs, so it works on Delta and other executors.
     Controls:
       PC     : F = toggle Fly | WASD = move | Space/E = up | Q/Ctrl = down
@@ -11,6 +12,7 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local StarterGui = game:GetService("StarterGui")
+local TweenService = game:GetService("TweenService")
 
 local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
@@ -19,6 +21,9 @@ local env = (getgenv and getgenv()) or _G
 if env.HoangNamCuToHubCleanup then
 	pcall(env.HoangNamCuToHubCleanup)
 end
+pcall(function()
+	RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
+end)
 
 ------------------------------------------------------------------
 -- State
@@ -27,6 +32,7 @@ local State = {
 	Fly = false,
 	FlySpeed = 60,
 	Speed = false,
+	CSpeed = false,
 	WalkSpeed = 100,
 	OrigSpeed = 16,
 	Up = false,
@@ -85,9 +91,8 @@ local function getGuiParent()
 end
 
 ------------------------------------------------------------------
--- Fly
+-- Input
 ------------------------------------------------------------------
-local flyBV, flyBG
 local controls
 local controlsTried = false
 
@@ -148,98 +153,133 @@ local function getVertical()
 	return v
 end
 
-local function stopFly()
-	if flyBV then
-		flyBV:Destroy()
-		flyBV = nil
-	end
-	if flyBG then
-		flyBG:Destroy()
-		flyBG = nil
+------------------------------------------------------------------
+-- Speed lock (WalkSpeed is re-applied on every event the game could race with)
+------------------------------------------------------------------
+local speedConn
+local busy = false
+
+local function applySpeed()
+	if not State.Speed then
+		return
 	end
 	local hum = getHum()
-	if hum then
-		hum.PlatformStand = false
+	if hum and hum.WalkSpeed ~= State.WalkSpeed then
+		hum.WalkSpeed = State.WalkSpeed
 	end
 end
+
+local function bindHumanoid(hum)
+	if speedConn then
+		speedConn:Disconnect()
+		speedConn = nil
+	end
+	if not hum then
+		return
+	end
+	speedConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+		if busy or not State.Speed then
+			return
+		end
+		if hum.WalkSpeed ~= State.WalkSpeed then
+			busy = true
+			hum.WalkSpeed = State.WalkSpeed
+			busy = false
+		end
+	end)
+end
+
+bindHumanoid(getHum())
+connect(player.CharacterAdded, function(char)
+	bindHumanoid(char:WaitForChild("Humanoid", 10))
+end)
+connect(RunService.Stepped, applySpeed)
+connect(RunService.Heartbeat, applySpeed)
+
+------------------------------------------------------------------
+-- Fly (CFrame based) + CFrame speed
+------------------------------------------------------------------
+local flyPos
 
 local function startFly()
-	local root, hum = getRoot(), getHum()
-	if not root or not hum then
-		return
-	end
-	stopFly()
-
-	flyBV = Instance.new("BodyVelocity")
-	flyBV.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
-	flyBV.Velocity = Vector3.new(0, 0, 0)
-	flyBV.Parent = root
-
-	flyBG = Instance.new("BodyGyro")
-	flyBG.MaxTorque = Vector3.new(math.huge, math.huge, math.huge)
-	flyBG.P = 90000
-	flyBG.D = 500
-	flyBG.CFrame = root.CFrame
-	flyBG.Parent = root
-
-	hum.PlatformStand = true
+	local root = getRoot()
+	flyPos = root and root.Position or nil
 end
 
-connect(RunService.RenderStepped, function()
-	if not State.Fly then
-		return
+local function stopFly()
+	flyPos = nil
+	local root = getRoot()
+	if root then
+		root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
 	end
+end
+
+local function onFrame(dt)
+	if dt > 0.1 then
+		dt = 0.1
+	end
+	applySpeed()
+
 	local hum, root = getHum(), getRoot()
 	local cam = workspace.CurrentCamera
 	if not hum or not root or not cam then
 		return
 	end
-	if not flyBV or flyBV.Parent ~= root or not flyBG or flyBG.Parent ~= root then
-		startFly()
-	end
-	if not flyBV then
-		return
-	end
 
-	local mv = getMoveVector()
-	local dir = cam.CFrame.LookVector * (-mv.Z) + cam.CFrame.RightVector * mv.X
-	dir = dir + Vector3.new(0, getVertical(), 0)
-	if dir.Magnitude > 1 then
-		dir = dir.Unit
-	end
+	if State.Fly then
+		if not flyPos or (root.Position - flyPos).Magnitude > 30 then
+			flyPos = root.Position
+		end
+		local mv = getMoveVector()
+		local dir = cam.CFrame.LookVector * (-mv.Z) + cam.CFrame.RightVector * mv.X + Vector3.new(0, getVertical(), 0)
+		if dir.Magnitude > 1 then
+			dir = dir.Unit
+		end
+		flyPos = flyPos + dir * State.FlySpeed * dt
 
-	flyBV.Velocity = dir * State.FlySpeed
-	flyBG.CFrame = CFrame.new(root.Position, root.Position + cam.CFrame.LookVector)
-end)
-
-------------------------------------------------------------------
--- Player speed (re-applied every frame so games cannot reset it)
-------------------------------------------------------------------
-connect(RunService.Heartbeat, function()
-	if State.Speed then
-		local hum = getHum()
-		if hum and hum.WalkSpeed ~= State.WalkSpeed then
-			hum.WalkSpeed = State.WalkSpeed
+		local look = cam.CFrame.LookVector
+		local flat = Vector3.new(look.X, 0, look.Z)
+		if flat.Magnitude < 0.01 then
+			flat = Vector3.new(0, 0, -1)
+		end
+		root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+		root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
+		root.CFrame = CFrame.new(flyPos, flyPos + flat)
+	elseif State.CSpeed then
+		local md = hum.MoveDirection
+		if md.Magnitude > 0 then
+			root.CFrame = root.CFrame + md * State.WalkSpeed * dt
 		end
 	end
-end)
+end
+
+RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
 ------------------------------------------------------------------
--- GUI
+-- GUI style helpers
 ------------------------------------------------------------------
-local COLOR_BG = Color3.fromRGB(22, 22, 30)
-local COLOR_BAR = Color3.fromRGB(34, 34, 46)
-local COLOR_BTN = Color3.fromRGB(48, 48, 64)
-local COLOR_ON = Color3.fromRGB(46, 160, 87)
-local COLOR_OFF = Color3.fromRGB(170, 50, 60)
-local COLOR_GOLD = Color3.fromRGB(255, 205, 0)
-local COLOR_TEXT = Color3.fromRGB(235, 235, 245)
+local WHITE = Color3.fromRGB(255, 255, 255)
+local TXT = Color3.fromRGB(240, 238, 255)
+local MUTED = Color3.fromRGB(150, 145, 190)
+local TRACK_OFF = Color3.fromRGB(70, 66, 100)
 
-local function corner(inst, r)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, r or 8)
-	c.Parent = inst
-	return c
+local C_FLY = Color3.fromRGB(0, 200, 255)
+local C_FLY2 = Color3.fromRGB(130, 110, 255)
+local C_SPEED = Color3.fromRGB(255, 110, 175)
+local C_GREEN = Color3.fromRGB(70, 225, 125)
+local C_ORANGE = Color3.fromRGB(255, 170, 60)
+
+local RAINBOW = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.00, Color3.fromRGB(255, 60, 90)),
+	ColorSequenceKeypoint.new(0.20, Color3.fromRGB(255, 180, 0)),
+	ColorSequenceKeypoint.new(0.40, Color3.fromRGB(80, 255, 120)),
+	ColorSequenceKeypoint.new(0.60, Color3.fromRGB(0, 200, 255)),
+	ColorSequenceKeypoint.new(0.80, Color3.fromRGB(150, 90, 255)),
+	ColorSequenceKeypoint.new(1.00, Color3.fromRGB(255, 60, 90)),
+})
+
+local function darken(c, f)
+	return Color3.new(c.R * f, c.G * f, c.B * f)
 end
 
 local function make(class, props, parent)
@@ -251,6 +291,34 @@ local function make(class, props, parent)
 	return inst
 end
 
+local function corner(inst, r)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, r or 8)
+	c.Parent = inst
+	return c
+end
+
+local function stroke(inst, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thickness
+	s.Transparency = transparency or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = inst
+	return s
+end
+
+local function gradient(inst, c1, c2, rot)
+	local g = Instance.new("UIGradient")
+	g.Color = ColorSequence.new(c1, c2)
+	g.Rotation = rot or 90
+	g.Parent = inst
+	return g
+end
+
+------------------------------------------------------------------
+-- GUI
+------------------------------------------------------------------
 local guiParent = getGuiParent()
 local old = guiParent:FindFirstChild("HoangNamCuToHub")
 if old then
@@ -263,61 +331,77 @@ local gui = make("ScreenGui", {
 	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
 }, guiParent)
 
-local WIDTH, HEIGHT, BAR = 300, 290, 34
+local WIDTH, HEIGHT, BAR = 300, 306, 38
+local CARD_W = WIDTH - 16
 
 local main = make("Frame", {
 	Name = "Main",
-	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+	Size = UDim2.fromOffset(WIDTH, BAR),
 	Position = UDim2.new(0.5, -WIDTH / 2, 0.5, -HEIGHT / 2),
-	BackgroundColor3 = COLOR_BG,
+	BackgroundColor3 = WHITE,
 	BorderSizePixel = 0,
 	Active = true,
 	ClipsDescendants = true,
 }, gui)
-corner(main, 12)
+corner(main, 14)
+gradient(main, Color3.fromRGB(32, 22, 62), Color3.fromRGB(12, 14, 34), 90)
 
+-- Rainbow rotating border
+local rim = stroke(main, WHITE, 2.5, 0)
+local rimGrad = Instance.new("UIGradient")
+rimGrad.Color = RAINBOW
+rimGrad.Parent = rim
+
+-- Title bar
+local TITLE_COLOR = Color3.fromRGB(40, 30, 74)
 local title = make("Frame", {
 	Name = "Title",
 	Size = UDim2.new(1, 0, 0, BAR),
-	BackgroundColor3 = COLOR_BAR,
+	BackgroundColor3 = TITLE_COLOR,
 	BorderSizePixel = 0,
 }, main)
-corner(title, 12)
+corner(title, 14)
+make("Frame", {
+	Size = UDim2.new(1, 0, 0, 14),
+	Position = UDim2.new(0, 0, 1, -14),
+	BackgroundColor3 = TITLE_COLOR,
+	BorderSizePixel = 0,
+}, title)
 
-make("TextLabel", {
-	Size = UDim2.new(1, -80, 1, 0),
-	Position = UDim2.fromOffset(12, 0),
+local titleLabel = make("TextLabel", {
+	Size = UDim2.new(1, -84, 1, 0),
+	Position = UDim2.fromOffset(14, 0),
 	BackgroundTransparency = 1,
 	Text = "HoangNamCuToHub",
-	TextColor3 = COLOR_GOLD,
-	Font = Enum.Font.SourceSansBold,
-	TextSize = 20,
+	TextColor3 = WHITE,
+	Font = Enum.Font.GothamBold,
+	TextSize = 18,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, title)
 
 local minBtn = make("TextButton", {
-	Size = UDim2.fromOffset(28, 24),
-	Position = UDim2.new(1, -66, 0, 5),
-	BackgroundColor3 = COLOR_BTN,
+	Size = UDim2.fromOffset(22, 22),
+	Position = UDim2.new(1, -56, 0, 8),
+	BackgroundColor3 = Color3.fromRGB(255, 189, 46),
 	Text = "-",
-	TextColor3 = COLOR_TEXT,
-	Font = Enum.Font.SourceSansBold,
-	TextSize = 20,
-	AutoButtonColor = true,
-}, title)
-corner(minBtn, 6)
-
-local closeBtn = make("TextButton", {
-	Size = UDim2.fromOffset(28, 24),
-	Position = UDim2.new(1, -34, 0, 5),
-	BackgroundColor3 = COLOR_OFF,
-	Text = "X",
-	TextColor3 = COLOR_TEXT,
-	Font = Enum.Font.SourceSansBold,
+	TextColor3 = Color3.fromRGB(70, 40, 0),
+	Font = Enum.Font.GothamBold,
 	TextSize = 16,
 	AutoButtonColor = true,
 }, title)
-corner(closeBtn, 6)
+corner(minBtn, 11)
+
+local closeBtn = make("TextButton", {
+	Size = UDim2.fromOffset(22, 22),
+	Position = UDim2.new(1, -30, 0, 8),
+	BackgroundColor3 = Color3.fromRGB(255, 95, 87),
+	Text = "x",
+	TextColor3 = Color3.fromRGB(90, 10, 10),
+	Font = Enum.Font.GothamBold,
+	TextSize = 14,
+	AutoButtonColor = true,
+}, title)
+corner(closeBtn, 11)
 
 local content = make("Frame", {
 	Name = "Content",
@@ -351,80 +435,122 @@ do
 	end)
 end
 
--- Toggle button
-local function makeToggle(text, y, onChange)
-	local btn = make("TextButton", {
-		Size = UDim2.new(1, -24, 0, 36),
-		Position = UDim2.fromOffset(12, y),
-		BackgroundColor3 = COLOR_OFF,
-		Text = text .. ": OFF",
-		TextColor3 = COLOR_TEXT,
-		Font = Enum.Font.SourceSansBold,
-		TextSize = 20,
-		AutoButtonColor = true,
+-- Card with colored side bar
+local function makeCard(y, h, accent)
+	local card = make("Frame", {
+		Size = UDim2.fromOffset(CARD_W, h),
+		Position = UDim2.fromOffset(8, y),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
 	}, content)
-	corner(btn, 8)
+	corner(card, 10)
+	gradient(card, Color3.fromRGB(48, 41, 88), Color3.fromRGB(30, 27, 58), 90)
+	stroke(card, accent, 1.2, 0.5)
+	local bar = make("Frame", {
+		Size = UDim2.new(0, 4, 1, 0),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+	}, card)
+	gradient(bar, accent, darken(accent, 0.55), 90)
+	return card
+end
+
+-- Switch (label on the left, sliding switch on the right)
+local function makeSwitch(card, y, text, accent, onChange)
+	make("TextLabel", {
+		Size = UDim2.fromOffset(160, 28),
+		Position = UDim2.fromOffset(14, y),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = TXT,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
+		TextXAlignment = Enum.TextXAlignment.Left,
+	}, card)
+
+	local track = make("TextButton", {
+		Size = UDim2.fromOffset(46, 24),
+		Position = UDim2.fromOffset(CARD_W - 14 - 46, y + 2),
+		BackgroundColor3 = TRACK_OFF,
+		Text = "",
+		AutoButtonColor = false,
+	}, card)
+	corner(track, 12)
+
+	local knob = make("Frame", {
+		Size = UDim2.fromOffset(18, 18),
+		Position = UDim2.fromOffset(3, 3),
+		BackgroundColor3 = WHITE,
+		BorderSizePixel = 0,
+	}, track)
+	corner(knob, 9)
 
 	local on = false
 	local function set(v)
 		on = v
-		btn.Text = text .. ": " .. (on and "ON" or "OFF")
-		btn.BackgroundColor3 = on and COLOR_ON or COLOR_OFF
+		TweenService:Create(knob, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+			Position = UDim2.fromOffset(on and 25 or 3, 3),
+		}):Play()
+		TweenService:Create(track, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+			BackgroundColor3 = on and accent or TRACK_OFF,
+		}):Play()
 		onChange(on)
 	end
-	connect(btn.Activated, function()
+	connect(track.Activated, function()
 		set(not on)
 	end)
 	return set
 end
 
+-- Glossy colored button
+local function makeButton(card, x, y, w, h, text, accent, textSize)
+	local btn = make("TextButton", {
+		Size = UDim2.fromOffset(w, h),
+		Position = UDim2.fromOffset(x, y),
+		BackgroundColor3 = WHITE,
+		Text = text,
+		TextColor3 = WHITE,
+		Font = Enum.Font.GothamBold,
+		TextSize = textSize or 16,
+		AutoButtonColor = true,
+	}, card)
+	corner(btn, 8)
+	gradient(btn, accent, darken(accent, 0.6), 90)
+	return btn
+end
+
 -- Stepper: label, [-] [textbox] [+]
-local function makeStepper(labelText, y, initial, step, onChange)
+local function makeStepper(card, y, labelText, accent, initial, step, onChange)
 	make("TextLabel", {
-		Size = UDim2.fromOffset(90, 32),
-		Position = UDim2.fromOffset(12, y),
+		Size = UDim2.fromOffset(84, 28),
+		Position = UDim2.fromOffset(14, y),
 		BackgroundTransparency = 1,
 		Text = labelText,
-		TextColor3 = COLOR_TEXT,
-		Font = Enum.Font.SourceSansBold,
-		TextSize = 18,
+		TextColor3 = TXT,
+		Font = Enum.Font.GothamBold,
+		TextSize = 14,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, content)
+	}, card)
 
-	local minus = make("TextButton", {
-		Size = UDim2.fromOffset(32, 32),
-		Position = UDim2.fromOffset(106, y),
-		BackgroundColor3 = COLOR_BTN,
-		Text = "-",
-		TextColor3 = COLOR_TEXT,
-		Font = Enum.Font.SourceSansBold,
-		TextSize = 22,
-	}, content)
-	corner(minus, 6)
+	local minus = makeButton(card, 102, y, 30, 28, "-", accent, 18)
 
 	local box = make("TextBox", {
-		Size = UDim2.fromOffset(110, 32),
-		Position = UDim2.fromOffset(142, y),
-		BackgroundColor3 = COLOR_BAR,
+		Size = UDim2.fromOffset(100, 28),
+		Position = UDim2.fromOffset(136, y),
+		BackgroundColor3 = Color3.fromRGB(20, 18, 42),
 		Text = tostring(initial),
 		PlaceholderText = "number",
-		TextColor3 = COLOR_GOLD,
-		Font = Enum.Font.SourceSansBold,
-		TextSize = 18,
+		PlaceholderColor3 = MUTED,
+		TextColor3 = accent,
+		Font = Enum.Font.GothamBold,
+		TextSize = 15,
 		ClearTextOnFocus = false,
-	}, content)
-	corner(box, 6)
+	}, card)
+	corner(box, 8)
+	stroke(box, accent, 1, 0.4)
 
-	local plus = make("TextButton", {
-		Size = UDim2.fromOffset(32, 32),
-		Position = UDim2.fromOffset(256, y),
-		BackgroundColor3 = COLOR_BTN,
-		Text = "+",
-		TextColor3 = COLOR_TEXT,
-		Font = Enum.Font.SourceSansBold,
-		TextSize = 22,
-	}, content)
-	corner(plus, 6)
+	local plus = makeButton(card, 240, y, 30, 28, "+", accent, 18)
 
 	local value = initial
 	local function apply(n)
@@ -443,33 +569,9 @@ local function makeStepper(labelText, y, initial, step, onChange)
 	end)
 end
 
--- Fly toggle + speed
-local setFly = makeToggle("Fly", 10, function(on)
-	State.Fly = on
-	if on then
-		startFly()
-	else
-		stopFly()
-	end
-end)
-
-makeStepper("Fly Speed", 54, State.FlySpeed, 10, function(v)
-	State.FlySpeed = v
-end)
-
--- Up / Down (hold) for mobile
-local function holdButton(text, x, key)
-	local btn = make("TextButton", {
-		Size = UDim2.new(0.5, -18, 0, 34),
-		Position = UDim2.new(x, x == 0 and 12 or 6, 0, 96),
-		BackgroundColor3 = COLOR_BTN,
-		Text = text,
-		TextColor3 = COLOR_TEXT,
-		Font = Enum.Font.SourceSansBold,
-		TextSize = 18,
-		AutoButtonColor = true,
-	}, content)
-	corner(btn, 8)
+-- Hold button (for Up / Down on mobile)
+local function makeHold(card, x, y, w, text, accent, key)
+	local btn = makeButton(card, x, y, w, 28, text, accent, 14)
 	connect(btn.InputBegan, function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			State[key] = true
@@ -481,15 +583,40 @@ local function holdButton(text, x, key)
 		end
 	end)
 end
-holdButton("Up (hold)", 0, "Up")
-holdButton("Down (hold)", 0.5, "Down")
 
--- Speed toggle + value
-local setSpeed = makeToggle("Speed", 144, function(on)
+------------------------------------------------------------------
+-- Card 1: Fly
+------------------------------------------------------------------
+local flyCard = makeCard(8, 112, C_FLY)
+
+local setFly = makeSwitch(flyCard, 8, "Fly", C_FLY, function(on)
+	State.Fly = on
+	if on then
+		startFly()
+	else
+		stopFly()
+	end
+end)
+
+makeStepper(flyCard, 42, "Fly Speed", C_FLY, State.FlySpeed, 10, function(v)
+	State.FlySpeed = v
+end)
+
+local HOLD_W = (CARD_W - 28 - 8) / 2
+makeHold(flyCard, 14, 76, HOLD_W, "Up (hold)", C_FLY, "Up")
+makeHold(flyCard, 14 + HOLD_W + 8, 76, HOLD_W, "Down (hold)", C_FLY2, "Down")
+
+------------------------------------------------------------------
+-- Card 2: Speed
+------------------------------------------------------------------
+local speedCard = makeCard(128, 110, C_SPEED)
+
+makeSwitch(speedCard, 8, "Speed", C_GREEN, function(on)
 	if on then
 		local hum = getHum()
 		State.OrigSpeed = hum and hum.WalkSpeed or 16
 		State.Speed = true
+		bindHumanoid(hum)
 	else
 		State.Speed = false
 		local hum = getHum()
@@ -499,27 +626,43 @@ local setSpeed = makeToggle("Speed", 144, function(on)
 	end
 end)
 
-makeStepper("Speed", 188, State.WalkSpeed, 10, function(v)
+makeSwitch(speedCard, 40, "CFrame Speed", C_ORANGE, function(on)
+	State.CSpeed = on
+end)
+
+makeStepper(speedCard, 74, "Speed", C_SPEED, State.WalkSpeed, 10, function(v)
 	State.WalkSpeed = v
 end)
 
 make("TextLabel", {
-	Size = UDim2.new(1, -24, 0, 32),
-	Position = UDim2.fromOffset(12, 228),
+	Size = UDim2.new(1, -16, 0, 18),
+	Position = UDim2.fromOffset(8, 244),
 	BackgroundTransparency = 1,
-	Text = "Type any number in the box, no limit. PC: F = Fly",
-	TextColor3 = Color3.fromRGB(150, 150, 170),
-	Font = Enum.Font.SourceSans,
-	TextSize = 14,
-	TextWrapped = true,
+	Text = "PC: F = Fly  |  Space/E up  |  Q/Ctrl down",
+	TextColor3 = MUTED,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
 }, content)
 
--- Minimize
+------------------------------------------------------------------
+-- Minimize / keyboard / animation
+------------------------------------------------------------------
 local minimized = false
 connect(minBtn.Activated, function()
 	minimized = not minimized
-	content.Visible = not minimized
-	main.Size = UDim2.fromOffset(WIDTH, minimized and BAR or HEIGHT)
+	local info = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+	if minimized then
+		local tw = TweenService:Create(main, info, { Size = UDim2.fromOffset(WIDTH, BAR) })
+		tw:Play()
+		tw.Completed:Connect(function()
+			if minimized then
+				content.Visible = false
+			end
+		end)
+	else
+		content.Visible = true
+		TweenService:Create(main, info, { Size = UDim2.fromOffset(WIDTH, HEIGHT) }):Play()
+	end
 	minBtn.Text = minimized and "+" or "-"
 end)
 
@@ -533,14 +676,34 @@ connect(UserInputService.InputBegan, function(input, processed)
 	end
 end)
 
+-- Rainbow border + color-cycling title
+connect(RunService.RenderStepped, function()
+	local t = os.clock()
+	rimGrad.Rotation = (t * 80) % 360
+	titleLabel.TextColor3 = Color3.fromHSV((t * 0.2) % 1, 0.6, 1)
+end)
+
+-- Open animation
+TweenService:Create(main, TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+	Size = UDim2.fromOffset(WIDTH, HEIGHT),
+}):Play()
+
 ------------------------------------------------------------------
 -- Close / cleanup
 ------------------------------------------------------------------
 local function cleanup()
 	State.Fly = false
+	State.CSpeed = false
 	State.Up = false
 	State.Down = false
 	stopFly()
+	pcall(function()
+		RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
+	end)
+	if speedConn then
+		speedConn:Disconnect()
+		speedConn = nil
+	end
 	if State.Speed then
 		State.Speed = false
 		local hum = getHum()
@@ -566,7 +729,7 @@ closeBtn.Activated:Connect(cleanup)
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
 		Title = "HoangNamCuToHub",
-		Text = "Loaded! Fly + Speed ready.",
+		Text = "v3 loaded! Fly + Speed ready.",
 		Duration = 4,
 	})
 end)
