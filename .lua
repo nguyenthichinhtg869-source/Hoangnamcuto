@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.6 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.7 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.6",
+	Text = "HN SCRIPT v14.7",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -4767,6 +4767,7 @@ end
 function UI.Farm.petInfTick()
 	if not UI.Farm.petSpeedOn or not UI.Farm.petSpeedInf or not UI.Farm.petInfWarp then
 		UI.Farm.petInfStatus = "off"
+		UI.Farm.petInfDriving = false
 		return
 	end
 	-- Called from two loops (pet loop + multi-tap loop); throttle so the
@@ -4801,6 +4802,7 @@ function UI.Farm.petInfTick()
 	if (UI.Farm.petInfMode or "player") == "player" then
 		local root = getRoot()
 		if root then
+			UI.Farm.petInfDriving = true
 			-- Stand just inside attack range instead of inside the model: the
 			-- character stays un-stuck and the pets orbit right on the breakable.
 			local reach = math.clamp((UI.FarmX and UI.FarmX.attackRange or 24) * 0.30, 3, 8)
@@ -5103,17 +5105,62 @@ function UI.Farm.dumpRemotes()
 end
 
 -- Counts live breakables and their total HP so a before/after test is real.
+-- HP is NOT replicated in PS99: breakable attributes are only
+-- BreakableClass / ParentID / BreakableUID / ParentType / BreakableID / AreaID.
+-- So the ONLY honest kill signal is the instance leaving its folder.
+function UI.Farm.bindKillTracker()
+	if UI.Farm.killBound then
+		return
+	end
+	UI.Farm.killBound = true
+	UI.Farm.kills = UI.Farm.kills or 0
+	UI.Farm.killConn = UI.Farm.killConn or {}
+	local function watch(f)
+		for _, c in ipairs(UI.Farm.killConn) do
+			if c.folder == f then return end
+		end
+		local conn = f.ChildRemoved:Connect(function(ch)
+			if ch:IsA("Model") or ch:IsA("BasePart") then
+				UI.Farm.kills = (UI.Farm.kills or 0) + 1
+			end
+		end)
+		table.insert(UI.Farm.killConn, { folder = f, conn = conn })
+	end
+	for _, f in ipairs(UI.Farm.getBreakableFolders()) do
+		watch(f)
+	end
+	task.spawn(function()
+		while State.Alive do
+			task.wait(10)
+			for _, f in ipairs(UI.Farm.getBreakableFolders()) do
+				watch(f)
+			end
+		end
+	end)
+end
+
+function UI.Farm.coinValue()
+	if not UI.FarmData then return 0 end
+	local cur = UI.FarmData.findCur("coin")
+		or UI.FarmData.findCur("cash")
+		or UI.FarmData.findCur("money")
+	-- findCur returns the tracking entry, the live number is in .inst.Value
+	if cur and cur.inst and cur.inst.Parent then
+		return cur.inst.Value or 0
+	end
+	return 0
+end
+
 function UI.Farm.breakSnapshot()
+	pcall(UI.Farm.bindKillTracker)
 	local list = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
-	local n, hp = 0, 0
+	local n = 0
 	for _, inst in ipairs(list) do
-		if inst.Parent and not UI.FarmX.isBroken(inst) then
+		if inst.Parent then
 			n = n + 1
-			local h = UI.FarmX.healthOf(inst)
-			if h and h > 0 then hp = hp + h end
 		end
 	end
-	return n, hp
+	return n, UI.Farm.kills or 0, UI.Farm.coinValue()
 end
 
 function UI.Farm.getTapFn(inst)
@@ -5308,8 +5355,8 @@ function UI.Farm.multiTap(inst, n)
 			task.wait()
 		end
 	end
-	-- A fired tap is not a confirmed hit. The only proof the game accepted it
-	-- is the breakable losing health or disappearing.
+	-- A fired tap is not a confirmed hit. PS99 does not replicate breakable HP,
+	-- so the only proof is the instance actually leaving its folder.
 	local confirmed = false
 	if not inst.Parent then
 		confirmed = true
@@ -5782,24 +5829,8 @@ function UI.FarmX.healthOf(inst)
 	if ok2 and type(v2) == "number" then
 		return v2
 	end
-	-- PS99 keeps breakable HP on a billboard ("1.2Q / 1.2Q"). Read the current
-	-- value from there so Confirmed Kills is real, not a guess.
-	local okD, desc = pcall(function()
-		return inst:GetDescendants()
-	end)
-	if okD and desc then
-		for _, d in ipairs(desc) do
-			if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
-				local cur = d.Text:match("^%s*([%d%.,]+%s*[a-zA-Z]*)%s*/")
-				if cur then
-					local n = parseFormattedNumber(cur)
-					if n then
-						return n
-					end
-				end
-			end
-		end
-	end
+	-- PS99 does not replicate breakable HP at all (verified: the model only has
+	-- a part, attachments, particles and a mesh). -1 means "unknown".
 	return -1
 end
 
@@ -6915,7 +6946,10 @@ function UI.FarmX.update()
 		local p = UI.FarmX.posOf(target)
 		if p then
 			local d = UI.FarmX.distTo(target) or 0
-			if not UI.FarmX.standFarm then
+			-- Inf Pet drives the character itself; if both teleport the player
+			-- oscillates between two distances and the pets never settle.
+			local infDriving = UI.Farm.petInfDriving
+			if not UI.FarmX.standFarm and not infDriving then
 				UI.FarmX.moveNear(p)
 			end
 			local hp = UI.FarmX.healthOf(target)
@@ -9139,7 +9173,7 @@ function UI.Farm.build()
 			return
 		end
 		UI.Farm.testing = true
-		local n0, hp0 = UI.Farm.breakSnapshot()
+		local n0, k0, c0 = UI.Farm.breakSnapshot()
 		-- Make sure the engines that can actually deal damage are on.
 		UI.Farm.petDamageMode = true
 		UI.Farm.petSpeedInf = true
@@ -9149,16 +9183,24 @@ function UI.Farm.build()
 			pcall(UI.FarmX.start)
 			if UI.farmXSwitch then UI.farmXSwitch.set(true, true) end
 		end
-		UI.farmMultiStatus.Text = string.format("Status: testing 20s... start = %d breakables", n0)
+		UI.farmMultiStatus.Text = string.format(
+			"Status: testing 20s... start = %d breakables, %d kills, %s coins",
+			n0, k0, abbr(c0))
 		task.delay(20, function()
-			local n1, hp1 = UI.Farm.breakSnapshot()
+			local n1, k1, c1 = UI.Farm.breakSnapshot()
 			UI.Farm.testing = false
-			local gone = n0 - n1
-			local dmg = hp0 - hp1
+			local killed = k1 - k0
+			local earned = c1 - c0
+			local verdict
+			if killed > 0 or earned > 0 then
+				verdict = "FARM WORKS"
+			else
+				verdict = "NOTHING BROKE - pets are not reaching the target"
+			end
 			local msg = string.format(
-				"20s RESULT: breakables %d -> %d (broke %d) | HP %s -> %s (damage %s) | mode=%s",
-				n0, n1, gone, abbr(hp0), abbr(hp1), abbr(dmg),
-				tostring(UI.Farm.petInfMode or "player"))
+				"20s RESULT: killed %d breakables | coins %s -> %s (+%s) | map has %d | mode=%s | %s",
+				killed, abbr(c0), abbr(c1), abbr(earned), n1,
+				tostring(UI.Farm.petInfMode or "player"), verdict)
 			local copied = copyText(msg)
 			UI.farmMultiStatus.Text = "Status: " .. msg .. (copied and "  [COPIED]" or "")
 		end)
@@ -9815,7 +9857,8 @@ local function tickSecond()
 		UI.farmTapHitsRow.Text = tostring(UI.Farm.tapHits)
 	end
 	if UI.farmTapConfirmedRow then
-		UI.farmTapConfirmedRow.Text = tostring(UI.Farm.tapConfirmed or 0)
+		pcall(UI.Farm.bindKillTracker)
+		UI.farmTapConfirmedRow.Text = tostring(UI.Farm.kills or 0)
 	end
 	if UI.farmTapRemoteRow then
 		local rem = UI.Farm.tapRemotes
@@ -9830,6 +9873,7 @@ local function tickSecond()
 		if UI.Farm.petSpeedOn and UI.Farm.petSpeedInf then
 			UI.farmPetInfRow.Text = "[" .. tostring(UI.Farm.petInfMode or "player") .. "] "
 				.. tostring(UI.Farm.petInfMoved) .. " pets | " .. tostring(UI.Farm.petInfStatus)
+				.. " | " .. tostring(UI.Farm.kills or 0) .. " kills"
 		else
 			UI.farmPetInfRow.Text = "off"
 		end
@@ -10087,7 +10131,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.6",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.7",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
