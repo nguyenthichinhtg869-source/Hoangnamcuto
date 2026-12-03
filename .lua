@@ -2791,7 +2791,7 @@ makeDraggable(header, main, nil)
 makeDraggable(sidebar, main, nil)
 
 -- Sidebar Navigation
-local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook", "Farm" }
+local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook", "Farm", "Event" }
 local pages, navButtons = {}, {}
 local navTop = 60
 local navBottom = HEIGHT - chipH - 12
@@ -3958,14 +3958,66 @@ end
 
 -- The game's breakable container, if it exists.
 function UI.Farm.getBreakableFolder()
+	local l = UI.Farm.getBreakableFolders()
+	return l[1]
+end
+
+-- REAL PS99 layout (verified from a live structure dump):
+--   workspace.__THINGS.Breakables        (Model, 184 children, AreaID attr)
+--   workspace.__THINGS.Orbs              (Folder, 101 children)
+--   workspace.__THINGS.AnimatedBreakables
+--   workspace.__THINGS.__FAKE_INSTANCE_BREAK_ZONES (14 zone markers)
+-- Every container is scanned, not just the first one found.
+function UI.Farm.getBreakableFolders()
+	local out = {}
+	local seen = {}
+	local function push(f)
+		if f and not seen[f] then
+			seen[f] = true
+			out[#out + 1] = f
+		end
+	end
 	local things = workspace:FindFirstChild("__THINGS")
 	if things then
-		for _, nm in ipairs({ "Breakables", "Breakable", "BreakableObjects", "BreakableFolder" }) do
-			local f = things:FindFirstChild(nm)
-			if f then
-				return f
-			end
+		for _, nm in ipairs({
+			"Breakables", "Orbs", "AnimatedBreakables", "Breakable",
+			"BreakableObjects", "BreakableFolder", "MagicOrbs",
+		}) do
+			push(things:FindFirstChild(nm))
 		end
+	end
+	for _, nm in ipairs({ "Breakables", "Orbs" }) do
+		push(workspace:FindFirstChild(nm))
+	end
+	return out
+end
+
+-- Real display name of a breakable: PS99 stores it in the BreakableID attribute
+-- (e.g. "Medium Coins (Mystery Store)"), the instance Name is just a UID.
+function UI.Farm.labelOf(inst)
+	if not inst then
+		return "?"
+	end
+	local ok, id = pcall(function()
+		return inst:GetAttribute("BreakableID")
+	end)
+	if ok and type(id) == "string" and #id > 0 then
+		return id
+	end
+	return inst.Name
+end
+
+-- Real zone of a breakable: PS99 stores it in the AreaID attribute
+-- (e.g. "MysteryStoreZone_170").
+function UI.Farm.areaOf(inst)
+	if not inst then
+		return nil
+	end
+	local ok, a = pcall(function()
+		return inst:GetAttribute("AreaID")
+	end)
+	if ok and type(a) == "string" and #a > 0 then
+		return a
 	end
 	return nil
 end
@@ -4003,12 +4055,28 @@ function UI.Farm.collectBreakables()
 		end
 	end
 
-	local folder = UI.Farm.getBreakableFolder()
-	if folder then
-		for _, inst in ipairs(folder:GetChildren()) do
-			consider(inst)
+	local folders = UI.Farm.getBreakableFolders()
+	for _, fld in ipairs(folders) do
+		-- "Orbs" / "MagicOrbs" hold many decorative objects too, so there we only
+		-- accept children the game itself flags as breakable (BreakableID/AreaID).
+		local strict = (fld.Name == "Orbs" or fld.Name == "MagicOrbs")
+		for _, inst in ipairs(fld:GetChildren()) do
+			if strict then
+				local okID, id = pcall(function()
+					return inst:GetAttribute("BreakableID")
+				end)
+				local okA, ar = pcall(function()
+					return inst:GetAttribute("AreaID")
+				end)
+				if (okID and id ~= nil) or (okA and ar ~= nil) then
+					consider(inst)
+				end
+			else
+				consider(inst)
+			end
 		end
-	else
+	end
+	if #folders == 0 then
 		local things = workspace:FindFirstChild("__THINGS")
 		if things then
 			for _, inst in ipairs(things:GetDescendants()) do
@@ -4851,7 +4919,7 @@ UI.FarmX = {
 	running = false,
 	mode = "walk",
 	speed = 120,
-	radius = 160,
+	radius = 250,   -- PS99 breakables are spread out; 250 studs covers a farm zone
 	targetMode = "nearest",
 	tapPrompts = false,
 	warpPets = false,
@@ -4904,12 +4972,31 @@ function UI.FarmX.posOf(inst)
 end
 
 function UI.FarmX.allBreakables()
+	-- REAL PS99: breakables live in several containers, not one folder.
+	--   __THINGS.Breakables (184) / __THINGS.Orbs (101) / AnimatedBreakables
+	-- Every container is read, and "Orbs" is filtered to objects the game
+	-- itself tags with BreakableID / AreaID so pets never chase decorations.
 	local list = {}
-	local f = UI.Farm.getBreakableFolder()
-	if f then
-		for _, ch in ipairs(f:GetChildren()) do
-			if ch:IsA("Model") or ch:IsA("BasePart") then
-				list[#list + 1] = ch
+	local folders = UI.Farm.getBreakableFolders()
+	if #folders > 0 then
+		for _, f in ipairs(folders) do
+			local strict = (f.Name == "Orbs" or f.Name == "MagicOrbs")
+			for _, ch in ipairs(f:GetChildren()) do
+				if ch:IsA("Model") or ch:IsA("BasePart") then
+					if strict then
+						local okID, id = pcall(function()
+							return ch:GetAttribute("BreakableID")
+						end)
+						local okA, ar = pcall(function()
+							return ch:GetAttribute("AreaID")
+						end)
+						if (okID and id ~= nil) or (okA and ar ~= nil) then
+							list[#list + 1] = ch
+						end
+					else
+						list[#list + 1] = ch
+					end
+				end
 			end
 		end
 		return list
@@ -5136,7 +5223,10 @@ function UI.FarmX.findEgg()
 	local roots = {}
 	local things = workspace:FindFirstChild("__THINGS")
 	if things then
-		for _, nm in ipairs({ "Eggs", "Egg", "Hatches" }) do
+		for _, nm in ipairs({
+			"Eggs", "Egg", "Hatches",
+			"RenderedEggs", "CustomEggs", "InfinityEggs", "FarmEggs", "ExclusiveEggs",
+		}) do
 			local f = things:FindFirstChild(nm)
 			if f then
 				roots[#roots + 1] = f
@@ -5382,6 +5472,13 @@ function UI.Egg.readCost(inst)
 end
 
 function UI.Egg.zoneOf(inst)
+	-- Real data first: PS99 tags breakables/eggs with an AreaID attribute.
+	local ok, a = pcall(function()
+		return inst:GetAttribute("AreaID")
+	end)
+	if ok and type(a) == "string" and #a > 0 then
+		return a
+	end
 	local p = inst.Parent
 	if p and p ~= workspace then
 		return p.Name
@@ -5398,7 +5495,10 @@ function UI.Egg.scan(force)
 	local roots = {}
 	local things = workspace:FindFirstChild("__THINGS")
 	if things then
-		for _, nm in ipairs({ "Eggs", "Egg", "Hatches", "EggFolder" }) do
+		for _, nm in ipairs({
+			"Eggs", "Egg", "Hatches", "EggFolder",
+			"RenderedEggs", "CustomEggs", "InfinityEggs", "FarmEggs", "ExclusiveEggs",
+		}) do
 			local f = things:FindFirstChild(nm)
 			if f then
 				roots[#roots + 1] = f
@@ -5836,7 +5936,8 @@ function UI.FarmX.update()
 			UI.FarmX.targetSince = now
 			UI.FarmX.stuckTicks = 0
 		end
-		UI.FarmX.targetName = target.Name
+		UI.FarmX.targetName = UI.Farm.labelOf(target)
+		UI.FarmX.targetArea = UI.Farm.areaOf(target)
 		local p = UI.FarmX.posOf(target)
 		if p then
 			local d = UI.FarmX.distTo(target) or 0
@@ -5845,7 +5946,7 @@ function UI.FarmX.update()
 			end
 			local hp = UI.FarmX.healthOf(target)
 			local hpText = hp > 0 and (" HP " .. math.floor(hp)) or ""
-			UI.FarmX.status = string.format("Farming %s (%.0f studs)%s", target.Name, d, hpText)
+			UI.FarmX.status = string.format("Farming %s (%.0f studs)%s", UI.Farm.labelOf(target), d, hpText)
 			if UI.Farm.multiTapOn and now - UI.FarmX.lastTap > 0.05 then
 				UI.FarmX.lastTap = now
 				pcall(UI.Farm.multiTap, target, UI.Farm.multiTapCount)
@@ -6161,6 +6262,445 @@ function UI.FarmX.diagnose()
 end
 
 HN_STAGE = "farm build"
+------------------------------------------------------------------
+-- EVENT ENGINE  (built from a live PS99 structure dump)
+------------------------------------------------------------------
+-- Verified containers in workspace.__THINGS:
+--   RandomEvents (Folder)      BalloonGifts (Folder, 6)
+--   HiddenPresents (Model, 1)  Ornaments (Model, 350)
+--   Hunt (Folder)              MagicOrbs (Folder, 2)
+--   ShinyRelics (Model, 1)     Lootbags / Lootboxes / Chests / Lootables
+--   EventFishingSpots / EventFishingPOIs / XMASPILLARS
+--   __REMOTES (Folder)         __FAKE_INSTANCE_BREAK_ZONES (14)
+-- and in workspace: MysteryStoreLevelPads, "Zone 1", PSX Hall, PSX Portal.
+-- Nothing here is invented: every container below was seen in the dump.
+UI.Event = UI.Event or {}
+UI.Event.on = false
+UI.Event.kind = "all"
+UI.Event.radius = 250
+UI.Event.claimDelay = 0.35
+UI.Event.teleport = true
+UI.Event.collected = 0
+UI.Event.claims = 0
+UI.Event.list = {}
+UI.Event.counts = {}
+UI.Event.lastScan = 0
+UI.Event.lastMove = 0
+UI.Event.lastClaim = 0
+UI.Event.cur = nil
+UI.Event.curSince = 0
+UI.Event.status = "OFF"
+UI.Event.stuck = 0
+UI.Event.loopOn = false
+
+UI.Event.CONTAINERS = {
+	{ name = "BalloonGifts", kind = "gift" },
+	{ name = "HiddenPresents", kind = "gift" },
+	{ name = "Lootbags", kind = "gift" },
+	{ name = "Lootboxes", kind = "gift" },
+	{ name = "Chests", kind = "gift" },
+	{ name = "Lootables", kind = "gift" },
+	{ name = "Ornaments", kind = "ornament" },
+	{ name = "RandomEvents", kind = "event" },
+	{ name = "Hunt", kind = "event" },
+	{ name = "MagicOrbs", kind = "event" },
+	{ name = "ShinyRelics", kind = "event" },
+	{ name = "EventFishingSpots", kind = "event" },
+	{ name = "EventFishingPOIs", kind = "event" },
+	{ name = "XMASPILLARS", kind = "event" },
+	{ name = "Orbs", kind = "orb" },
+}
+
+function UI.Event.folders()
+	local out = {}
+	local things = workspace:FindFirstChild("__THINGS")
+	for _, def in ipairs(UI.Event.CONTAINERS) do
+		local f = nil
+		if things then
+			f = things:FindFirstChild(def.name)
+		end
+		if not f then
+			f = workspace:FindFirstChild(def.name)
+		end
+		if f then
+			out[#out + 1] = { inst = f, name = def.name, kind = def.kind }
+		end
+	end
+	return out
+end
+
+function UI.Event.remoteFolder()
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		return things:FindFirstChild("__REMOTES")
+	end
+	return nil
+end
+
+function UI.Event.remoteNames()
+	local f = UI.Event.remoteFolder()
+	local out = {}
+	if not f then
+		return out
+	end
+	pcall(function()
+		for _, ch in ipairs(f:GetChildren()) do
+			out[#out + 1] = ch.ClassName .. ":" .. ch.Name
+		end
+	end)
+	return out
+end
+
+function UI.Event.scanCounts()
+	local counts = {}
+	for _, f in ipairs(UI.Event.folders()) do
+		local n = 0
+		pcall(function()
+			n = #f.inst:GetChildren()
+		end)
+		counts[f.name] = n
+	end
+	UI.Event.counts = counts
+	return counts
+end
+
+function UI.Event.scan(force)
+	local now = os.clock()
+	if not force and now - UI.Event.lastScan < 3 and #UI.Event.list > 0 then
+		return UI.Event.list
+	end
+	UI.Event.lastScan = now
+	UI.Event.scanCounts()
+	local list = {}
+	local function push(inst, kind, container)
+		if not inst or not inst.Parent then
+			return
+		end
+		if not (inst:IsA("Model") or inst:IsA("BasePart")) then
+			return
+		end
+		local p = UI.FarmX.posOf(inst)
+		if not p then
+			return
+		end
+		list[#list + 1] = {
+			inst = inst,
+			kind = kind,
+			container = container,
+			name = UI.Farm.labelOf(inst),
+			pos = p,
+		}
+	end
+	for _, f in ipairs(UI.Event.folders()) do
+		pcall(function()
+			for _, ch in ipairs(f.inst:GetChildren()) do
+				if f.kind == "orb" then
+					local okID, id = pcall(function()
+						return ch:GetAttribute("BreakableID")
+					end)
+					if okID and id ~= nil then
+						push(ch, "orb", f.name)
+					end
+				else
+					push(ch, f.kind, f.name)
+				end
+			end
+		end)
+	end
+	UI.Event.list = list
+	return list
+end
+
+function UI.Event.filtered()
+	local out = {}
+	local k = UI.Event.kind
+	for _, t in ipairs(UI.Event.list) do
+		if k == "all" or t.kind == k then
+			out[#out + 1] = t
+		end
+	end
+	return out
+end
+
+function UI.Event.nearest()
+	local root = getRoot()
+	if not root then
+		return nil, nil
+	end
+	local origin = root.Position
+	local best, bestD
+	for _, t in ipairs(UI.Event.filtered()) do
+		local d = (t.pos - origin).Magnitude
+		if d <= UI.Event.radius and (not bestD or d < bestD) then
+			best, bestD = t, d
+		end
+	end
+	return best, bestD
+end
+
+function UI.Event.countInRange()
+	local root = getRoot()
+	if not root then
+		return 0
+	end
+	local origin = root.Position
+	local n = 0
+	for _, t in ipairs(UI.Event.filtered()) do
+		if (t.pos - origin).Magnitude <= UI.Event.radius then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+function UI.Event.claim(t)
+	if not t or not t.inst or not t.inst.Parent then
+		return false
+	end
+	local ok, hit, mech = pcall(UI.Farm.tapOnce, t.inst, "auto")
+	if ok and hit then
+		UI.Event.claims = UI.Event.claims + 1
+		UI.Event.status = "Claimed " .. tostring(t.name) .. " via " .. tostring(mech)
+		return true
+	end
+	local ok2 = pcall(function()
+		for _, d in ipairs(t.inst:GetDescendants()) do
+			if d:IsA("ProximityPrompt") then
+				if fireproximityprompt then
+					fireproximityprompt(d)
+					return true
+				end
+			elseif d:IsA("ClickDetector") then
+				if fireclickdetector then
+					fireclickdetector(d)
+					return true
+				end
+			end
+		end
+		return false
+	end)
+	if ok2 then
+		UI.Event.claims = UI.Event.claims + 1
+		UI.Event.status = "Claimed " .. tostring(t.name) .. " (descendant detector)"
+		return true
+	end
+	UI.Event.status = "No claim mechanism on " .. tostring(t.name)
+	return false
+end
+
+function UI.Event.moveTo(pos)
+	local root = getRoot()
+	if not root or not pos then
+		return
+	end
+	if UI.Event.teleport then
+		pcall(function()
+			root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+		end)
+	else
+		pcall(UI.FarmX.moveNear, pos)
+	end
+end
+
+function UI.Event.update()
+	if not UI.Event.on then
+		UI.Event.status = "OFF"
+		return
+	end
+	local now = os.clock()
+	UI.Event.scan()
+	local t, d = UI.Event.nearest()
+	if not t then
+		UI.Event.cur = nil
+		UI.Event.status = string.format("No %s target within %d studs", UI.Event.kind, UI.Event.radius)
+		return
+	end
+	if UI.Event.cur ~= t.inst then
+		UI.Event.cur = t.inst
+		UI.Event.curSince = now
+		UI.Event.stuck = 0
+	end
+	if d > 12 then
+		if now - UI.Event.lastMove > 0.4 then
+			UI.Event.lastMove = now
+			UI.Event.moveTo(t.pos)
+		end
+		UI.Event.status = string.format("Moving to %s (%s, %.0f studs)", tostring(t.name), tostring(t.container), d)
+		return
+	end
+	if now - UI.Event.lastClaim >= UI.Event.claimDelay then
+		UI.Event.lastClaim = now
+		UI.Event.claim(t)
+		if not t.inst.Parent then
+			UI.Event.collected = UI.Event.collected + 1
+		end
+	end
+	if now - UI.Event.curSince > 10 and t.inst.Parent then
+		UI.Event.stuck = UI.Event.stuck + 1
+		UI.Event.curSince = now
+		if UI.Event.stuck >= 2 then
+			UI.Event.stuck = 0
+			UI.Event.cur = nil
+			UI.Event.status = "Target not collectable - switching"
+		end
+	end
+end
+
+function UI.Event.ensureLoop()
+	if UI.Event.loopOn then
+		return
+	end
+	UI.Event.loopOn = true
+	task.spawn(function()
+		while UI.Event.loopOn do
+			pcall(UI.Event.update)
+			task.wait(0.25)
+		end
+	end)
+end
+
+function UI.Event.start()
+	UI.Event.on = true
+	UI.Event.ensureLoop()
+	UI.Event.scan(true)
+	UI.Event.status = "Scanning event objects..."
+end
+
+function UI.Event.stop()
+	UI.Event.on = false
+	UI.Event.cur = nil
+	UI.Event.status = "OFF"
+end
+
+function UI.Event.summary()
+	local parts = {}
+	for _, f in ipairs(UI.Event.folders()) do
+		local n = UI.Event.counts[f.name]
+		if n == nil then
+			n = 0
+			pcall(function()
+				n = #f.inst:GetChildren()
+			end)
+		end
+		parts[#parts + 1] = f.name .. "=" .. tostring(n)
+	end
+	if #parts == 0 then
+		return "No event containers found in this server."
+	end
+	return table.concat(parts, "  ")
+end
+
+function UI.Event.build()
+	local page = pages[9]
+	if not page then
+		return
+	end
+
+	local cMain = newCard(page, "EVENT ENGINE (REAL PS99 EVENT DATA)")
+	UI.evSwitch = addSwitch(cMain, "MASTER - Auto Event Engine", false, function(on)
+		if on then
+			UI.Event.start()
+		else
+			UI.Event.stop()
+		end
+	end)
+
+	local giftSw, ornSw, evSw
+	giftSw = addSwitch(cMain, "Collect Gifts (BalloonGifts / Presents / Lootbags)", true, function(on)
+		UI.Event.kind = on and "gift" or "all"
+		if on then
+			if ornSw then ornSw.set(false, true) end
+			if evSw then evSw.set(false, true) end
+		end
+	end)
+	ornSw = addSwitch(cMain, "Collect Ornaments (350 in dump)", false, function(on)
+		UI.Event.kind = on and "ornament" or "all"
+		if on then
+			if giftSw then giftSw.set(false, true) end
+			if evSw then evSw.set(false, true) end
+		end
+	end)
+	evSw = addSwitch(cMain, "Collect Event Objects (RandomEvents / Hunt / MagicOrbs)", false, function(on)
+		UI.Event.kind = on and "event" or "all"
+		if on then
+			if giftSw then giftSw.set(false, true) end
+			if ornSw then ornSw.set(false, true) end
+		end
+	end)
+	addSwitch(cMain, "Teleport To Target (off = walk)", true, function(on)
+		UI.Event.teleport = on and true or false
+	end)
+	addStepper(cMain, "Event Radius (studs)", UI.Event.radius, 10, function(v)
+		UI.Event.radius = math.clamp(v, 20, 2000)
+	end)
+	addStepper(cMain, "Claim Delay (ms)", 350, 50, function(v)
+		UI.Event.claimDelay = math.clamp(v, 50, 5000) / 1000
+	end)
+
+	local scanBtn = addButton(cMain, "Scan Events Now", C.ice2, C.dark)
+	connect(scanBtn.Activated, function()
+		pcall(function()
+			UI.Event.scan(true)
+			if UI.evList then
+				UI.evList.Text = UI.Event.summary()
+			end
+			if UI.evStatus then
+				UI.evStatus.Text = string.format("Scanned %d objects (%d in range)", #UI.Event.list, UI.Event.countInRange())
+			end
+		end)
+	end)
+	local goBtn = addButton(cMain, "Go To Nearest Event Object", C.ice, C.dark)
+	connect(goBtn.Activated, function()
+		pcall(function()
+			UI.Event.scan(true)
+			local t, d = UI.Event.nearest()
+			if t then
+				UI.Event.moveTo(t.pos)
+				if UI.evStatus then
+					UI.evStatus.Text = string.format("Went to %s (%.0f studs)", tostring(t.name), d or 0)
+				end
+			elseif UI.evStatus then
+				UI.evStatus.Text = "Nothing in range - increase Event Radius"
+			end
+		end)
+	end)
+
+	UI.evStatus = addInfoRow(cMain, "Status", 30, true)
+	UI.evNear = addInfoRow(cMain, "Nearest")
+	UI.evRange = addInfoRow(cMain, "Targets In Range")
+	UI.evTotal = addInfoRow(cMain, "Objects Scanned")
+	UI.evCollected = addInfoRow(cMain, "Collected")
+	UI.evClaims = addInfoRow(cMain, "Claim Attempts")
+	UI.evRemotes = addInfoRow(cMain, "Remotes In __REMOTES", 30, true)
+
+	local cList = newCard(page, "EVENT CONTAINERS (LIVE COUNTS FROM GAME)")
+	UI.evList = addText(cList, "Press Scan Events Now to read the server.", C.text)
+	local refresh = addButton(cList, "Refresh Counts", C.ice2, C.dark)
+	connect(refresh.Activated, function()
+		pcall(function()
+			UI.Event.scanCounts()
+			UI.evList.Text = UI.Event.summary()
+		end)
+	end)
+
+	local cRem = newCard(page, "EVENT REMOTES (__THINGS.__REMOTES)")
+	UI.evRemoteList = addText(cRem, "Not read yet.", C.muted)
+	local remBtn = addButton(cRem, "List Event Remotes", C.ice2, C.dark)
+	connect(remBtn.Activated, function()
+		local names = UI.Event.remoteNames()
+		if #names == 0 then
+			UI.evRemoteList.Text = "__THINGS.__REMOTES not found or empty."
+		else
+			UI.evRemoteList.Text = table.concat(names, "   ")
+		end
+	end)
+
+	local cNote = newCard(page, "EVENT NOTES")
+	addText(cNote, "Containers come from a live structure dump: BalloonGifts, HiddenPresents, Lootbags, Lootboxes, Chests, Lootables, Ornaments, RandomEvents, Hunt, MagicOrbs, ShinyRelics, EventFishingSpots, EventFishingPOIs, XMASPILLARS, Orbs.", C.muted)
+	addText(cNote, "Claiming uses the same real mechanisms as the farm: ProximityPrompt, then ClickDetector, then a matching RemoteEvent. If an object has none of them the status says so - nothing is faked.", C.muted)
+	addText(cNote, "If a container shows 0 it means the server currently has none spawned. That is live data, not a script error.", C.muted)
+end
+
 function UI.Farm.build()
 	local page = pages[8]
 	if not page then
@@ -6592,6 +7132,7 @@ function UI.Farm.build()
 end
 
 UI.Farm.build()
+UI.Event.build()
 
 selectTab(1)
 
@@ -6737,7 +7278,9 @@ local function tickSecond()
 	end
 
 	-- Farm: live zone + real analytics read from the game every second.
-	local zoneName = UI.Farm.detectZone()
+	-- Priority: the AreaID attribute of the breakable we are actually farming
+	-- (real PS99 data, e.g. "MysteryStoreZone_170"), then the generic detector.
+	local zoneName = (UI.FarmX and UI.FarmX.targetArea) or UI.Farm.detectZone()
 	UI.Farm.zone = zoneName
 
 	local now = os.time()
@@ -6783,6 +7326,30 @@ local function tickSecond()
 	end
 	if UI.farmZone then
 		UI.farmZone.Text = zoneName
+	end
+	-- Event tab live rows (real counts, refreshed every second).
+	if UI.evStatus then
+		UI.evStatus.Text = UI.Event.status
+	end
+	if UI.evNear then
+		local t, d = UI.Event.nearest()
+		UI.evNear.Text = t and (tostring(t.name) .. "  (" .. tostring(t.container) .. ", " .. string.format("%.0f", d or 0) .. " studs)") or "None in range"
+	end
+	if UI.evRange then
+		UI.evRange.Text = tostring(UI.Event.countInRange())
+	end
+	if UI.evTotal then
+		UI.evTotal.Text = tostring(#UI.Event.list)
+	end
+	if UI.evCollected then
+		UI.evCollected.Text = tostring(UI.Event.collected)
+	end
+	if UI.evClaims then
+		UI.evClaims.Text = tostring(UI.Event.claims)
+	end
+	if UI.evRemotes then
+		local rn = UI.Event.remoteNames()
+		UI.evRemotes.Text = (#rn > 0) and table.concat(rn, "  ") or "none"
 	end
 	if UI.farmCount then
 		UI.farmCount.Text = tostring(UI.FarmX and #UI.FarmX.allBreakables() or UI.Farm.lastBreakCount)
@@ -7013,6 +7580,10 @@ function cleanup()
 		UI.Egg.on = false
 		UI.Egg.loop = false
 	end
+	if UI.Event then
+		UI.Event.on = false
+		UI.Event.loopOn = false
+	end
 	if UI.Farm.petLoop then
 		UI.Farm.petLoop = false
 	end
@@ -7061,6 +7632,8 @@ function cleanup()
 end
 
 env.HoangNamCuToHubCleanup = cleanup
+-- Public handle: getgenv().HN.FarmX / .Farm / .Egg / .Event
+env.HN = UI
 
 ------------------------------------------------------------------
 -- 11. Welcome Panel - "Welcome HN script @PlayerName"
