@@ -6910,6 +6910,9 @@ SQ.GROUPS = {
 	-- DUMP v2: locked slots are ImageLabel "Locked" inside Frame "ItemSlot".
 	locked = { "locked", "unlock" },
 	itemslot = { "itemslot" },
+	-- DUMP v2: every booth slot is TextButton "ItemSlot" inside Frame "Holder".
+	-- ItemSlot carries PetUI=true, isVisible=true, SurfaceElement=true, Tick=0.
+	holder = { "holder" },
 	machine = { "mysterystoremachine", "machines" },
 	stockbutton = { "stockbutton" },
 }
@@ -7171,6 +7174,155 @@ function SQ.list(group)
 	return f or {}
 end
 
+-- DUMP v2 gives us the real booth-slot signature:
+--   TextButton "ItemSlot" | parent=Holder | PetUI=true isVisible=true
+--   SurfaceElement=true Tick=0
+--   ImageLabel "Locked" is a SIBLING of the unlock button inside ItemSlot.
+-- slotInfo() turns those attributes into a state we can act on, so the engine
+-- stops guessing and only taps slots that are actually locked or empty.
+function SQ.attr(inst, name)
+	local ok, v = pcall(function()
+		return inst:GetAttribute(name)
+	end)
+	if ok then
+		return v
+	end
+	return nil
+end
+
+function SQ.slotInfo(inst)
+	if not inst then
+		return nil
+	end
+	local info = {
+		inst = inst,
+		petui = SQ.attr(inst, "PetUI") == true,
+		visible = SQ.attr(inst, "isVisible"),
+		tick = tonumber(SQ.attr(inst, "Tick")) or 0,
+		locked = false,
+		empty = false,
+	}
+	local okVis, vis = pcall(function()
+		return inst.Visible
+	end)
+	if okVis and vis == false then
+		info.visible = false
+	end
+	if info.visible == nil then
+		info.visible = true
+	end
+	-- A slot is locked when it has a Locked child/sibling that is visible.
+	pcall(function()
+		for _, d in ipairs(inst:GetDescendants()) do
+			local dn = string.lower(d.Name)
+			if string.find(dn, "locked", 1, true) or string.find(dn, "unlock", 1, true) then
+				info.locked = true
+				break
+			end
+		end
+	end)
+	if not info.locked then
+		pcall(function()
+			local par = inst.Parent
+			if par then
+				for _, s in ipairs(par:GetChildren()) do
+					local sn = string.lower(s.Name)
+					if string.find(sn, "locked", 1, true) then
+						info.locked = true
+						break
+					end
+				end
+			end
+		end)
+	end
+	-- Tick is the box tier/count counter the shop writes on a stocked slot.
+	info.empty = (not info.locked) and info.tick <= 0
+	return info
+end
+
+-- Find the actual clickable GuiButton that owns a booth slot. The dump shows
+-- ItemSlot is itself a TextButton, but older layouts wrap it in a Frame with a
+-- separate "UnlockButton" sibling, so check self, children, siblings, parent.
+function SQ.slotButton(inst)
+	if not inst then
+		return nil
+	end
+	local function isBtn(x)
+		local ok, v = pcall(function()
+			return x:IsA("GuiButton")
+		end)
+		return ok and v
+	end
+	if isBtn(inst) then
+		return inst
+	end
+	local found
+	pcall(function()
+		for _, d in ipairs(inst:GetDescendants()) do
+			if isBtn(d) then
+				found = d
+				break
+			end
+		end
+	end)
+	if found then
+		return found
+	end
+	pcall(function()
+		local par = inst.Parent
+		if not par then
+			return
+		end
+		for _, s in ipairs(par:GetChildren()) do
+			if isBtn(s) then
+				found = s
+				break
+			end
+		end
+		if not found and isBtn(par) then
+			found = par
+		end
+	end)
+	return found
+end
+
+-- Aggregate every booth slot in the server: how many are locked, empty, filled.
+function SQ.slots(force)
+	if not force and SQ.slotCache and os.clock() - (SQ.slotCacheT or 0) < 3 then
+		return SQ.slotCache
+	end
+	SQ.scan()
+	local seen = {}
+	local out = { total = 0, locked = 0, empty = 0, filled = 0, list = {} }
+	local function add(inst)
+		if not inst or seen[inst] then
+			return
+		end
+		seen[inst] = true
+		local info = SQ.slotInfo(inst)
+		if not info then
+			return
+		end
+		out.total = out.total + 1
+		if info.locked then
+			out.locked = out.locked + 1
+		elseif info.empty then
+			out.empty = out.empty + 1
+		else
+			out.filled = out.filled + 1
+		end
+		out.list[#out.list + 1] = info
+	end
+	for _, g in ipairs({ "box", "itemslot", "holder" }) do
+		for _, inst in ipairs(SQ.list(g)) do
+			add(inst)
+		end
+	end
+	SQ.slotCache = out
+	SQ.slotCacheT = os.clock()
+	return out
+end
+
 function SQ.nearest(group, maxDist)
 	local root = getRoot()
 	if not root then
@@ -7290,22 +7442,38 @@ function SQ.doUnlock(now)
 	if not SQ.toggles.unlock then
 		return false
 	end
-	local target
-	for _, inst in ipairs(SQ.list("locked")) do
-		local ok, locked = pcall(function()
-			return inst:GetAttribute("Locked")
-		end)
-		local okVis, vis = pcall(function()
-			return inst.Visible
-		end)
-		local visible = (not okVis) or vis ~= false
-		if ((ok and locked == true) or string.find(string.lower(inst.Name), "locked", 1, true)) and visible then
-			target = inst
+	local target, targetBtn
+	-- Prefer a slot the dump tells us is really locked (Locked child visible),
+	-- and press the ItemSlot button that owns it instead of the label itself.
+	local slots = SQ.slots()
+	for _, info in ipairs(slots.list) do
+		if info.locked and info.visible ~= false then
+			target = info.inst
 			break
 		end
 	end
 	if not target then
+		for _, inst in ipairs(SQ.list("locked")) do
+			local ok, locked = pcall(function()
+				return inst:GetAttribute("Locked")
+			end)
+			local okVis, vis = pcall(function()
+				return inst.Visible
+			end)
+			local visible = (not okVis) or vis ~= false
+			if ((ok and locked == true) or string.find(string.lower(inst.Name), "locked", 1, true)) and visible then
+				target = inst
+				break
+			end
+		end
+	end
+	if not target then
 		return false
+	end
+	-- Whatever we matched (ItemSlot Frame, Locked ImageLabel, or the button
+	-- itself), resolve it to a real GuiButton before pressing.
+	if SQ.isGui(target) then
+		targetBtn = SQ.slotButton(target)
 	end
 	-- Do not let one stubborn locked slot starve trade/combine/level forever.
 	SQ.unlockTries = SQ.unlockTries or setmetatable({}, { __mode = "k" })
@@ -7321,7 +7489,7 @@ function SQ.doUnlock(now)
 	-- DUMP v2: Locked is an ImageLabel inside Frame "ItemSlot". The real click is
 	-- the GuiButton that owns that slot, so press the GUI button.
 	if SQ.isGui(target) then
-		local ok, bname = SQ.pressGui(target)
+		local ok, bname = SQ.pressGui(targetBtn or target)
 		if ok then
 			SQ.status = "Unlocked slot via GUI button " .. tostring(bname)
 			SQ.stats.unlocks = SQ.stats.unlocks + 1
@@ -7653,6 +7821,9 @@ function SQ.summary()
 	for _, g in ipairs({ "stock", "combine", "level", "upgrade", "decor", "booth", "collector", "gift", "box", "locked", "machine", "stockbutton" }) do
 		parts[#parts + 1] = g .. "=" .. tostring(#SQ.list(g))
 	end
+	local s = SQ.slots()
+	parts[#parts + 1] = string.format("slots=%d(lock=%d empty=%d full=%d)",
+		s.total, s.locked, s.empty, s.filled)
 	return table.concat(parts, "  ")
 end
 
@@ -7668,7 +7839,7 @@ function SQ.dump()
 	SQ.scan(true)
 	-- Missing groups first, so even a truncated paste still carries the data
 	-- that actually matters (level / collector / gift / box / locked).
-	local order = { "level", "collector", "gift", "box", "locked",
+	local order = { "level", "collector", "gift", "box", "locked", "holder",
 		"stock", "combine", "upgrade", "decor", "pedestal", "booth", "machine", "stockbutton" }
 	local MAX_LINES = 260
 	local function short(inst)
@@ -7681,14 +7852,20 @@ function SQ.dump()
 		local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
 		local click = inst:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
 		local p = UI.FarmX.posOf(inst)
-		return string.format("%s:%s | parent=%s | pr=%d ck=%d | %s,%s,%s | %s",
+		local slot = ""
+		local info = SQ.slotInfo(inst)
+		if info and (info.petui or info.tick > 0 or info.locked) then
+			slot = string.format(" | slot[lock=%s empty=%s tick=%s]",
+				info.locked and "1" or "0", info.empty and "1" or "0", tostring(info.tick))
+		end
+		return string.format("%s:%s | parent=%s | pr=%d ck=%d | %s,%s,%s | %s%s",
 			inst.ClassName, inst.Name,
 			tostring(inst.Parent and inst.Parent.Name),
 			prompt and 1 or 0, click and 1 or 0,
 			p and string.format("%.0f", p.X) or "?",
 			p and string.format("%.0f", p.Y) or "?",
 			p and string.format("%.0f", p.Z) or "?",
-			table.concat(attrs, ","))
+			table.concat(attrs, ","), slot)
 	end
 	for _, g in ipairs(order) do
 		local list = SQ.list(g)
@@ -7826,6 +8003,7 @@ function SQ.build()
 	UI.sqUnlocks = addInfoRow(cSq, "Unlocks")
 	UI.sqLevels = addInfoRow(cSq, "Level Ups")
 	UI.sqGifts = addInfoRow(cSq, "Gifts Opened")
+	UI.sqSlots = addInfoRow(cSq, "Booth Slots")
 
 	local cFound = newCard(page, "SQUISHY OBJECTS FOUND IN THIS SERVER")
 	UI.sqList = addText(cFound, "Press Scan Squishy Objects Now.", C.text)
@@ -8532,6 +8710,11 @@ local function tickSecond()
 	end
 	if UI.sqGifts then
 		UI.sqGifts.Text = tostring(UI.Squishy.stats.gifts)
+	end
+	if UI.sqSlots then
+		local s = UI.Squishy.slots()
+		UI.sqSlots.Text = string.format("%d slots - %d locked, %d empty, %d filled",
+			s.total, s.locked, s.empty, s.filled)
 	end
 	if UI.farmCount then
 		UI.farmCount.Text = tostring(UI.FarmX and #UI.FarmX.allBreakables() or UI.Farm.lastBreakCount)
