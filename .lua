@@ -8,6 +8,11 @@
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
 ]]
 
+-- Self-diagnosing bootstrap: if anything below fails, we still get a visible
+-- error report instead of "nothing happens".
+HN_STAGE = "start"
+local HN_OK, HN_ERR = xpcall(function()
+
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
@@ -35,6 +40,7 @@ end)
 ------------------------------------------------------------------
 -- 1. Core State & Safe Helpers
 ------------------------------------------------------------------
+HN_STAGE = "core state"
 local State = {
 	Fly = false,
 	FlySpeed = 60,
@@ -82,6 +88,7 @@ local function sanitize(n, fallback, minVal, maxVal)
 	return math.clamp(n, minVal or 0, maxVal or 1e9)
 end
 
+HN_STAGE = "gui parent"
 local function getGuiParent()
 	local ok, ui = pcall(function()
 		return gethui and gethui()
@@ -1983,6 +1990,7 @@ if old then
 	old:Destroy()
 end
 
+print("[HN] building GUI...")
 local gui = make("ScreenGui", {
 	Name = "HoangNamCuToHub",
 	ResetOnSpawn = false,
@@ -1992,7 +2000,7 @@ local gui = make("ScreenGui", {
 }, guiParent)
 
 -- ============================================================
--- Screen Saver Dashboard (White / Black) — redesigned v14
+-- Screen Saver Dashboard (White / Black) - redesigned v14
 -- Live game data, farm analytics, pet grid, anti-AFK badge
 -- ============================================================
 local ScreenMode = nil -- nil / "white" / "black"
@@ -2146,7 +2154,7 @@ local ovPlayer = regMuted(make("TextLabel", {
 	Size = UDim2.new(0.55, 0, 0, 18),
 	Position = UDim2.fromOffset(70, 34),
 	BackgroundTransparency = 1,
-	Text = "@" .. player.Name .. "  •  " .. tostring(player.DisplayName),
+	Text = "@" .. player.Name .. "  -  " .. tostring(player.DisplayName),
 	TextColor3 = C.muted,
 	Font = FONT_MED,
 	TextSize = 12,
@@ -2306,7 +2314,7 @@ regTitle(make("TextLabel", {
 	Size = UDim2.new(1, -20, 0, 16),
 	Position = UDim2.fromOffset(12, 8),
 	BackgroundTransparency = 1,
-	Text = "COINS / HOUR — LIVE 60s",
+	Text = "COINS / HOUR - LIVE 60s",
 	TextColor3 = C.ice2,
 	Font = FONT_BOLD,
 	TextSize = 10,
@@ -2363,7 +2371,7 @@ local ovFarmStatus = regValue(make("TextLabel", {
 	Size = UDim2.new(1, 0, 0, 16),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1,
-	Text = "Idle — enable the Farm tab engine",
+	Text = "Idle - enable the Farm tab engine",
 	TextColor3 = C.text,
 	Font = FONT_MED,
 	TextSize = 11,
@@ -2450,7 +2458,7 @@ local ovFooter = regMuted(make("TextLabel", {
 	ZIndex = 53,
 	Size = UDim2.new(1, 0, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "Live data refresh: every 1s   •   Anti-AFK keeps running with the screen on   •   Tap the floating HN button to exit",
+	Text = "Live data refresh: every 1s   -   Anti-AFK keeps running with the screen on   -   Tap the floating HN button to exit",
 	TextColor3 = C.muted,
 	Font = FONT_REG,
 	TextSize = 10,
@@ -2539,7 +2547,7 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 		end
 		return abbr(v)
 	end
-	ovPlayer.Text = "@" .. player.Name .. "  •  " .. tostring(player.DisplayName)
+	ovPlayer.Text = "@" .. player.Name .. "  -  " .. tostring(player.DisplayName)
 	ovUptime.Text = upText
 	ovFps.Text = tostring(curFps) .. " FPS"
 	ovPing.Text = pingText
@@ -2559,14 +2567,14 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 		UI.ovCoin.Text = rt(fs.coinsRate)
 	end
 	ovFarmStatus.Text = (UI.FarmX.on and "ENGINE ON" or "ENGINE OFF")
-		.. " — " .. tostring(UI.FarmX.status)
+		.. " - " .. tostring(UI.FarmX.status)
 		.. "\nTarget: " .. tostring(UI.FarmX.targetName)
-		.. "  •  Drops: " .. tostring(UI.FarmX.dropsCollected)
-		.. "  •  Hatches: " .. tostring(UI.FarmX.hatchesFired)
+		.. "  -  Drops: " .. tostring(UI.FarmX.dropsCollected)
+		.. "  -  Hatches: " .. tostring(UI.FarmX.hatchesFired)
 	ovDiag.Text = "Data: coins " .. (fs.coinsRate and "OK" or "No Data")
-		.. "  •  diamonds " .. (fs.diaRate and "OK" or "No Data")
-		.. "  •  breakables " .. tostring(fs.breakCount)
-		.. "  •  anti-afk " .. (afkOn and "active" or "off")
+		.. "  -  diamonds " .. (fs.diaRate and "OK" or "No Data")
+		.. "  -  breakables " .. tostring(fs.breakCount)
+		.. "  -  anti-afk " .. (afkOn and "active" or "off")
 	pcall(UI.updateOvGraph)
 end
 end
@@ -3505,13 +3513,13 @@ do
 end
 
 ------------------------------------------------------------------
--- Page 5: Optimize – SUPER FIX LAG
+-- Page 5: Optimize - SUPER FIX LAG
 ------------------------------------------------------------------
 do
 	local pOpt = pages[5]
 
 	local cOpt = newCard(pOpt, "SUPER FIX LAG (Client Visual Optimizer)")
-	local ultraBtn = addButton(cOpt, "SUPER FIX LAG – ULTRA MODE", C.ice2, C.dark, 34)
+	local ultraBtn = addButton(cOpt, "SUPER FIX LAG - ULTRA MODE", C.ice2, C.dark, 34)
 	local optSwitch = addSwitch(cOpt, "Enable Custom Optimizer", false, function(on)
 		OptOn = on
 		refreshOptimizer()
@@ -3697,7 +3705,7 @@ do
 
 	connect(testBtn.Activated, function()
 		postWebhook(
-			"HN FIX LAG – Connection Test",
+			"HN FIX LAG - Connection Test",
 			"Player: @" .. player.Name .. " (" .. tostring(player.UserId) .. ")\nStatus: Webhook verified.",
 			5693636
 		)
@@ -4603,7 +4611,7 @@ function UI.Farm.burst()
 end
 
 ------------------------------------------------------------------
--- 7c. REAL FARM ANALYTICS — reads live game data every second
+-- 7c. REAL FARM ANALYTICS - reads live game data every second
 --     Coins / Diamonds / Breakables / Hatches / Drops
 ------------------------------------------------------------------
 UI.FarmData = {
@@ -4753,6 +4761,7 @@ function UI.FarmData.findCur(pattern)
 	return best
 end
 
+HN_STAGE = "analytics"
 function UI.FarmData.update()
 	if os.clock() - UI.FarmData.last < 0.85 then
 		return
@@ -4818,10 +4827,11 @@ function UI.FarmData.summary()
 end
 
 ------------------------------------------------------------------
--- 7d. AUTO FARM ENGINE — real game objects only
+-- 7d. AUTO FARM ENGINE - real game objects only
 --     Walk / teleport to breakables, collect drops, hatch eggs,
 --     claim rewards, rank up, open chests, warp pets.
 ------------------------------------------------------------------
+HN_STAGE = "farm engine"
 UI.FarmX = {
 	on = false,
 	running = false,
@@ -5255,9 +5265,10 @@ function UI.FarmX.warpPets(target)
 end
 
 ------------------------------------------------------------------
--- EGG SYSTEM — scans every egg in the map, knows its price, picks the
+-- EGG SYSTEM - scans every egg in the map, knows its price, picks the
 -- best affordable egg per zone, walks to it and hatches.
 ------------------------------------------------------------------
+HN_STAGE = "egg engine"
 UI.Egg = {
 	on = false,
 	mode = "best",          -- best | bestglobal | nearest | cheapest
@@ -6109,7 +6120,7 @@ end
 function UI.FarmX.diagnose()
 	local lines = {}
 	local function add(name, ok, detail)
-		lines[#lines + 1] = (ok and "[READY] " or "[NO DATA] ") .. name .. (detail and (" — " .. detail) or "")
+		lines[#lines + 1] = (ok and "[READY] " or "[NO DATA] ") .. name .. (detail and (" - " .. detail) or "")
 	end
 	local bf = UI.Farm.getBreakableFolder()
 	add("Breakables", bf ~= nil, bf and (tostring(#bf:GetChildren()) .. " objects") or "workspace.__THINGS.Breakables not found")
@@ -6135,6 +6146,7 @@ function UI.FarmX.diagnose()
 	return text
 end
 
+HN_STAGE = "farm build"
 function UI.Farm.build()
 	local page = pages[8]
 	if not page then
@@ -6145,14 +6157,14 @@ function UI.Farm.build()
 	-- Command center
 	------------------------------------------------------------------
 	local cCmd = newCard(page, "AUTO FARM COMMAND CENTER (REAL GAME DATA)")
-	UI.farmXSwitch = addSwitch(cCmd, "MASTER — Auto Farm Engine", false, function(on)
+	UI.farmXSwitch = addSwitch(cCmd, "MASTER - Auto Farm Engine", false, function(on)
 		if on then
 			UI.FarmX.start()
 		else
 			UI.FarmX.stop()
 		end
 	end)
-	local fullBtn = addButton(cCmd, "⚡ ONE-CLICK FULL FARM (all engines)", C.ice2, C.dark)
+	local fullBtn = addButton(cCmd, "! ONE-CLICK FULL FARM (all engines)", C.ice2, C.dark)
 	connect(fullBtn.Activated, function()
 		pcall(function()
 			UI.Farm.multiTapOn = true
@@ -6263,7 +6275,7 @@ function UI.Farm.build()
 	------------------------------------------------------------------
 	-- Live analytics
 	------------------------------------------------------------------
-	local cAna = newCard(page, "FARM PERFORMANCE — LIVE FROM GAME")
+	local cAna = newCard(page, "FARM PERFORMANCE - LIVE FROM GAME")
 	UI.farmZone = addInfoRow(cAna, "Current Zone")
 	UI.farmCount = addInfoRow(cAna, "Breakables In Range")
 	UI.farmCoinsH = addInfoRow(cAna, "Coins / Hour")
@@ -6339,7 +6351,7 @@ function UI.Farm.build()
 	------------------------------------------------------------------
 	-- Multiple tap
 	------------------------------------------------------------------
-	local cMulti = newCard(page, "MULTIPLE TAP — REAL MECHANISM")
+	local cMulti = newCard(page, "MULTIPLE TAP - REAL MECHANISM")
 	UI.farmMultiSw = addSwitch(cMulti, "Multiple Tap (fires N taps per tick)", false, function(on)
 		UI.Farm.multiTapOn = on and true or false
 		if on then
@@ -6391,7 +6403,7 @@ function UI.Farm.build()
 	------------------------------------------------------------------
 	-- Egg system
 	------------------------------------------------------------------
-	local cEgg = newCard(page, "AUTO HATCH — BEST EGG PER ZONE")
+	local cEgg = newCard(page, "AUTO HATCH - BEST EGG PER ZONE")
 	UI.eggSwitch = addSwitch(cEgg, "AUTO HATCH (best affordable egg)", false, function(on)
 		if on then
 			UI.Egg.start()
@@ -6940,6 +6952,7 @@ TweenService:Create(main, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.Easing
 ------------------------------------------------------------------
 -- 10. Full Cleanup & Restore (Stop Script)
 ------------------------------------------------------------------
+HN_STAGE = "cleanup"
 function cleanup()
 	if not State.Alive then
 		return
@@ -7036,11 +7049,12 @@ end
 env.HoangNamCuToHubCleanup = cleanup
 
 ------------------------------------------------------------------
--- 11. Welcome Panel — "Welcome HN script @PlayerName"
+-- 11. Welcome Panel - "Welcome HN script @PlayerName"
 ------------------------------------------------------------------
 local welcome
 local welcomeClose
 
+HN_STAGE = "welcome"
 local function showWelcome()
 	if not gui or not gui.Parent then
 		return
@@ -7113,7 +7127,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  •  Pet Simulator 99  •  CHILLING v14",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  CHILLING v14",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
@@ -7208,7 +7222,7 @@ task.delay(0.9, showWelcome)
 ------------------------------------------------------------------
 -- 11b. Startup Toast Notification
 ------------------------------------------------------------------
-local NOTICE = "HN script v14 loaded — Welcome " .. player.Name .. "!"
+local NOTICE = "HN script v14 loaded - Welcome " .. player.Name .. "!"
 
 local toast = make("Frame", {
 	Name = "Toast",
@@ -7253,3 +7267,57 @@ pcall(function()
 		Duration = 4,
 	})
 end)
+
+end, function(e)
+	return tostring(e) .. "\n" .. debug.traceback("", 2)
+end) -- xpcall body
+
+if not HN_OK then
+	local msg = tostring(HN_ERR)
+	warn("[HN SCRIPT] load failed at stage '" .. tostring(HN_STAGE) .. "': " .. msg)
+	print("[HN SCRIPT] ERROR @ " .. tostring(HN_STAGE) .. ": " .. msg)
+	pcall(function()
+		local lp = game:GetService("Players").LocalPlayer
+		local pg = lp and lp:FindFirstChild("PlayerGui")
+		if not pg then
+			return
+		end
+		local old = pg:FindFirstChild("HN_ErrorReport")
+		if old then
+			old:Destroy()
+		end
+		local sg = Instance.new("ScreenGui")
+		sg.Name = "HN_ErrorReport"
+		sg.ResetOnSpawn = false
+		sg.DisplayOrder = 9999
+		sg.Parent = pg
+		local f = Instance.new("Frame")
+		f.Size = UDim2.new(0, 460, 0, 190)
+		f.Position = UDim2.new(0.5, -230, 0.5, -95)
+		f.BackgroundColor3 = Color3.fromRGB(28, 22, 52)
+		f.BorderSizePixel = 0
+		f.Parent = sg
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, 12)
+		c.Parent = f
+		local t = Instance.new("TextLabel")
+		t.Size = UDim2.new(1, -24, 1, -24)
+		t.Position = UDim2.new(0, 12, 0, 12)
+		t.BackgroundTransparency = 1
+		t.TextColor3 = Color3.fromRGB(255, 120, 120)
+		t.Font = Enum.Font.Code
+		t.TextSize = 12
+		t.TextWrapped = true
+		t.TextXAlignment = Enum.TextXAlignment.Left
+		t.TextYAlignment = Enum.TextYAlignment.Top
+		t.Text = "HN SCRIPT ERROR\nStage: " .. tostring(HN_STAGE) .. "\n\n" .. msg
+		t.Parent = f
+	end)
+	pcall(function()
+		if setclipboard then
+			setclipboard("HN ERROR @ " .. tostring(HN_STAGE) .. ": " .. msg)
+		end
+	end)
+else
+	print("[HN SCRIPT] loaded OK - menu should be visible (RightShift toggles)")
+end
