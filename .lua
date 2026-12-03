@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v13.1 CHILLING  -  HN FIX LAG (pet reader fixed)
+    HoangNamCuToHub v13.2 CHILLING  -  HN FIX LAG (pet grid + reader v4)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook
@@ -834,11 +834,11 @@ local function refreshOptimizer()
 end
 
 ------------------------------------------------------------------
--- 4. Equipped Pets Reader
+-- 4. Equipped Pets Reader (v4)
 --    Reads the game's own client-side save data (read-only, nothing is sent to
---    the server). Falls back to the old workspace / attribute detection.
+--    the server). Several fallbacks, plus a debug dump for the Info tab.
 ------------------------------------------------------------------
-local PetDiag = { text = "" }
+local PetDiag = { text = "", list = {}, total = 0 }
 local getEquippedPets, getPetInventorySummary
 
 do
@@ -853,8 +853,12 @@ do
 		return nil
 	end
 
+	local function libraryFolder()
+		return game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+	end
+
 	local function libraryClientModule(name)
-		local lib = game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+		local lib = libraryFolder()
 		local client = lib and lib:FindFirstChild("Client")
 		return client and client:FindFirstChild(name)
 	end
@@ -879,14 +883,47 @@ do
 		return nil
 	end
 
+	-- Fallback when require is blocked: look for the save table in memory (getgc)
+	local gcCache = { t = -100, data = nil }
+	local function findSaveViaGC()
+		if type(getgc) ~= "function" then
+			return nil
+		end
+		local now = os.time()
+		if gcCache.data and now - gcCache.t < 60 then
+			return gcCache.data
+		end
+		if not gcCache.data and now - gcCache.t < 30 then
+			return nil
+		end
+		gcCache.t = now
+		gcCache.data = nil
+		local ok, objs = pcall(getgc, true)
+		if not ok or type(objs) ~= "table" then
+			return nil
+		end
+		for i = 1, #objs do
+			local t = objs[i]
+			if type(t) == "table" then
+				local okI, inv = pcall(rawget, t, "Inventory")
+				if okI and type(inv) == "table" then
+					local okP, pets = pcall(rawget, inv, "Pet")
+					if okP and type(pets) == "table" and next(pets) ~= nil then
+						gcCache.data = t
+						break
+					end
+				end
+			end
+		end
+		return gcCache.data
+	end
+
 	local function getSaveData()
 		local data = callGet(safeRequire(libraryClientModule("Save")))
 		if data then
 			return data, "Library.Client.Save"
 		end
-		-- Fallback: the whole Library as one module (Library.Save / Library.Client.Save)
-		local lib = game:GetService("ReplicatedStorage"):FindFirstChild("Library")
-		local libMod = safeRequire(lib)
+		local libMod = safeRequire(libraryFolder())
 		if type(libMod) == "table" then
 			local s = libMod.Save
 			if s == nil and type(libMod.Client) == "table" then
@@ -896,6 +933,10 @@ do
 			if data then
 				return data, "Library module"
 			end
+		end
+		data = findSaveViaGC()
+		if data then
+			return data, "getgc"
 		end
 		return nil, nil
 	end
@@ -937,6 +978,17 @@ do
 		return nil
 	end
 
+	local function resolveList(t, invPets)
+		local list = {}
+		for k, v in pairs(t) do
+			local d = resolveEntry(k, v, invPets)
+			if d then
+				list[#list + 1] = d
+			end
+		end
+		return list
+	end
+
 	local function equippedFromCmds(invPets)
 		local mod = safeRequire(libraryClientModule("PetCmds"))
 		if type(mod) ~= "table" or mod.GetEquipped == nil then
@@ -948,31 +1000,57 @@ do
 		if not ok or type(res) ~= "table" then
 			return nil
 		end
-		local list = {}
-		for k, v in pairs(res) do
-			local d = resolveEntry(k, v, invPets)
-			if d then
-				list[#list + 1] = d
-			end
-		end
-		return list
+		return resolveList(res, invPets)
 	end
 
 	local function equippedFromSave(data, invPets)
-		for _, key in ipairs({ "EquippedPets", "PetsEquipped", "Equipped" }) do
+		for _, key in ipairs({ "EquippedPets", "PetsEquipped", "Equipped", "EquippedPet" }) do
 			local t = data[key]
 			if type(t) == "table" then
-				local list = {}
-				for k, v in pairs(t) do
-					local d = resolveEntry(k, v, invPets)
-					if d then
-						list[#list + 1] = d
-					end
-				end
+				local list = resolveList(t, invPets)
 				if #list > 0 then
 					return list, key
 				end
 			end
+		end
+		-- any top-level table whose name mentions "equip"
+		for k, v in pairs(data) do
+			if type(k) == "string" and type(v) == "table" and string.find(string.lower(k), "equip", 1, true) then
+				local list = resolveList(v, invPets)
+				if #list > 0 then
+					return list, k
+				end
+			end
+		end
+		return nil
+	end
+
+	-- Pet teams: a table of teams plus the index of the active team
+	local function equippedFromTeams(data, invPets)
+		local teams, idx
+		for k, v in pairs(data) do
+			if type(k) == "string" then
+				local lk = string.lower(k)
+				if string.find(lk, "team", 1, true) then
+					if type(v) == "table" and not string.find(lk, "equip", 1, true) then
+						teams = teams or v
+					elseif type(v) == "number" then
+						idx = idx or v
+					end
+				end
+			end
+		end
+		if not teams or not idx then
+			return nil
+		end
+		local team = teams[idx]
+		if type(team) ~= "table" then
+			return nil
+		end
+		local src = type(team.Pets) == "table" and team.Pets or team
+		local list = resolveList(src, invPets)
+		if #list > 0 then
+			return list
 		end
 		return nil
 	end
@@ -1035,7 +1113,21 @@ do
 		return list
 	end
 
-	-- Returns: displayString, totalEquippedCount, countsMap
+	local function weight(id)
+		id = tostring(id or "")
+		if string.find(id, "Gargantuan", 1, true) then
+			return 1
+		end
+		if string.find(id, "Titanic", 1, true) then
+			return 2
+		end
+		if string.find(id, "Huge", 1, true) then
+			return 3
+		end
+		return 4
+	end
+
+	-- Returns: displayString, totalEquippedCount, countsMap  (also fills PetDiag.list)
 	function getEquippedPets()
 		local data, via = getSaveData()
 		local invPets = nil
@@ -1051,19 +1143,25 @@ do
 		if not list and data then
 			local l2, key = equippedFromSave(data, invPets)
 			if l2 then
-				list, source = l2, "Save." .. key
+				list, source = l2, "Save." .. tostring(key)
+			end
+		end
+		if not list and data then
+			local l3 = equippedFromTeams(data, invPets)
+			if l3 then
+				list, source = l3, "Save team"
 			end
 		end
 		if not list then
-			local l3 = equippedFromWorkspace(invPets)
-			if l3 and #l3 > 0 then
-				list, source = l3, "Workspace.__THINGS.Pets + Save"
+			local l4 = equippedFromWorkspace(invPets)
+			if l4 and #l4 > 0 then
+				list, source = l4, "Workspace.__THINGS.Pets + Save"
 			end
 		end
 		if not list then
-			local l4 = equippedFromAttributes()
-			if #l4 > 0 then
-				list, source = l4, "Workspace attributes"
+			local l5 = equippedFromAttributes()
+			if #l5 > 0 then
+				list, source = l5, "Workspace attributes"
 			end
 		end
 
@@ -1075,7 +1173,7 @@ do
 		end
 		PetDiag.text = saveTxt .. " | Source: " .. (source or "none")
 
-		local counts, order, total = {}, {}, 0
+		local counts, order, total, info = {}, {}, 0, {}
 		if list then
 			for _, d in ipairs(list) do
 				local name = petName(d)
@@ -1083,6 +1181,7 @@ do
 					if not counts[name] then
 						counts[name] = 0
 						order[#order + 1] = name
+						info[name] = d
 					end
 					counts[name] = counts[name] + 1
 					total = total + 1
@@ -1090,14 +1189,29 @@ do
 			end
 		end
 
+		table.sort(order, function(a, b)
+			local wa, wb = weight(info[a].id), weight(info[b].id)
+			if wa ~= wb then
+				return wa < wb
+			end
+			return a < b
+		end)
+
+		local grid = {}
+		for _, name in ipairs(order) do
+			local d = info[name]
+			grid[#grid + 1] = { name = name, count = counts[name], id = d.id or d.Id or d.name or d.Name, pt = d.pt, sh = d.sh }
+		end
+		PetDiag.list = grid
+		PetDiag.total = total
+
 		if total == 0 then
 			if not data and not list then
-				return "Cannot read pet data: the game's save module is not accessible here.", 0, {}
+				return "Cannot read pet data: the game's save is not accessible here.", 0, {}
 			end
 			return "No equipped pets found. Equip pets in game, then tap Refresh.", 0, {}
 		end
 
-		table.sort(order)
 		local parts = {}
 		for i, name in ipairs(order) do
 			if i > 25 then
@@ -1140,10 +1254,173 @@ do
 				end
 			end
 		end
-		invCache.text = "Pet inventory: " .. tostring(total) .. " pets | Huge " .. tostring(huge)
-			.. " | Titanic " .. tostring(titanic) .. " | Gargantuan " .. tostring(garg)
+		invCache.text = "Inventory: " .. tostring(total) .. " pets | Huge " .. tostring(huge)
+			.. " | Titanic " .. tostring(titanic) .. " | Garg " .. tostring(garg)
 			.. " | Shiny " .. tostring(shiny)
 		return invCache.text
+	end
+
+	-- Pet icons (best effort, looked up in the game's pet directory)
+	local iconIndex, iconCache = nil, {}
+	local function buildIconIndex()
+		iconIndex = {}
+		local dir = game:GetService("ReplicatedStorage"):FindFirstChild("__DIRECTORY")
+		local pets = dir and dir:FindFirstChild("Pets")
+		if not pets then
+			return
+		end
+		for _, d in ipairs(pets:GetDescendants()) do
+			if d:IsA("ModuleScript") then
+				local key = string.lower(d.Name)
+				if not iconIndex[key] then
+					iconIndex[key] = d
+				end
+			end
+		end
+	end
+
+	function PetDiag.getIcon(id, pt)
+		local cacheKey = tostring(id) .. "|" .. tostring(pt)
+		if iconCache[cacheKey] ~= nil then
+			return iconCache[cacheKey] or nil
+		end
+		iconCache[cacheKey] = false
+		if iconIndex == nil then
+			pcall(buildIconIndex)
+			iconIndex = iconIndex or {}
+		end
+		local m = iconIndex[string.lower(tostring(id))]
+		local mod = m and safeRequire(m)
+		if type(mod) ~= "table" then
+			return nil
+		end
+		local keys = (pt == 1) and { "goldenThumbnail", "GoldenThumbnail", "thumbnail", "Thumbnail" }
+			or { "thumbnail", "Thumbnail" }
+		for _, k in ipairs(keys) do
+			local v = mod[k]
+			if type(v) == "string" and v ~= "" then
+				iconCache[cacheKey] = v
+				return v
+			end
+		end
+		return nil
+	end
+
+	-- Text dump of everything that matters for debugging pet reading
+	function PetDiag.dump()
+		local lines = {}
+		local function add(s)
+			lines[#lines + 1] = s
+		end
+		local function capped(s, n)
+			s = tostring(s)
+			if #s > n then
+				return string.sub(s, 1, n) .. "..."
+			end
+			return s
+		end
+		add("== HN pet debug ==")
+		add("require: " .. type(require) .. " | getgc: " .. tostring(type(getgc) == "function") .. " | setclipboard: " .. tostring(type(setclipboard) == "function"))
+		local data, via = getSaveData()
+		add("Save: " .. (data and ("OK via " .. tostring(via)) or "NOT readable"))
+		if data then
+			local keys = {}
+			for k, v in pairs(data) do
+				local n = ""
+				if type(v) == "table" then
+					local c = 0
+					for _ in pairs(v) do
+						c = c + 1
+					end
+					n = "#" .. tostring(c)
+				end
+				keys[#keys + 1] = tostring(k) .. ":" .. type(v) .. n
+			end
+			table.sort(keys)
+			add("Save keys: " .. capped(table.concat(keys, ", "), 1200))
+			local inv = type(data.Inventory) == "table" and data.Inventory.Pet
+			if type(inv) == "table" then
+				local c, sample = 0, nil
+				for _, d in pairs(inv) do
+					c = c + 1
+					sample = sample or d
+				end
+				add("Inventory.Pet entries: " .. tostring(c))
+				if type(sample) == "table" then
+					local f = {}
+					for k, v in pairs(sample) do
+						f[#f + 1] = tostring(k) .. "=" .. tostring(v)
+					end
+					table.sort(f)
+					add("sample pet: " .. capped(table.concat(f, ", "), 200))
+				end
+			else
+				add("Inventory.Pet: missing")
+			end
+		end
+		local lib = libraryFolder()
+		local client = lib and lib:FindFirstChild("Client")
+		if client then
+			local names = {}
+			for _, c in ipairs(client:GetChildren()) do
+				names[#names + 1] = c.Name
+			end
+			table.sort(names)
+			add("Library.Client modules: " .. capped(table.concat(names, ", "), 900))
+		else
+			add("Library.Client: not found")
+		end
+		local cmds = safeRequire(libraryClientModule("PetCmds"))
+		if type(cmds) == "table" then
+			local fns = {}
+			for k, v in pairs(cmds) do
+				if type(v) == "function" then
+					fns[#fns + 1] = tostring(k)
+				end
+			end
+			table.sort(fns)
+			add("PetCmds functions: " .. capped(table.concat(fns, ", "), 500))
+			if cmds.GetEquipped ~= nil then
+				local ok, res = pcall(function()
+					return cmds.GetEquipped()
+				end)
+				if ok and type(res) == "table" then
+					local c, first = 0, nil
+					for _, v in pairs(res) do
+						c = c + 1
+						first = first or v
+					end
+					add("GetEquipped entries: " .. tostring(c))
+					if type(first) == "table" then
+						local f = {}
+						for k, v in pairs(first) do
+							f[#f + 1] = tostring(k) .. "=" .. tostring(v)
+						end
+						table.sort(f)
+						add("GetEquipped sample: " .. capped(table.concat(f, ", "), 200))
+					elseif first ~= nil then
+						add("GetEquipped sample: " .. capped(first, 100))
+					end
+				else
+					add("GetEquipped failed")
+				end
+			end
+		else
+			add("PetCmds: not readable")
+		end
+		local things = workspace:FindFirstChild("__THINGS")
+		local wsPets = things and things:FindFirstChild("Pets")
+		if wsPets then
+			local kids = wsPets:GetChildren()
+			add("workspace.__THINGS.Pets children: " .. tostring(#kids))
+			if kids[1] then
+				add("first child: " .. capped(kids[1].Name, 60))
+			end
+		else
+			add("workspace.__THINGS.Pets: not found")
+		end
+		add(PetDiag.text)
+		return table.concat(lines, "\n")
 	end
 end
 
@@ -1708,13 +1985,13 @@ local overlay = make("Frame", {
 
 local ovPanel = make("Frame", {
 	ZIndex = 51,
-	Size = UDim2.new(0.88, 0, 0, 0),
+	Size = UDim2.new(0.94, 0, 0, 0),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	AnchorPoint = Vector2.new(0.5, 0.5),
 	Position = UDim2.new(0.5, 0, 0.5, 0),
 	BackgroundTransparency = 1,
 }, overlay)
-make("UISizeConstraint", { MaxSize = Vector2.new(400, 600) }, ovPanel)
+make("UISizeConstraint", { MaxSize = Vector2.new(660, 600) }, ovPanel)
 make("UIListLayout", {
 	Padding = UDim.new(0, 6),
 	SortOrder = Enum.SortOrder.LayoutOrder,
@@ -1731,14 +2008,44 @@ local ovTitle = make("TextLabel", {
 	LayoutOrder = ord(ovPanel),
 }, ovPanel)
 
+local ovBody = make("Frame", {
+	ZIndex = 52,
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	LayoutOrder = ord(ovPanel),
+}, ovPanel)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 14),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	VerticalAlignment = Enum.VerticalAlignment.Top,
+}, ovBody)
+local ovStats = make("Frame", {
+	ZIndex = 52,
+	Size = UDim2.new(0.42, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	LayoutOrder = 1,
+}, ovBody)
+make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, ovStats)
+local ovPetsCol = make("Frame", {
+	ZIndex = 52,
+	Size = UDim2.new(0.54, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	LayoutOrder = 2,
+}, ovBody)
+make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, ovPetsCol)
+
 local ovLabels, ovValues = {}, {}
 local function addOvRow(label)
 	local row = make("Frame", {
 		ZIndex = 52,
 		Size = UDim2.new(1, 0, 0, 22),
 		BackgroundTransparency = 1,
-		LayoutOrder = ord(ovPanel),
-	}, ovPanel)
+		LayoutOrder = ord(ovStats),
+	}, ovStats)
 	ovLabels[#ovLabels + 1] = make("TextLabel", {
 		ZIndex = 53,
 		Size = UDim2.new(0.45, 0, 1, 0),
@@ -1770,19 +2077,45 @@ local ovPoints = addOvRow("Points / Hour")
 local ovEvent = addOvRow("Event Rank")
 local ovClan = addOvRow("Clan Rank")
 
-local ovPets = make("TextLabel", {
+local ovPetsHeader = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 20),
+	BackgroundTransparency = 1,
+	Text = "Equipped Pets (reader v4)",
+	Font = FONT_BLACK,
+	TextSize = 14,
+	TextXAlignment = LEFT,
+	LayoutOrder = ord(ovPetsCol),
+}, ovPetsCol)
+
+-- Status line under the header (count, inventory summary, or the reason pets cannot be read)
+local ovPets = make("TextLabel", {
+	ZIndex = 52,
+	Size = UDim2.new(1, 0, 0, 16),
 	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1,
-	Text = "Equipped Pets: --",
+	Text = "Reading pets...",
 	Font = FONT_MED,
-	TextSize = 13,
+	TextSize = 12,
 	TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Center,
+	TextXAlignment = LEFT,
 	TextYAlignment = Enum.TextYAlignment.Top,
-	LayoutOrder = ord(ovPanel),
-}, ovPanel)
+	LayoutOrder = ord(ovPetsCol),
+}, ovPetsCol)
+
+-- Grid of pet cards (like the game's pet window)
+local ovPetGrid = make("Frame", {
+	ZIndex = 52,
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	LayoutOrder = ord(ovPetsCol),
+}, ovPetsCol)
+make("UIGridLayout", {
+	CellSize = UDim2.new(0.5, -3, 0, 38),
+	CellPadding = UDim2.fromOffset(4, 4),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, ovPetGrid)
 
 local ScreenMode = nil -- nil / "white" / "black"
 local ShowStats = true
@@ -1807,6 +2140,7 @@ local function applyScreenMode()
 		v.TextColor3 = valueColor
 	end
 	ovPets.TextColor3 = valueColor
+	ovPetsHeader.TextColor3 = titleColor
 
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not on)
@@ -2486,6 +2820,7 @@ do
 	UI.petsLabel = addText(cPets, "Scanning equipped pets...", C.text)
 	UI.petsDiag = addText(cPets, "", C.muted)
 	local petsBtn = addButton(cPets, "Refresh Equipped Pets", C.ice2, C.dark)
+	local dumpBtn = addButton(cPets, "Copy Pet Debug Info", C.ice, C.dark)
 
 	local cRoster = newCard(pInfo, "Server Player List")
 	UI.rosterLabel = addText(cRoster, "Loading players...", C.text)
@@ -2505,6 +2840,91 @@ do
 		end
 	end)
 
+	local lastPetSig = nil
+	local function renderPetGrid()
+		local list = PetDiag.list or {}
+		local sig = {}
+		for _, p in ipairs(list) do
+			sig[#sig + 1] = p.name .. "x" .. tostring(p.count)
+		end
+		local sigText = table.concat(sig, "|")
+		if sigText == lastPetSig then
+			return
+		end
+		lastPetSig = sigText
+		for _, ch in ipairs(ovPetGrid:GetChildren()) do
+			if ch:IsA("Frame") then
+				ch:Destroy()
+			end
+		end
+		for i, p in ipairs(list) do
+			if i > 40 then
+				break
+			end
+			local n = p.name
+			local accent = Color3.fromRGB(90, 125, 195)
+			if string.find(n, "Rainbow", 1, true) then
+				accent = Color3.fromRGB(255, 110, 220)
+			elseif string.find(n, "Golden", 1, true) then
+				accent = Color3.fromRGB(255, 200, 60)
+			elseif string.find(n, "Shiny", 1, true) then
+				accent = Color3.fromRGB(110, 220, 255)
+			elseif string.find(n, "Titanic", 1, true) or string.find(n, "Gargantuan", 1, true) then
+				accent = Color3.fromRGB(255, 90, 90)
+			elseif string.find(n, "Huge", 1, true) then
+				accent = Color3.fromRGB(255, 150, 60)
+			end
+			local card = make("Frame", {
+				ZIndex = 53,
+				BackgroundColor3 = Color3.fromRGB(20, 26, 50),
+				BorderSizePixel = 0,
+				LayoutOrder = i,
+			}, ovPetGrid)
+			corner(card, 8)
+			stroke(card, accent, 1.5, 0.1)
+			local textLeft = 6
+			local okI, img = pcall(PetDiag.getIcon, p.id, p.pt)
+			if okI and type(img) == "string" and img ~= "" then
+				make("ImageLabel", {
+					ZIndex = 54,
+					Size = UDim2.fromOffset(30, 30),
+					Position = UDim2.new(0, 4, 0.5, -15),
+					BackgroundTransparency = 1,
+					Image = img,
+				}, card)
+				textLeft = 38
+			end
+			local lbl = make("TextLabel", {
+				ZIndex = 54,
+				Size = UDim2.new(1, -(textLeft + 6), 1, -4),
+				Position = UDim2.new(0, textLeft, 0, 2),
+				BackgroundTransparency = 1,
+				Text = n,
+				TextColor3 = Color3.fromRGB(240, 244, 255),
+				Font = FONT_BOLD,
+				TextSize = 11,
+				TextWrapped = true,
+				TextScaled = true,
+				TextXAlignment = LEFT,
+			}, card)
+			make("UITextSizeConstraint", { MaxTextSize = 12, MinTextSize = 7 }, lbl)
+			if p.count > 1 then
+				make("TextLabel", {
+					ZIndex = 55,
+					Size = UDim2.fromOffset(24, 13),
+					AnchorPoint = Vector2.new(1, 1),
+					Position = UDim2.new(1, -3, 1, -2),
+					BackgroundColor3 = accent,
+					BorderSizePixel = 0,
+					Text = "x" .. tostring(p.count),
+					TextColor3 = Color3.fromRGB(10, 12, 30),
+					Font = FONT_BLACK,
+					TextSize = 10,
+				}, card)
+			end
+		end
+	end
+
 	UI.lastPets = ""
 	function UI.refreshPets()
 		local ok, text = pcall(getEquippedPets)
@@ -2523,15 +2943,45 @@ do
 		if UI.petsLabel then
 			UI.petsLabel.Text = full
 		end
-		if UI.petsDiag then
+		if UI.petsDiag and not UI.petsDumpShown then
 			UI.petsDiag.Text = PetDiag.text
 		end
+		-- White / black screen: status line + grid of pet cards
+		local status
+		if PetDiag.total > 0 then
+			status = tostring(PetDiag.total) .. " equipped"
+		else
+			status = text .. "\n(Info tab > Copy Pet Debug Info)"
+		end
+		if inv and inv ~= "" then
+			status = status .. "\n" .. inv
+		end
 		if ovPets then
-			ovPets.Text = "Equipped Pets: " .. text .. ((inv and inv ~= "") and ("\n" .. inv) or "")
+			ovPets.Text = status
+		end
+		pcall(renderPetGrid)
+		if PetDiag.total == 0 then
+			lastPetSig = nil
 		end
 	end
 
-	connect(petsBtn.Activated, UI.refreshPets)
+	connect(petsBtn.Activated, function()
+		UI.petsDumpShown = false
+		UI.refreshPets()
+	end)
+	connect(dumpBtn.Activated, function()
+		local okD, txt = pcall(PetDiag.dump)
+		if not okD then
+			txt = "Dump failed: " .. tostring(txt)
+		end
+		UI.petsDumpShown = true
+		if UI.petsDiag then
+			UI.petsDiag.Text = txt
+		end
+		if type(setclipboard) == "function" then
+			pcall(setclipboard, txt)
+		end
+	end)
 
 	-- Auto-refresh when equipped pets change in Workspace.__THINGS.Pets or Player.EquippedPets
 	task.spawn(function()
