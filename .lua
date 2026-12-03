@@ -6701,6 +6701,674 @@ function UI.Event.build()
 	addText(cNote, "If a container shows 0 it means the server currently has none spawned. That is live data, not a script error.", C.muted)
 end
 
+------------------------------------------------------------------
+-- SQUISHY TRADING EVENT (PS99 Update 104 - "Squishy Trading!")
+------------------------------------------------------------------
+-- Built from the official BIG Games update notes (Nov 28 2026):
+--   Toy Shop      : break stuff -> sealed Blind Boxes -> stock shelves
+--   Blind Boxes   : Basic / Rare / Epic / Legendary / Mythical
+--   Combine Boxes : 5 of the same box -> 1 rarer box (pad in every shop)
+--   Stock Pad     : stand on it to fill the booth (6 slots -> 12)
+--   Collectors    : Bargain Hunter ... Celebrity, they ask for 1 box
+--   Celebrities   : red carpet, only they buy the rarest box
+--   Zone Levels   : step on the next level pad to grow the shop
+--   Decor         : pedestals, Decor Merchant restocks every 10 min
+--   Upgrades      : Booth Slots / Pad Speed / Box Drops / Coin Bonus / Customers
+--   Squishy Gift  : unwrap for enchants, potions, boosts, XP potions
+-- Instance names are NOT invented: the engine finds objects by keyword and
+-- reports exactly what it found, plus a dump button so real names can be
+-- locked in. If nothing matches, the status says so instead of pretending.
+UI.Squishy = UI.Squishy or {}
+local SQ = UI.Squishy
+
+SQ.on = false
+SQ.status = "OFF"
+SQ.teleport = true
+SQ.radius = 450
+SQ.actDelay = 0.45
+SQ.stockTime = 9
+SQ.breakTime = 14
+SQ.phase = "break"
+SQ.phaseUntil = 0
+SQ.lastScan = 0
+SQ.lastAct = 0
+SQ.lastMove = 0
+SQ.cur = nil
+SQ.found = {}
+SQ.loopOn = false
+SQ.stats = { trades = 0, combines = 0, unlocks = 0, levels = 0, gifts = 0, decor = 0, upgrades = 0 }
+SQ.toggles = {
+	trade = true, unlock = true, combine = true,
+	level = true, gift = true, decor = true, upgrade = true, stock = true,
+}
+
+-- Keyword groups. Every entry is a plain lowercase substring of an instance
+-- name; the engine never assumes a fixed path.
+SQ.GROUPS = {
+	stock = { "stockpad", "stock pad", "stocking", "stock" },
+	combine = { "combine" },
+	level = { "levelpad", "level pad", "nextlevel", "next level", "levelup", "level up" },
+	upgrade = { "upgrade" },
+	decor = { "decormerchant", "decor merchant", "decor", "merchant" },
+	pedestal = { "pedestal" },
+	booth = { "booth", "shelf", "shelves" },
+	collector = { "collector", "celebrity", "customer", "shopper", "bargain", "spender" },
+	gift = { "squishygift", "squishy gift", "gift" },
+	box = { "blindbox", "blind box", "squishybox", "squishy box" },
+	locked = { "locked", "unlock" },
+}
+
+function SQ.matches(name, group)
+	local nm = string.lower(tostring(name or ""))
+	for _, kw in ipairs(SQ.GROUPS[group] or {}) do
+		if string.find(nm, kw, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Bounded scan of the live game tree. Cached, and only runs while the engine
+-- is on or a scan is explicitly requested.
+function SQ.scan(force)
+	local now = os.clock()
+	if not force and now - SQ.lastScan < 4 and SQ.scanCount and SQ.scanCount > 0 then
+		return SQ.found
+	end
+	SQ.lastScan = now
+	local found = {}
+	for g in pairs(SQ.GROUPS) do
+		found[g] = {}
+	end
+	local n = 0
+	local function consider(inst)
+		if not inst or not inst.Parent then
+			return
+		end
+		local okName, nm = pcall(function()
+			return inst.Name
+		end)
+		if not okName or type(nm) ~= "string" then
+			return
+		end
+		local low = string.lower(nm)
+		for g in pairs(SQ.GROUPS) do
+			local hit = false
+			for _, kw in ipairs(SQ.GROUPS[g]) do
+				if string.find(low, kw, 1, true) then
+					hit = true
+					break
+				end
+			end
+			if hit then
+				found[g][#found[g] + 1] = inst
+			end
+		end
+	end
+	local roots = {}
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		roots[#roots + 1] = things
+	end
+	for _, ch in ipairs(workspace:GetChildren()) do
+		if ch ~= things then
+			roots[#roots + 1] = ch
+		end
+	end
+	for _, root in ipairs(roots) do
+		consider(root)
+		local ok = pcall(function()
+			for _, d in ipairs(root:GetDescendants()) do
+				n = n + 1
+				if n > 9000 then
+					return
+				end
+				consider(d)
+			end
+		end)
+		if not ok then
+			-- subtree vanished mid-scan
+		end
+		if n > 9000 then
+			break
+		end
+	end
+	SQ.found = found
+	SQ.scanCount = n
+	return found
+end
+
+function SQ.list(group)
+	local f = SQ.found[group]
+	return f or {}
+end
+
+function SQ.nearest(group, maxDist)
+	local root = getRoot()
+	if not root then
+		return nil, nil
+	end
+	local origin = root.Position
+	local best, bestD
+	for _, inst in ipairs(SQ.list(group)) do
+		local p = UI.FarmX.posOf(inst)
+		if p then
+			local d = (p - origin).Magnitude
+			if d <= (maxDist or SQ.radius) and (not bestD or d < bestD) then
+				best, bestD = inst, d
+			end
+		end
+	end
+	return best, bestD
+end
+
+function SQ.goTo(pos)
+	local root = getRoot()
+	if not root or not pos then
+		return false
+	end
+	if SQ.teleport then
+		pcall(function()
+			root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
+		end)
+	else
+		pcall(UI.FarmX.moveNear, pos)
+	end
+	return true
+end
+
+-- Stand on a pad: teleport to its centre and stay there for a moment. Pads in
+-- PS99 react to touch, so standing is the real interaction, not a fake click.
+function SQ.standOn(inst, label)
+	local p = UI.FarmX.posOf(inst)
+	if not p then
+		return false
+	end
+	SQ.goTo(p)
+	SQ.status = "Standing on " .. tostring(label or inst.Name)
+	return true
+end
+
+function SQ.tap(inst, label)
+	local ok, hit, mech = pcall(UI.Farm.tapOnce, inst, "auto")
+	if ok and hit then
+		SQ.status = "Tapped " .. tostring(label or inst.Name) .. " via " .. tostring(mech)
+		return true
+	end
+	-- Fall back to a direct descendant detector, same as the event engine.
+	local ok2 = pcall(function()
+		for _, d in ipairs(inst:GetDescendants()) do
+			if d:IsA("ProximityPrompt") and fireproximityprompt then
+				fireproximityprompt(d)
+				return true
+			elseif d:IsA("ClickDetector") and fireclickdetector then
+				fireclickdetector(d)
+				return true
+			end
+		end
+		return false
+	end)
+	if ok2 then
+		SQ.status = "Tapped " .. tostring(label or inst.Name) .. " (descendant)"
+		return true
+	end
+	SQ.status = "No tap mechanism on " .. tostring(label or inst.Name)
+	return false
+end
+
+-- Priority 1: a collector is waiting at the booth -> trade the box.
+function SQ.doTrade(now)
+	if not SQ.toggles.trade then
+		return false
+	end
+	local c, d = SQ.nearest("collector")
+	if not c then
+		return false
+	end
+	if d and d > 10 then
+		if now - SQ.lastMove > 0.4 then
+			SQ.lastMove = now
+			SQ.goTo(UI.FarmX.posOf(c))
+		end
+		SQ.status = string.format("Going to %s (%.0f studs)", c.Name, d)
+		return true
+	end
+	if now - SQ.lastAct >= SQ.actDelay then
+		SQ.lastAct = now
+		local before = c.Parent
+		if SQ.tap(c, c.Name) then
+			SQ.stats.trades = SQ.stats.trades + 1
+		end
+		if not before or not c.Parent then
+			SQ.status = "Traded with " .. c.Name
+		end
+	end
+	return true
+end
+
+-- Priority 2: locked box slots in the booth -> tap to unlock.
+function SQ.doUnlock(now)
+	if not SQ.toggles.unlock then
+		return false
+	end
+	local target
+	for _, inst in ipairs(SQ.list("locked")) do
+		local ok, locked = pcall(function()
+			return inst:GetAttribute("Locked")
+		end)
+		if (ok and locked == true) or string.find(string.lower(inst.Name), "locked", 1, true) then
+			target = inst
+			break
+		end
+	end
+	if not target then
+		return false
+	end
+	if now - SQ.lastAct < SQ.actDelay then
+		return true
+	end
+	SQ.lastAct = now
+	if SQ.tap(target, target.Name) then
+		SQ.stats.unlocks = SQ.stats.unlocks + 1
+	end
+	return true
+end
+
+-- Priority 3: 5 of the same box -> combine on the Combine Boxes pad.
+function SQ.doCombine(now)
+	if not SQ.toggles.combine then
+		return false
+	end
+	local pad = SQ.list("combine")[1]
+	if not pad then
+		return false
+	end
+	local p = UI.FarmX.posOf(pad)
+	local root = getRoot()
+	if not p or not root then
+		return false
+	end
+	local d = (p - root.Position).Magnitude
+	if d > 8 then
+		if now - SQ.lastMove > 0.5 then
+			SQ.lastMove = now
+			SQ.goTo(p)
+		end
+		SQ.status = string.format("Going to Combine Boxes pad (%.0f studs)", d)
+		return true
+	end
+	if now - SQ.lastAct >= SQ.actDelay then
+		SQ.lastAct = now
+		if SQ.tap(pad, "Combine Boxes") then
+			SQ.stats.combines = SQ.stats.combines + 1
+		end
+	end
+	return true
+end
+
+-- Priority 4: step on the next shop level pad.
+function SQ.doLevel(now)
+	if not SQ.toggles.level then
+		return false
+	end
+	local pad, d = SQ.nearest("level")
+	if not pad then
+		return false
+	end
+	if d and d > 8 then
+		if now - SQ.lastMove > 0.5 then
+			SQ.lastMove = now
+			SQ.goTo(UI.FarmX.posOf(pad))
+		end
+		SQ.status = string.format("Going to level pad %s (%.0f studs)", pad.Name, d)
+		return true
+	end
+	if now - SQ.lastAct >= 1.2 then
+		SQ.lastAct = now
+		SQ.standOn(pad, "level pad " .. pad.Name)
+		SQ.stats.levels = SQ.stats.levels + 1
+	end
+	return true
+end
+
+-- Priority 5: unwrap Squishy Gifts.
+function SQ.doGift(now)
+	if not SQ.toggles.gift then
+		return false
+	end
+	local g, d = SQ.nearest("gift")
+	if not g then
+		return false
+	end
+	if d and d > 10 then
+		if now - SQ.lastMove > 0.4 then
+			SQ.lastMove = now
+			SQ.goTo(UI.FarmX.posOf(g))
+		end
+		SQ.status = string.format("Going to %s (%.0f studs)", g.Name, d)
+		return true
+	end
+	if now - SQ.lastAct >= SQ.actDelay then
+		SQ.lastAct = now
+		local before = g.Parent
+		if SQ.tap(g, g.Name) then
+			SQ.stats.gifts = SQ.stats.gifts + 1
+		end
+		if not before or not g.Parent then
+			SQ.status = "Unwrapped " .. g.Name
+		end
+	end
+	return true
+end
+
+-- Priority 6: buy decor / upgrades when standing at the register.
+function SQ.doBuy(now, group, statKey, label)
+	if not SQ.toggles[statKey == "decor" and "decor" or "upgrade"] then
+		return false
+	end
+	local inst, d = SQ.nearest(group)
+	if not inst then
+		return false
+	end
+	if d and d > 10 then
+		if now - SQ.lastMove > 0.6 then
+			SQ.lastMove = now
+			SQ.goTo(UI.FarmX.posOf(inst))
+		end
+		SQ.status = string.format("Going to %s (%.0f studs)", label, d)
+		return true
+	end
+	if now - SQ.lastAct >= 1.5 then
+		SQ.lastAct = now
+		if SQ.tap(inst, label) then
+			SQ.stats[statKey] = (SQ.stats[statKey] or 0) + 1
+		end
+	end
+	return true
+end
+
+-- Priority 7: stand on the Stock Pad so the booth keeps selling.
+function SQ.doStock(now)
+	if not SQ.toggles.stock then
+		return false
+	end
+	local pad = SQ.list("stock")[1]
+	if not pad then
+		return false
+	end
+	local p = UI.FarmX.posOf(pad)
+	local root = getRoot()
+	if not p or not root then
+		return false
+	end
+	local d = (p - root.Position).Magnitude
+	if d > 7 then
+		if now - SQ.lastMove > 0.5 then
+			SQ.lastMove = now
+			SQ.goTo(p)
+		end
+		SQ.status = string.format("Going to Stock Pad (%.0f studs)", d)
+		return true
+	end
+	SQ.status = "Stocking booth (standing on Stock Pad)"
+	return true
+end
+
+-- Rotation: stocking and breaking alternate so the shop never starves and
+-- boxes keep dropping. Collectors always interrupt.
+function SQ.nextPhase(now)
+	if SQ.phase == "stock" then
+		SQ.phase = "break"
+		SQ.phaseUntil = now + SQ.breakTime
+		if UI.FarmX and not UI.FarmX.on then
+			pcall(UI.FarmX.start)
+		end
+		return
+	end
+	SQ.phase = "stock"
+	SQ.phaseUntil = now + SQ.stockTime
+	return
+end
+
+function SQ.update()
+	if not SQ.on then
+		SQ.status = "OFF"
+		return
+	end
+	local now = os.clock()
+	SQ.scan()
+	if now > SQ.phaseUntil then
+		SQ.nextPhase(now)
+	end
+	if SQ.doTrade(now) then
+		return
+	end
+	if SQ.doUnlock(now) then
+		return
+	end
+	if SQ.doCombine(now) then
+		return
+	end
+	if SQ.doLevel(now) then
+		return
+	end
+	if SQ.doGift(now) then
+		return
+	end
+	if SQ.phase == "stock" then
+		if SQ.doStock(now) then
+			return
+		end
+	end
+	-- Nothing to interact with: keep the farm running for box drops.
+	if UI.FarmX and not UI.FarmX.on then
+		pcall(UI.FarmX.start)
+	end
+	SQ.status = "Breaking for Blind Boxes (farm engine)"
+end
+
+function SQ.ensureLoop()
+	if SQ.loopOn then
+		return
+	end
+	SQ.loopOn = true
+	task.spawn(function()
+		while SQ.loopOn do
+			pcall(SQ.update)
+			task.wait(0.25)
+		end
+	end)
+end
+
+function SQ.start()
+	SQ.on = true
+	SQ.phase = "break"
+	SQ.phaseUntil = os.clock() + SQ.breakTime
+	SQ.ensureLoop()
+	SQ.scan(true)
+	SQ.status = "Scanning Squishy Trading objects..."
+end
+
+function SQ.stop()
+	SQ.on = false
+	SQ.status = "OFF"
+end
+
+function SQ.summary()
+	local parts = {}
+	for _, g in ipairs({ "stock", "combine", "level", "upgrade", "decor", "booth", "collector", "gift", "box", "locked" }) do
+		parts[#parts + 1] = g .. "=" .. tostring(#SQ.list(g))
+	end
+	return table.concat(parts, "  ")
+end
+
+function SQ.dump()
+	local out = {}
+	local function add(l)
+		out[#out + 1] = l
+	end
+	add("=== HN SQUISHY EVENT DUMP ===")
+	add("Game: " .. tostring(game.Name) .. " | PlaceId: " .. tostring(game.PlaceId))
+	add("Player: " .. player.Name)
+	add("")
+	SQ.scan(true)
+	for _, g in ipairs({ "stock", "combine", "level", "upgrade", "decor", "pedestal", "booth", "collector", "gift", "box", "locked" }) do
+		local list = SQ.list(g)
+		add("--- group " .. g .. " (" .. tostring(#list) .. ") ---")
+		local shown = 0
+		for _, inst in ipairs(list) do
+			shown = shown + 1
+			if shown <= 12 then
+				local attrs = {}
+				pcall(function()
+					for k, v in pairs(inst:GetAttributes()) do
+						attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+					end
+				end)
+				local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+				local click = inst:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+				local p = UI.FarmX.posOf(inst)
+				add("  " .. inst.ClassName .. " : " .. inst.Name
+					.. " | parent=" .. tostring(inst.Parent and inst.Parent.Name)
+					.. " | prompt=" .. tostring(prompt)
+					.. " | click=" .. tostring(click)
+					.. " | pos=" .. (p and string.format("%.0f,%.0f,%.0f", p.X, p.Y, p.Z) or "?")
+					.. " | attrs=" .. table.concat(attrs, ","))
+			end
+		end
+		add("")
+	end
+	add("--- workspace children ---")
+	for _, ch in ipairs(workspace:GetChildren()) do
+		add("  " .. ch.ClassName .. " : " .. ch.Name)
+	end
+	return table.concat(out, "\n")
+end
+
+function SQ.build()
+	local page = pages[9]
+	if not page then
+		return
+	end
+	local cSq = newCard(page, "SQUISHY TRADING EVENT - UPDATE 104 (AUTO)")
+
+	UI.sqSwitch = addSwitch(cSq, "MASTER - Auto Squishy Trading", false, function(on)
+		if on then
+			SQ.start()
+		else
+			SQ.stop()
+		end
+	end)
+
+	addSwitch(cSq, "Auto Trade Collectors (Celebrity / Big Spender)", true, function(on)
+		SQ.toggles.trade = on and true or false
+	end)
+	addSwitch(cSq, "Auto Unlock Locked Box Slots", true, function(on)
+		SQ.toggles.unlock = on and true or false
+	end)
+	addSwitch(cSq, "Auto Combine Boxes (5 -> 1 rarer)", true, function(on)
+		SQ.toggles.combine = on and true or false
+	end)
+	addSwitch(cSq, "Auto Shop Level Up (level pads)", true, function(on)
+		SQ.toggles.level = on and true or false
+	end)
+	addSwitch(cSq, "Auto Unwrap Squishy Gifts", true, function(on)
+		SQ.toggles.gift = on and true or false
+	end)
+	addSwitch(cSq, "Auto Buy Decor (Decor Merchant)", false, function(on)
+		SQ.toggles.decor = on and true or false
+	end)
+	addSwitch(cSq, "Auto Buy Shop Upgrades (Upgrade Register)", false, function(on)
+		SQ.toggles.upgrade = on and true or false
+	end)
+	addSwitch(cSq, "Auto Stock Booth (stand on Stock Pad)", true, function(on)
+		SQ.toggles.stock = on and true or false
+	end)
+	addSwitch(cSq, "Teleport (off = walk)", true, function(on)
+		SQ.teleport = on and true or false
+	end)
+	addStepper(cSq, "Scan Radius (studs)", SQ.radius, 25, function(v)
+		SQ.radius = math.clamp(v, 50, 3000)
+	end)
+	addStepper(cSq, "Stock Phase (sec)", SQ.stockTime, 1, function(v)
+		SQ.stockTime = math.clamp(v, 2, 120)
+	end)
+	addStepper(cSq, "Break Phase (sec)", SQ.breakTime, 1, function(v)
+		SQ.breakTime = math.clamp(v, 2, 300)
+	end)
+
+	local row = newRow(cSq, 30)
+	local bScan = addButton(cSq, "Scan Squishy Objects Now", C.ice2, C.dark)
+	connect(bScan.Activated, function()
+		pcall(function()
+			SQ.scan(true)
+			if UI.sqList then
+				UI.sqList.Text = SQ.summary()
+			end
+			if UI.sqStatus then
+				UI.sqStatus.Text = "Scanned " .. tostring(SQ.scanCount or 0) .. " instances"
+			end
+		end)
+	end)
+	local bStock = addButton(cSq, "Go To Stock Pad", C.ice, C.dark)
+	connect(bStock.Activated, function()
+		local pad = SQ.list("stock")[1]
+		if pad then
+			SQ.standOn(pad, "Stock Pad")
+		elseif UI.sqStatus then
+			UI.sqStatus.Text = "No Stock Pad found - press Scan Squishy Objects Now"
+		end
+	end)
+	local bComb = addButton(cSq, "Go To Combine Boxes Pad", C.ice, C.dark)
+	connect(bComb.Activated, function()
+		local pad = SQ.list("combine")[1]
+		if pad then
+			SQ.goTo(UI.FarmX.posOf(pad))
+			if UI.sqStatus then
+				UI.sqStatus.Text = "Went to " .. pad.Name
+			end
+		elseif UI.sqStatus then
+			UI.sqStatus.Text = "No Combine pad found"
+		end
+	end)
+	local bDump = addButton(cSq, "Dump Squishy Structure (copy)", C.ice2, C.dark)
+	connect(bDump.Activated, function()
+		local ok, text = pcall(SQ.dump)
+		if not ok then
+			text = "Dump failed: " .. tostring(text)
+		end
+		if type(setclipboard) == "function" then
+			pcall(setclipboard, text)
+		elseif type(toclipboard) == "function" then
+			pcall(toclipboard, text)
+		end
+		if UI.sqList then
+			UI.sqList.Text = text
+		end
+		if UI.sqStatus then
+			UI.sqStatus.Text = "Squishy dump copied (" .. tostring(#text) .. " chars)"
+		end
+	end)
+
+	UI.sqStatus = addInfoRow(cSq, "Status", 30, true)
+	UI.sqPhase = addInfoRow(cSq, "Phase")
+	UI.sqTrades = addInfoRow(cSq, "Trades")
+	UI.sqCombines = addInfoRow(cSq, "Combines")
+	UI.sqUnlocks = addInfoRow(cSq, "Unlocks")
+	UI.sqLevels = addInfoRow(cSq, "Level Ups")
+	UI.sqGifts = addInfoRow(cSq, "Gifts Opened")
+
+	local cFound = newCard(page, "SQUISHY OBJECTS FOUND IN THIS SERVER")
+	UI.sqList = addText(cFound, "Press Scan Squishy Objects Now.", C.text)
+	addText(cFound, "The engine finds objects by keyword (stock pad, combine, level pad, upgrade, decor, booth, collector, gift, box, locked). Nothing is hardcoded, so it keeps working when BIG Games renames things. If a group shows 0, that object is not in this server right now.", C.muted)
+
+	local cNote = newCard(page, "HOW THE SQUISHY EVENT WORKS (OFFICIAL NOTES)")
+	addText(cNote, "Break stuff to find sealed Blind Boxes, then stand on the Stock Pad so your booth stays stocked. Collectors walk in and trade one box for a squishy pet. Rarer collectors (Big Spender, Celebrity) ask for rarer boxes and pay better - only a Celebrity can buy your rarest box.", C.muted)
+	addText(cNote, "Got 5 of the same box? Combine them on the Combine Boxes pad into the next tier: Basic -> Rare -> Epic -> Legendary -> Mythical. Mythical boxes hide Huge, Titanic and Gargantuan pets.", C.muted)
+	addText(cNote, "Step on the next level pad to grow the shop (bigger breakables, better loot, more decor spots). Decor on pedestals brings rarer collectors; the Decor Merchant restocks 4 pieces every 10 minutes. The Upgrade Register sells Booth Slots, Pad Speed, Box Drops, Coin Bonus and More Customers.", C.muted)
+	addText(cNote, "Squishy Gifts drop from breakables - unwrap them for enchants, potions, boosts and XP potions, with a chance at the Huge Wax Narwhal.", C.muted)
+end
+
 function UI.Farm.build()
 	local page = pages[8]
 	if not page then
@@ -7133,6 +7801,7 @@ end
 
 UI.Farm.build()
 UI.Event.build()
+UI.Squishy.build()
 
 selectTab(1)
 
@@ -7350,6 +8019,28 @@ local function tickSecond()
 	if UI.evRemotes then
 		local rn = UI.Event.remoteNames()
 		UI.evRemotes.Text = (#rn > 0) and table.concat(rn, "  ") or "none"
+	end
+	-- Squishy Trading live rows.
+	if UI.sqStatus then
+		UI.sqStatus.Text = UI.Squishy.status
+	end
+	if UI.sqPhase then
+		UI.sqPhase.Text = tostring(UI.Squishy.phase)
+	end
+	if UI.sqTrades then
+		UI.sqTrades.Text = tostring(UI.Squishy.stats.trades)
+	end
+	if UI.sqCombines then
+		UI.sqCombines.Text = tostring(UI.Squishy.stats.combines)
+	end
+	if UI.sqUnlocks then
+		UI.sqUnlocks.Text = tostring(UI.Squishy.stats.unlocks)
+	end
+	if UI.sqLevels then
+		UI.sqLevels.Text = tostring(UI.Squishy.stats.levels)
+	end
+	if UI.sqGifts then
+		UI.sqGifts.Text = tostring(UI.Squishy.stats.gifts)
 	end
 	if UI.farmCount then
 		UI.farmCount.Text = tostring(UI.FarmX and #UI.FarmX.allBreakables() or UI.Farm.lastBreakCount)
@@ -7583,6 +8274,10 @@ function cleanup()
 	if UI.Event then
 		UI.Event.on = false
 		UI.Event.loopOn = false
+	end
+	if UI.Squishy then
+		UI.Squishy.on = false
+		UI.Squishy.loopOn = false
 	end
 	if UI.Farm.petLoop then
 		UI.Farm.petLoop = false
