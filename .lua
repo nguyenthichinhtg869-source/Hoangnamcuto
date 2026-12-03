@@ -4953,6 +4953,15 @@ UI.FarmX = {
 	curTarget = nil,
 	targetSince = 0,
 	stuckTicks = 0,
+	-- Zone awareness (from the live dump: every breakable carries AreaID).
+	zoneLock = true,      -- only farm breakables inside MY current zone
+	zoneHop = false,      -- jump to another zone when this one is empty
+	hopAfter = 20,        -- seconds of nothing to farm before hopping
+	hopIndex = 0,
+	currentZone = "--",
+	lastHop = 0,
+	zoneScanT = 0,
+	zoneList = {},
 }
 
 function UI.FarmX.posOf(inst)
@@ -5106,6 +5115,113 @@ function UI.FarmX.moveNear(p)
 	end
 end
 
+-- AreaID of a breakable, exactly as the live dump exposes it.
+function UI.FarmX.zoneOf(inst)
+	if not inst then
+		return nil
+	end
+	local ok, a = pcall(function()
+		return inst:GetAttribute("AreaID")
+	end)
+	if ok and type(a) == "string" and a ~= "" then
+		return a
+	end
+	return nil
+end
+
+-- Which zone am I standing in? Read it from the breakables around me (they all
+-- carry AreaID), then from the player/character attributes, then from the
+-- zone-model box test. This is what makes "farm in MY zone" real.
+function UI.FarmX.myZone()
+	local origin = getRoot() and getRoot().Position
+	if origin then
+		local best, bestD
+		for _, inst in ipairs(UI.FarmX.allBreakables()) do
+			local a = UI.FarmX.zoneOf(inst)
+			if a then
+				local p = UI.FarmX.posOf(inst)
+				if p then
+					local d = (p - origin).Magnitude
+					if d <= 400 and (not bestD or d < bestD) then
+						bestD, best = d, a
+					end
+				end
+			end
+		end
+		if best then
+			UI.FarmX.currentZone = best
+			return best
+		end
+	end
+	local z = UI.Farm.detectZone()
+	if z and z ~= "Unknown" then
+		UI.FarmX.currentZone = z
+		return z
+	end
+	return nil
+end
+
+-- Every farmable zone on the map, with a live count and a centre point.
+function UI.FarmX.zones(force)
+	local now = os.clock()
+	if not force and now - UI.FarmX.zoneScanT < 5 and #UI.FarmX.zoneList > 0 then
+		return UI.FarmX.zoneList
+	end
+	UI.FarmX.zoneScanT = now
+	local map = {}
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if not UI.FarmX.isBroken(inst) then
+			local a = UI.FarmX.zoneOf(inst) or "Unknown"
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				local z = map[a]
+				if not z then
+					z = { area = a, n = 0, sum = Vector3.new() }
+					map[a] = z
+				end
+				z.n = z.n + 1
+				z.sum = z.sum + p
+			end
+		end
+	end
+	local list = {}
+	for _, z in pairs(map) do
+		if z.n > 0 then
+			z.center = z.sum / z.n
+			list[#list + 1] = z
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.n > b.n
+	end)
+	UI.FarmX.zoneList = list
+	return list
+end
+
+-- Jump to the next zone in the rotation (round-robin over the real zone list).
+function UI.FarmX.hopNext()
+	local list = UI.FarmX.zones(true)
+	if #list == 0 then
+		UI.FarmX.status = "Zone hop: no farm zones found"
+		return false
+	end
+	UI.FarmX.hopIndex = (UI.FarmX.hopIndex % #list) + 1
+	local z = list[UI.FarmX.hopIndex]
+	local root = getRoot()
+	if not root or not z.center then
+		return false
+	end
+	pcall(function()
+		root.CFrame = CFrame.new(z.center + Vector3.new(0, 6, 0))
+	end)
+	UI.FarmX.curTarget = nil
+	UI.FarmX.targetSince = 0
+	UI.FarmX.lastHop = os.clock()
+	UI.FarmX.currentZone = z.area
+	UI.FarmX.status = string.format("Hopped to zone %s (%d breakables)", z.area, z.n)
+	return true
+end
+
 function UI.FarmX.pickTarget()
 	local origin = getRoot() and getRoot().Position
 	if not origin then
@@ -5114,6 +5230,22 @@ function UI.FarmX.pickTarget()
 	local list = UI.FarmX.allBreakables()
 	if #list == 0 then
 		return nil
+	end
+	-- ZONE LOCK: only consider breakables that belong to the zone I am in.
+	if UI.FarmX.zoneLock then
+		local mine = UI.FarmX.myZone()
+		if mine then
+			local scoped = {}
+			for _, inst in ipairs(list) do
+				local a = UI.FarmX.zoneOf(inst)
+				if not a or a == mine then
+					scoped[#scoped + 1] = inst
+				end
+			end
+			if #scoped > 0 then
+				list = scoped
+			end
+		end
 	end
 	-- Stick with the current target while it is still alive and in range.
 	local cur = UI.FarmX.curTarget
@@ -5978,6 +6110,13 @@ function UI.FarmX.update()
 	else
 		UI.FarmX.curTarget = nil
 		UI.FarmX.status = "No breakables in range - move to a farm zone"
+		-- ZONE HOP: nothing to farm here, so move to the next real zone.
+		if UI.FarmX.zoneHop and now - UI.FarmX.lastHop > UI.FarmX.hopAfter then
+			UI.FarmX.lastHop = now
+			if UI.FarmX.hopNext() then
+				return
+			end
+		end
 		if UI.FarmX.standFarm then
 			-- small shuffle so new spawns come into range
 			if now - UI.FarmX.lastMove > 2.5 then
@@ -6748,21 +6887,117 @@ SQ.GROUPS = {
 	-- LOCKED FROM THE REAL HN SQUISHY DUMP (PlaceId 8737899170).
 	stock = { "stockpad", "stock pad", "stockbutton", "stockedboothsign", "stock" },
 	combine = { "mysterystorecombinemachine", "combine", "combiner" },
-	-- The dump shows booth models named Level1, Level2, ... so a plain "level"
-	-- keyword is the only way to catch the level pads that live inside them.
-	level = { "mysterystorelevelpad", "levelpad", "level pad", "nextlevel", "levelup", "level" },
+	-- DUMP v2: real level pads are Models Level1..Level5 under Sections, each
+	-- carrying a numeric "Level" attribute. Plain "level" also matches GUI
+	-- labels, so SQ.isLevelPad() filters those out.
+	level = { "level" },
+	levelbutton = { "levelbutton" },
 	upgrade = { "mysterystoreupgrademachine", "ps99_upgrade_register", "upgrade" },
 	decor = { "mysterystoredecormerchant", "decor merchant", "decor", "merchant" },
 	pedestal = { "pedestal" },
 	booth = { "booth", "shelf", "shelves" },
-	collector = { "collector", "celebrity", "customer", "shopper", "bargain", "spender",
-		"npc", "guest", "visitor", "buyer", "trade" },
-	gift = { "squishygift", "squishy gift", "gift", "present", "reward", "prize" },
-	box = { "blindbox", "blind box", "squishybox", "squishy box", "crate", "package", "mysterybox" },
+	-- DUMP v2: the real collector anchor is Part "CustomerStop" (attr Faces=Booth)
+	-- and Model "CUSTOMER_PATH" under MysteryStore.
+	collector = { "customerstop", "customer_path", "customerpath", "collector",
+		"celebrity", "customer", "shopper", "bargain", "spender" },
+	-- DUMP v2 shows the gift group is polluted by BalloonGifts (Giftbox with a
+	-- BalloonId attribute). Those are a different event, so SQ.scan() skips any
+	-- instance carrying BalloonId.
+	gift = { "squishygift", "squishy gift", "gift" },
+	-- DUMP v2: box group is empty, so Blind Boxes are not world models. They live
+	-- in the booth UI, which the dump exposes as ItemSlot frames.
+	box = { "blindbox", "blind box", "squishybox", "squishy box", "itemslot", "boothslot", "displaybox" },
+	-- DUMP v2: locked slots are ImageLabel "Locked" inside Frame "ItemSlot".
 	locked = { "locked", "unlock" },
+	itemslot = { "itemslot" },
 	machine = { "mysterystoremachine", "machines" },
 	stockbutton = { "stockbutton" },
 }
+
+-- GUI objects have no Position, so they must never be treated as world pads.
+function SQ.isGui(inst)
+	local ok, v = pcall(function()
+		return inst:IsA("GuiObject") or inst:IsA("GuiBase2d")
+	end)
+	return ok and v
+end
+
+-- A real level pad is a Model/BasePart named Level<N> with a numeric Level
+-- attribute (exactly what the dump shows under Sections).
+function SQ.isLevelPad(inst)
+	if not inst or SQ.isGui(inst) then
+		return false
+	end
+	if not (inst:IsA("Model") or inst:IsA("BasePart")) then
+		return false
+	end
+	local ok, lv = pcall(function()
+		return inst:GetAttribute("Level")
+	end)
+	if ok and type(lv) == "number" then
+		return true
+	end
+	local nm = string.lower(inst.Name)
+	if string.find(nm, "levelbutton", 1, true) then
+		return false
+	end
+	return string.match(nm, "^level%d+$") ~= nil
+end
+
+-- Press a GUI button the way the game does: Activate(), then a click signal.
+function SQ.pressGui(inst)
+	local function tryBtn(b)
+		if not b then
+			return false
+		end
+		local okBtn, isBtn = pcall(function()
+			return b:IsA("GuiButton")
+		end)
+		if not okBtn or not isBtn then
+			return false
+		end
+		local okA = pcall(function()
+			b:Activate()
+		end)
+		local okS = pcall(function()
+			if b.MouseButton1Click then
+				b.MouseButton1Click:Fire()
+			end
+		end)
+		if okA or okS then
+			return true, b.Name
+		end
+		return false
+	end
+	-- 1) The object itself, or any GuiButton above it.
+	local target = inst
+	local guard = 0
+	while target and guard < 6 do
+		guard = guard + 1
+		local ok, name = tryBtn(target)
+		if ok then
+			return true, name
+		end
+		target = target.Parent
+	end
+	-- 2) DUMP v2: "Locked" is a SIBLING of the unlock button inside ItemSlot,
+	--    so look at the parent's children as well.
+	local parent = inst and inst.Parent
+	if parent then
+		local okKids, kids = pcall(function()
+			return parent:GetChildren()
+		end)
+		if okKids then
+			for _, k in ipairs(kids) do
+				local ok, name = tryBtn(k)
+				if ok then
+					return true, name
+				end
+			end
+		end
+	end
+	return false, nil
+end
 
 function SQ.matches(name, group)
 	local nm = string.lower(tostring(name or ""))
@@ -6865,6 +7100,13 @@ function SQ.scan(force)
 		if okDisp and type(disp) == "string" then
 			dispLow = string.lower(disp)
 		end
+		-- BalloonGifts are a different event; never treat them as Squishy gifts.
+		local okBal, bal = pcall(function()
+			return inst:GetAttribute("BalloonId")
+		end)
+		if okBal and bal ~= nil then
+			return
+		end
 		local okPid, pid = pcall(function()
 			return inst:GetAttribute("ParentID")
 		end)
@@ -6890,6 +7132,11 @@ function SQ.scan(force)
 	local things = workspace:FindFirstChild("__THINGS")
 	if things then
 		roots[#roots + 1] = things
+	end
+	-- GUI-based Squishy parts (ItemSlot / Locked / LevelButtons) live in PlayerGui.
+	local pg = player and player:FindFirstChild("PlayerGui")
+	if pg then
+		roots[#roots + 1] = pg
 	end
 	for _, ch in ipairs(workspace:GetChildren()) do
 		if ch ~= things then
@@ -7048,7 +7295,11 @@ function SQ.doUnlock(now)
 		local ok, locked = pcall(function()
 			return inst:GetAttribute("Locked")
 		end)
-		if (ok and locked == true) or string.find(string.lower(inst.Name), "locked", 1, true) then
+		local okVis, vis = pcall(function()
+			return inst.Visible
+		end)
+		local visible = (not okVis) or vis ~= false
+		if ((ok and locked == true) or string.find(string.lower(inst.Name), "locked", 1, true)) and visible then
 			target = inst
 			break
 		end
@@ -7056,10 +7307,35 @@ function SQ.doUnlock(now)
 	if not target then
 		return false
 	end
+	-- Do not let one stubborn locked slot starve trade/combine/level forever.
+	SQ.unlockTries = SQ.unlockTries or setmetatable({}, { __mode = "k" })
+	local tries = SQ.unlockTries[target] or 0
+	if tries >= 3 then
+		return false
+	end
 	if now - SQ.lastAct < SQ.actDelay then
 		return true
 	end
 	SQ.lastAct = now
+	SQ.unlockTries[target] = tries + 1
+	-- DUMP v2: Locked is an ImageLabel inside Frame "ItemSlot". The real click is
+	-- the GuiButton that owns that slot, so press the GUI button.
+	if SQ.isGui(target) then
+		local ok, bname = SQ.pressGui(target)
+		if ok then
+			SQ.status = "Unlocked slot via GUI button " .. tostring(bname)
+			SQ.stats.unlocks = SQ.stats.unlocks + 1
+			return true
+		end
+		local okR, rname = SQ.fireRemote("locked")
+		if okR then
+			SQ.status = "Unlocked slot via remote " .. tostring(rname)
+			SQ.stats.unlocks = SQ.stats.unlocks + 1
+			return true
+		end
+		SQ.status = "Locked slot found but no button/remote to press"
+		return true
+	end
 	if SQ.tap(target, target.Name) then
 		SQ.stats.unlocks = SQ.stats.unlocks + 1
 	end
@@ -7106,8 +7382,34 @@ function SQ.doLevel(now)
 	if not SQ.toggles.level then
 		return false
 	end
-	local pad, d = SQ.nearest("level")
+	-- Prefer a real Level pad (Model Level<N> with numeric Level attribute).
+	local pad, d
+	local root0 = getRoot()
+	for _, inst in ipairs(SQ.list("level")) do
+		if SQ.isLevelPad(inst) then
+			local p = UI.FarmX.posOf(inst)
+			if p and root0 then
+				local dd = (p - root0.Position).Magnitude
+				if not d or dd < d then
+					pad, d = inst, dd
+				end
+			end
+		end
+	end
 	if not pad then
+		-- Fall back to a GUI LevelButtons entry if the world pads are missing.
+		local btn = SQ.list("levelbutton")[1]
+		if btn and SQ.isGui(btn) then
+			if now - SQ.lastAct >= 1.2 then
+				SQ.lastAct = now
+				local ok, bname = SQ.pressGui(btn)
+				if ok then
+					SQ.status = "Pressed level button " .. tostring(bname)
+					SQ.stats.levels = SQ.stats.levels + 1
+				end
+			end
+			return true
+		end
 		return false
 	end
 	-- Prefer something that really is a pad over a booth shell.
@@ -7616,6 +7918,23 @@ function UI.Farm.build()
 	end)
 	addSwitch(cCmd, "Stand & Farm (safest, no teleport)", false, function(on)
 		UI.FarmX.standFarm = on
+	end)
+	addSwitch(cCmd, "Farm Only In MY Zone (AreaID lock)", true, function(on)
+		UI.FarmX.zoneLock = on
+		UI.FarmX.curTarget = nil
+		UI.FarmX.status = on and "Zone lock ON - farming only my zone" or "Zone lock OFF - any zone"
+	end)
+	addSwitch(cCmd, "Auto Zone Hop (jump to next zone)", false, function(on)
+		UI.FarmX.zoneHop = on
+		UI.FarmX.lastHop = os.clock()
+		UI.FarmX.status = on and "Zone hop ON - will jump when zone is empty" or "Zone hop OFF"
+	end)
+	addStepper(cCmd, "Zone Hop After (seconds)", UI.FarmX.hopAfter, 5, function(v)
+		UI.FarmX.hopAfter = math.clamp(v, 5, 300)
+	end)
+	local hopBtn = addButton(cCmd, "Hop To Next Farm Zone Now", C.ice2, C.dark)
+	connect(hopBtn.Activated, function()
+		pcall(UI.FarmX.hopNext)
 	end)
 
 	local nearestSw, weakSw, clusterSw
@@ -8161,7 +8480,12 @@ local function tickSecond()
 		UI.infoCoinRate.Text = rateText(coinRate)
 	end
 	if UI.farmZone then
-		UI.farmZone.Text = zoneName
+		local mine = UI.FarmX and UI.FarmX.currentZone
+		if UI.FarmX and UI.FarmX.zoneLock and mine and mine ~= "--" then
+			UI.farmZone.Text = tostring(mine) .. "  (locked)"
+		else
+			UI.farmZone.Text = zoneName
+		end
 	end
 	-- Event tab live rows (real counts, refreshed every second).
 	if UI.evStatus then
