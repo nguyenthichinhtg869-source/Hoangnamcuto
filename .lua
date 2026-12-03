@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.7 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.8 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.7",
+	Text = "HN SCRIPT v14.8",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -3849,6 +3849,12 @@ do
 	local pendingStop = false
 	connect(stopBtn.Activated, function()
 		if pendingStop then
+			pendingStop = false
+			-- Kill the window instantly, then run the restore steps.
+			pcall(function()
+				main.Visible = false
+				float.Visible = false
+			end)
 			cleanup()
 		else
 			pendingStop = true
@@ -9948,15 +9954,26 @@ TweenService:Create(main, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.Easing
 ------------------------------------------------------------------
 HN_STAGE = "cleanup"
 function cleanup()
-	if not State.Alive then
-		return
-	end
+	-- Close the window FIRST so the user always sees the script stop, even if
+	-- one of the restore steps below throws.
+	pcall(function()
+		if main then
+			main.Visible = false
+		end
+		if float then
+			float.Visible = false
+		end
+		if gui then
+			gui.Enabled = false
+		end
+	end)
+
 	State.Alive = false
 	State.Fly = false
 	State.CSpeed = false
 	State.Up = false
 	State.Down = false
-	stopFly()
+	pcall(stopFly)
 
 	pcall(function()
 		RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
@@ -9967,7 +9984,9 @@ function cleanup()
 		pcall(F.disable)
 	end
 	if addConn then
-		addConn:Disconnect()
+		pcall(function()
+			addConn:Disconnect()
+		end)
 		addConn = nil
 	end
 	pendingQueue = {}
@@ -9977,17 +9996,17 @@ function cleanup()
 		RunService:Set3dRenderingEnabled(true)
 	end)
 
-	setAntiAfk(false)
+	pcall(setAntiAfk, false)
 	if UI.FarmX then
 		UI.FarmX.running = false
-		UI.FarmX.stop()
+		pcall(UI.FarmX.stop)
 	end
 	if UI.Farm then
-		UI.Farm.stop()
+		pcall(UI.Farm.stop)
 		UI.Farm.bursting = false
 		-- Put every pet back to the speed read from the game before we go.
 		UI.Farm.petSpeedOn = false
-		UI.Farm.restorePetSpeed()
+		pcall(UI.Farm.restorePetSpeed)
 	end
 	if UI.Egg then
 		UI.Egg.on = false
@@ -10020,7 +10039,9 @@ function cleanup()
 	end
 
 	if speedConn then
-		speedConn:Disconnect()
+		pcall(function()
+			speedConn:Disconnect()
+		end)
 		speedConn = nil
 	end
 	if State.Speed then
@@ -10131,7 +10152,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.7",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.8",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
