@@ -4087,6 +4087,9 @@ UI.Farm = {
 	multiTapCount = 4,
 	multiTapRate = 10,
 	multiTapAll = false,
+	petFreed = setmetatable({}, { __mode = "k" }),
+	petDamageMode = true,
+	tapConfirmed = 0,
 	tapForce = "auto",
 	tapRemote = nil,
 	tapRemoteNames = "",
@@ -4520,25 +4523,89 @@ function UI.Farm.movePetTo(m, pos, look)
 	if not m or not m.Parent then
 		return false
 	end
-	local ok = pcall(function()
-		if look and (look - pos).Magnitude >= 0.05 then
-			m:PivotTo(CFrame.lookAt(pos, look))
-		else
-			m:PivotTo(CFrame.new(pos))
+	local cf = (look and (look - pos).Magnitude >= 0.05)
+		and CFrame.lookAt(pos, look) or CFrame.new(pos)
+	-- Move every part, not just the pivot: pets are welded assemblies, so the
+	-- root CFrame alone is not enough on every build.
+	local okAny = false
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BasePart") then
+			local ok = pcall(function()
+				d.CFrame = cf
+			end)
+			if ok then
+				okAny = true
+			end
 		end
-	end)
-	if ok then
-		return true
 	end
-	local part = m.PrimaryPart
-		or m:FindFirstChild("HumanoidRootPart")
-		or m:FindFirstChildWhichIsA("BasePart", true)
-	if part then
-		ok = pcall(function()
-			part.CFrame = look and CFrame.lookAt(pos, look) or CFrame.new(pos)
+	if not okAny then
+		okAny = pcall(function()
+			m:PivotTo(cf)
 		end)
 	end
-	return ok
+	return okAny
+end
+
+-- Dumps the real structure of one pet so the warp can be tuned exactly.
+function UI.Farm.petDeepScan()
+	local list = UI.Farm.collectMyPets(true)
+	if #list == 0 then
+		return "No pet detected, nothing to dump."
+	end
+	local m = list[1]
+	local lines = {}
+	lines[#lines + 1] = "=== PET DEEP SCAN ==="
+	lines[#lines + 1] = "Model: " .. m:GetFullName()
+	lines[#lines + 1] = "Parent: " .. tostring(m.Parent and m.Parent:GetFullName())
+	lines[#lines + 1] = "PrimaryPart: " .. tostring(m.PrimaryPart and m.PrimaryPart.Name)
+	local attrs = {}
+	for k, v in pairs(m:GetAttributes()) do
+		attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+	end
+	lines[#lines + 1] = "Attributes: " .. (table.concat(attrs, ", ") ~= "" and table.concat(attrs, ", ") or "none")
+	lines[#lines + 1] = "Children:"
+	local parts, cons, others = 0, 0, 0
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("BasePart") then
+			parts = parts + 1
+			if parts <= 6 then
+				lines[#lines + 1] = string.format("  part %s | Anchored=%s CanCollide=%s Massless=%s Size=%.1f,%.1f,%.1f",
+					d.Name, tostring(d.Anchored), tostring(d.CanCollide), tostring(d.Massless),
+					d.Size.X, d.Size.Y, d.Size.Z)
+			end
+		elseif d:IsA("AlignPosition") or d:IsA("AlignOrientation")
+			or d:IsA("BodyPosition") or d:IsA("BodyGyro")
+			or d:IsA("LinearVelocity") or d:IsA("BodyVelocity")
+			or d:IsA("WeldConstraint") or d:IsA("Weld") or d:IsA("Motor6D")
+		then
+			cons = cons + 1
+			if cons <= 8 then
+				lines[#lines + 1] = "  constraint " .. d.ClassName .. " " .. d.Name
+					.. (d:IsA("AlignPosition") and (" Enabled=" .. tostring(d.Enabled) .. " MaxForce=" .. tostring(d.MaxForce)) or "")
+			end
+		else
+			others = others + 1
+			if others <= 6 then
+				lines[#lines + 1] = "  " .. d.ClassName .. " " .. d.Name
+			end
+		end
+	end
+	lines[#lines + 1] = string.format("Totals: %d parts, %d constraints, %d other", parts, cons, others)
+	local claimed = UI.Farm.claimPet(m)
+	lines[#lines + 1] = "claimPet -> " .. tostring(claimed)
+	-- Warp test: move the pet 25 studs sideways and see if it stays there.
+	local root = getRoot()
+	if root then
+		local start = m:GetPivot().Position
+		local goal = start + Vector3.new(25, 0, 0)
+		UI.Farm.movePetTo(m, goal, start)
+		task.wait(0.6)
+		local after = m:GetPivot().Position
+		local moved = (after - start).Magnitude
+		lines[#lines + 1] = string.format("Warp test: asked 25 studs, pet actually moved %.1f studs", moved)
+		lines[#lines + 1] = moved > 8 and "WARP WORKS on this build." or "WARP BLOCKED - server is holding the pet."
+	end
+	return table.concat(lines, "\n")
 end
 
 -- Human readable pet scan report, used by the "Scan Pets" button.
@@ -4600,14 +4667,27 @@ end
 
 -- Gives the local client physics ownership of a pet so that CFrame moves we
 -- make actually stick instead of being overwritten by the server.
+-- PS99 pets are replicated with ANCHORED parts, so the client cannot move them
+-- until the parts are unanchored and network ownership is handed to us.
 function UI.Farm.claimPet(pet)
+	if not pet or not pet.Parent then
+		return false
+	end
 	if UI.Farm.petOwned[pet] then
 		return true
 	end
 	local lp = game:GetService("Players").LocalPlayer
 	local okAny = false
 	for _, d in ipairs(pet:GetDescendants()) do
-		if d:IsA("BasePart") and not d.Anchored then
+		if d:IsA("BasePart") then
+			pcall(function()
+				if d.Anchored then
+					d.Anchored = false
+				end
+			end)
+			pcall(function()
+				d.CanCollide = false
+			end)
 			local ok = pcall(function()
 				d:SetNetworkOwner(lp)
 			end)
@@ -4620,6 +4700,34 @@ function UI.Farm.claimPet(pet)
 		UI.Farm.petOwned[pet] = true
 	end
 	return okAny
+end
+
+-- Kills the follow constraints so the pet stops snapping back to the player.
+function UI.Farm.freePet(pet)
+	if not pet then
+		return
+	end
+	if UI.Farm.petFreed[pet] then
+		return
+	end
+	UI.Farm.petFreed[pet] = true
+	for _, d in ipairs(pet:GetDescendants()) do
+		if d:IsA("AlignPosition") or d:IsA("AlignOrientation")
+			or d:IsA("BodyPosition") or d:IsA("BodyGyro")
+			or d:IsA("LinearVelocity") or d:IsA("BodyVelocity")
+		then
+			pcall(function()
+				d.Enabled = false
+			end)
+		end
+	end
+	local hum = pet:FindFirstChildWhichIsA("Humanoid", true)
+	if hum then
+		pcall(function()
+			hum.PlatformStand = true
+			hum.WalkSpeed = 0
+		end)
+	end
 end
 
 -- Infinity pet speed: every tick move each pet smoothly toward a ring around
@@ -4667,8 +4775,9 @@ function UI.Farm.petInfTick()
 	local moved = 0
 	local r = UI.Farm.petWarpRadius or 5
 	for i, m in ipairs(list) do
-		if UI.Farm.petInfTick % 30 == 1 then
+		if UI.Farm.petInfTick % 15 == 1 then
 			pcall(UI.Farm.claimPet, m)
+			pcall(UI.Farm.freePet, m)
 		end
 		local ang = (i / #list) * math.pi * 2
 		local goal = tp + Vector3.new(math.cos(ang) * r, 2.5, math.sin(ang) * r)
@@ -5078,6 +5187,7 @@ function UI.Farm.multiTap(inst, n)
 	if not fn then
 		return 0, mode
 	end
+	local hpBefore = UI.FarmX and UI.FarmX.healthOf and UI.FarmX.healthOf(inst) or -1
 	local hits = 0
 	for i = 1, n do
 		if not inst.Parent then
@@ -5096,14 +5206,26 @@ function UI.Farm.multiTap(inst, n)
 			task.wait()
 		end
 	end
+	-- A fired tap is not a confirmed hit. The only proof the game accepted it
+	-- is the breakable losing health or disappearing.
+	local confirmed = false
+	if not inst.Parent then
+		confirmed = true
+	elseif hpBefore and hpBefore > 0 then
+		local hpAfter = UI.FarmX.healthOf(inst)
+		confirmed = (hpAfter and hpAfter >= 0 and hpAfter < hpBefore) or false
+	end
 	if hits > 0 then
 		UI.Farm.tapHits = UI.Farm.tapHits + hits
 		UI.Farm.tapMode = mode
+		if confirmed then
+			UI.Farm.tapConfirmed = (UI.Farm.tapConfirmed or 0) + 1
+		end
 		if mode == "remote" then
 			UI.Farm.tapRemoteHits = UI.Farm.tapRemoteHits + hits
 		end
 	end
-	return hits, mode
+	return hits, mode, confirmed
 end
 
 function UI.Farm.tapObject(inst)
@@ -5122,6 +5244,16 @@ function UI.Farm.ensureMultiLoop()
 		while UI.Farm.multiLoop and State.Alive do
 			local rate = math.clamp(tonumber(UI.Farm.multiTapRate) or 10, 2, 30)
 			task.wait(1 / rate)
+			if UI.Farm.multiTapOn and State.Alive and UI.Farm.petDamageMode then
+				-- PS99 breakables are destroyed by PETS, not by clicks. This mode
+				-- keeps the pets glued to the target so their damage lands.
+				if not UI.Farm.petSpeedOn then
+					UI.Farm.petSpeedInf = true
+					UI.Farm.petInfWarp = true
+					pcall(UI.Farm.setPetSpeed, true)
+				end
+				pcall(UI.Farm.petInfTick)
+			end
 			if UI.Farm.multiTapOn and State.Alive then
 				if UI.Farm.multiTapAll then
 					local list = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
@@ -8822,8 +8954,12 @@ function UI.Farm.build()
 	addSwitch(cMulti, "Tap EVERY breakable in range", false, function(on)
 		UI.Farm.multiTapAll = on and true or false
 	end)
+	addSwitch(cMulti, "PET DAMAGE MODE (glue pets to target)", true, function(on)
+		UI.Farm.petDamageMode = on and true or false
+	end)
 	UI.farmTapMode = addInfoRow(cMulti, "Working Mechanism")
-	UI.farmTapHitsRow = addInfoRow(cMulti, "Total Tap Hits")
+	UI.farmTapHitsRow = addInfoRow(cMulti, "Taps Fired")
+	UI.farmTapConfirmedRow = addInfoRow(cMulti, "Confirmed Kills")
 	UI.farmTapRemoteRow = addInfoRow(cMulti, "Tap Remotes Found")
 	local testTapBtn = addButton(cMulti, "Test Tap On Nearest Breakable", C.ice2, C.dark)
 	UI.farmMultiStatus = addText(cMulti, "Status: idle", C.text)
@@ -8843,10 +8979,11 @@ function UI.Farm.build()
 			if not best then
 				return "No breakable with a position"
 			end
-			local hits, mode = UI.Farm.multiTap(best, math.max(6, UI.Farm.multiTapCount))
+			local hits, mode, confirmed = UI.Farm.multiTap(best, math.max(6, UI.Farm.multiTapCount))
 			local remotes = UI.Farm.scanTapRemotes()
-			return string.format("%d/%d hits on %s via %s | %d tap remotes in ReplicatedStorage",
-				hits, math.max(6, UI.Farm.multiTapCount), best.Name, tostring(mode), #remotes)
+			return string.format("%d/%d taps FIRED on %s via %s | confirmed=%s | %d tap remotes",
+				hits, math.max(6, UI.Farm.multiTapCount), best.Name, tostring(mode),
+				tostring(confirmed), #remotes)
 		end)
 		local copied = copyText(tostring(msg))
 		UI.farmMultiStatus.Text = "Status: " .. tostring(msg)
@@ -8896,6 +9033,8 @@ function UI.Farm.build()
 			lines[#lines + 1] = ""
 			lines[#lines + 1] = "=== HN PET REPORT ==="
 			lines[#lines + 1] = pdiag
+			lines[#lines + 1] = ""
+			lines[#lines + 1] = UI.Farm.petDeepScan()
 			return table.concat(lines, "\n")
 		end)
 		if not ok then
@@ -9046,6 +9185,17 @@ function UI.Farm.build()
 	UI.farmPetInfRow = addInfoRow(cPet, "Inf Engine")
 	local petScanBtn = addButton(cPet, "Scan My Pets (Diagnostics)", C.ice, C.dark)
 	UI.farmPetDiag = addText(cPet, "Press Scan My Pets to see exactly what the game exposes.", C.muted)
+	local petDeepBtn = addButton(cPet, "Deep Scan + Warp Test", C.ice2, C.dark)
+	connect(petDeepBtn.Activated, function()
+		local ok, txt = pcall(UI.Farm.petDeepScan)
+		if not ok then
+			UI.farmPetDiag.Text = "Deep scan failed: " .. tostring(txt)
+			return
+		end
+		local copied = copyText(txt)
+		UI.farmPetDiag.Text = txt .. "\n\n"
+			.. (copied and ">> COPIED to clipboard." or ">> Clipboard unavailable: screenshot this.")
+	end)
 	connect(petScanBtn.Activated, function()
 		local ok, txt = pcall(UI.Farm.petDiag)
 		if not ok then
@@ -9476,6 +9626,9 @@ local function tickSecond()
 	end
 	if UI.farmTapHitsRow then
 		UI.farmTapHitsRow.Text = tostring(UI.Farm.tapHits)
+	end
+	if UI.farmTapConfirmedRow then
+		UI.farmTapConfirmedRow.Text = tostring(UI.Farm.tapConfirmed or 0)
 	end
 	if UI.farmTapRemoteRow then
 		local rem = UI.Farm.tapRemotes
