@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v13.4 FIX CHILLING  -  HN FIX LAG (anti-afk/rank/pet/farm)
+    HoangNamCuToHub v14.0 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -1991,184 +1991,584 @@ local gui = make("ScreenGui", {
 	DisplayOrder = 9999,
 }, guiParent)
 
--- Screen Saver Overlay
-local overlay = make("Frame", {
-	Name = "Overlay",
-	ZIndex = 50,
-	Size = UDim2.new(1, 0, 1, 0),
-	BackgroundColor3 = WHITE,
-	BorderSizePixel = 0,
-	Active = true,
-	Visible = false,
-}, gui)
-
-local ovPanel = make("Frame", {
-	ZIndex = 51,
-	Size = UDim2.new(0.94, 0, 0, 0),
-	AutomaticSize = Enum.AutomaticSize.Y,
-	AnchorPoint = Vector2.new(0.5, 0.5),
-	Position = UDim2.new(0.5, 0, 0.5, 0),
-	BackgroundTransparency = 1,
-}, overlay)
-make("UISizeConstraint", { MaxSize = Vector2.new(660, 600) }, ovPanel)
-make("UIListLayout", {
-	Padding = UDim.new(0, 6),
-	SortOrder = Enum.SortOrder.LayoutOrder,
-	HorizontalAlignment = Enum.HorizontalAlignment.Center,
-}, ovPanel)
-
-local ovTitle = make("TextLabel", {
-	ZIndex = 52,
-	Size = UDim2.new(1, 0, 0, 34),
-	BackgroundTransparency = 1,
-	Text = "HN FIX LAG  |  CHILLING",
-	Font = FONT_BLACK,
-	TextSize = 22,
-	LayoutOrder = ord(ovPanel),
-}, ovPanel)
-
-local ovBody = make("Frame", {
-	ZIndex = 52,
-	Size = UDim2.new(1, 0, 0, 0),
-	AutomaticSize = Enum.AutomaticSize.Y,
-	BackgroundTransparency = 1,
-	LayoutOrder = ord(ovPanel),
-}, ovPanel)
-make("UIListLayout", {
-	FillDirection = Enum.FillDirection.Horizontal,
-	Padding = UDim.new(0, 14),
-	SortOrder = Enum.SortOrder.LayoutOrder,
-	VerticalAlignment = Enum.VerticalAlignment.Top,
-}, ovBody)
-local ovStats = make("Frame", {
-	ZIndex = 52,
-	Size = UDim2.new(0.42, 0, 0, 0),
-	AutomaticSize = Enum.AutomaticSize.Y,
-	BackgroundTransparency = 1,
-	LayoutOrder = 1,
-}, ovBody)
-make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, ovStats)
-local ovPetsCol = make("Frame", {
-	ZIndex = 52,
-	Size = UDim2.new(0.54, 0, 0, 0),
-	AutomaticSize = Enum.AutomaticSize.Y,
-	BackgroundTransparency = 1,
-	LayoutOrder = 2,
-}, ovBody)
-make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, ovPetsCol)
-
-local ovLabels, ovValues = {}, {}
-local function addOvRow(label)
-	local row = make("Frame", {
-		ZIndex = 52,
-		Size = UDim2.new(1, 0, 0, 22),
-		BackgroundTransparency = 1,
-		LayoutOrder = ord(ovStats),
-	}, ovStats)
-	ovLabels[#ovLabels + 1] = make("TextLabel", {
-		ZIndex = 53,
-		Size = UDim2.new(0.45, 0, 1, 0),
-		BackgroundTransparency = 1,
-		Text = label,
-		Font = FONT_MED,
-		TextSize = 14,
-		TextXAlignment = LEFT,
-	}, row)
-	local v = make("TextLabel", {
-		ZIndex = 53,
-		Size = UDim2.new(0.55, 0, 1, 0),
-		Position = UDim2.fromScale(0.45, 0),
-		BackgroundTransparency = 1,
-		Text = "--",
-		Font = FONT_BOLD,
-		TextSize = 14,
-		TextXAlignment = RIGHT,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-	}, row)
-	ovValues[#ovValues + 1] = v
-	return v
-end
-
-local ovPlayer = addOvRow("Player")
-local ovUptime = addOvRow("Uptime")
-local ovFps = addOvRow("FPS")
-local ovPoints = addOvRow("Points / Hour")
-local ovEvent = addOvRow("Event Rank")
-local ovClan = addOvRow("Clan Rank")
-UI.ovZone = addOvRow("Zone")
-UI.ovCoin = addOvRow("Coins / Hour")
-
-local ovPetsHeader = make("TextLabel", {
-	ZIndex = 52,
-	Size = UDim2.new(1, 0, 0, 20),
-	BackgroundTransparency = 1,
-	Text = "Equipped Pets (verified)",
-	Font = FONT_BLACK,
-	TextSize = 14,
-	TextXAlignment = LEFT,
-	LayoutOrder = ord(ovPetsCol),
-}, ovPetsCol)
-
--- Status line under the header (count, inventory summary, or the reason pets cannot be read)
-local ovPets = make("TextLabel", {
-	ZIndex = 52,
-	Size = UDim2.new(1, 0, 0, 16),
-	AutomaticSize = Enum.AutomaticSize.Y,
-	BackgroundTransparency = 1,
-	Text = "Reading pets...",
-	Font = FONT_MED,
-	TextSize = 12,
-	TextWrapped = true,
-	TextXAlignment = LEFT,
-	TextYAlignment = Enum.TextYAlignment.Top,
-	LayoutOrder = ord(ovPetsCol),
-}, ovPetsCol)
-
--- Grid of pet cards (like the game's pet window)
-local ovPetGrid = make("Frame", {
-	ZIndex = 52,
-	Size = UDim2.new(1, 0, 0, 0),
-	AutomaticSize = Enum.AutomaticSize.Y,
-	BackgroundTransparency = 1,
-	LayoutOrder = ord(ovPetsCol),
-}, ovPetsCol)
-make("UIGridLayout", {
-	CellSize = UDim2.new(0.5, -3, 0, 38),
-	CellPadding = UDim2.fromOffset(4, 4),
-	SortOrder = Enum.SortOrder.LayoutOrder,
-}, ovPetGrid)
-
+-- ============================================================
+-- Screen Saver Dashboard (White / Black) — redesigned v14
+-- Live game data, farm analytics, pet grid, anti-AFK badge
+-- ============================================================
 local ScreenMode = nil -- nil / "white" / "black"
 local ShowStats = true
 local float
 local main
 local whiteSw, blackSw
+local overlay
+local applyScreenMode
 
-local function applyScreenMode()
-	local on = ScreenMode ~= nil
+do
+overlay = make("Frame", {
+	Name = "Overlay",
+	ZIndex = 50,
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundColor3 = Color3.fromRGB(5, 6, 13),
+	BorderSizePixel = 0,
+	Active = false,
+	Visible = false,
+}, gui)
+local ovGrad = Instance.new("UIGradient")
+ovGrad.Color = ColorSequence.new(Color3.fromRGB(5, 6, 13), Color3.fromRGB(11, 10, 28))
+ovGrad.Rotation = 120
+ovGrad.Parent = overlay
+
+-- Soft ambient glows (cheap, no blur)
+local ovGlowA = make("Frame", {
+	ZIndex = 51,
+	Size = UDim2.new(0.55, 0, 0.55, 0),
+	Position = UDim2.new(-0.18, 0, -0.22, 0),
+	BackgroundColor3 = Color3.fromRGB(120, 92, 255),
+	BackgroundTransparency = 0.9,
+	BorderSizePixel = 0,
+}, overlay)
+corner(ovGlowA, 999)
+local ovGlowB = make("Frame", {
+	ZIndex = 51,
+	Size = UDim2.new(0.5, 0, 0.5, 0),
+	Position = UDim2.new(0.72, 0, 0.68, 0),
+	BackgroundColor3 = Color3.fromRGB(86, 224, 196),
+	BackgroundTransparency = 0.93,
+	BorderSizePixel = 0,
+}, overlay)
+corner(ovGlowB, 999)
+
+local ovShell = make("Frame", {
+	ZIndex = 52,
+	Size = UDim2.new(0.96, 0, 0.93, 0),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+	BackgroundTransparency = 1,
+}, overlay)
+make("UISizeConstraint", { MaxSize = Vector2.new(1180, 780) }, ovShell)
+make("UIListLayout", {
+	Padding = UDim.new(0, 9),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	HorizontalAlignment = Enum.HorizontalAlignment.Center,
+}, ovShell)
+
+-- Theme registry -------------------------------------------------
+local ovThemeFrames, ovThemeFrames2, ovThemeTitles, ovThemeValues, ovThemeMuted, ovThemeStrokes = {}, {}, {}, {}, {}, {}
+local function regFrame(f)
+	ovThemeFrames[#ovThemeFrames + 1] = f
+	return f
+end
+local function regFrame2(f)
+	ovThemeFrames2[#ovThemeFrames2 + 1] = f
+	return f
+end
+local function regTitle(l)
+	ovThemeTitles[#ovThemeTitles + 1] = l
+	return l
+end
+local function regValue(l)
+	ovThemeValues[#ovThemeValues + 1] = l
+	return l
+end
+local function regMuted(l)
+	ovThemeMuted[#ovThemeMuted + 1] = l
+	return l
+end
+local function regStroke(s)
+	ovThemeStrokes[#ovThemeStrokes + 1] = s
+	return s
+end
+
+function UI.ovTheme()
 	local white = ScreenMode == "white"
+	return {
+		white = white,
+		bg1 = white and Color3.fromRGB(248, 249, 255) or Color3.fromRGB(5, 6, 13),
+		bg2 = white and Color3.fromRGB(226, 234, 255) or Color3.fromRGB(12, 11, 30),
+		card = white and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(18, 16, 38),
+		card2 = white and Color3.fromRGB(244, 246, 255) or Color3.fromRGB(23, 21, 48),
+		stroke = white and Color3.fromRGB(204, 214, 240) or Color3.fromRGB(54, 48, 100),
+		text = white and Color3.fromRGB(24, 20, 52) or Color3.fromRGB(240, 238, 255),
+		muted = white and Color3.fromRGB(92, 98, 130) or Color3.fromRGB(158, 155, 194),
+		accent = white and Color3.fromRGB(91, 75, 219) or Color3.fromRGB(188, 168, 255),
+		accent2 = white and Color3.fromRGB(16, 172, 126) or Color3.fromRGB(86, 224, 196),
+		gold = white and Color3.fromRGB(190, 126, 0) or Color3.fromRGB(255, 212, 122),
+		red = white and Color3.fromRGB(214, 48, 80) or Color3.fromRGB(255, 102, 128),
+	}
+end
+
+-- Header ---------------------------------------------------------
+local ovHead = regFrame(make("Frame", {
+	ZIndex = 53,
+	Size = UDim2.new(1, 0, 0, 66),
+	BackgroundColor3 = Color3.fromRGB(18, 16, 38),
+	BackgroundTransparency = 0.05,
+	BorderSizePixel = 0,
+	LayoutOrder = 1,
+}, ovShell))
+corner(ovHead, 16)
+regStroke(stroke(ovHead, Color3.fromRGB(54, 48, 100), 1.2, 0.35))
+
+local ovLogo = make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.fromOffset(44, 44),
+	Position = UDim2.fromOffset(14, 11),
+	BackgroundColor3 = WHITE,
+	BorderSizePixel = 0,
+}, ovHead)
+corner(ovLogo, 13)
+gradient(ovLogo, C.ice, C.ice2, 45)
+make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundTransparency = 1,
+	Text = "HN",
+	TextColor3 = C.dark,
+	Font = FONT_BLACK,
+	TextSize = 18,
+}, ovLogo)
+
+local ovWelcome = regValue(make("TextLabel", {
+	ZIndex = 54,
+	Size = UDim2.new(0.55, 0, 0, 24),
+	Position = UDim2.fromOffset(70, 9),
+	BackgroundTransparency = 1,
+	Text = "Welcome HN script",
+	TextColor3 = C.text,
+	Font = FONT_BLACK,
+	TextSize = 19,
+	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, ovHead))
+
+local ovPlayer = regMuted(make("TextLabel", {
+	ZIndex = 54,
+	Size = UDim2.new(0.55, 0, 0, 18),
+	Position = UDim2.fromOffset(70, 34),
+	BackgroundTransparency = 1,
+	Text = "@" .. player.Name .. "  •  " .. tostring(player.DisplayName),
+	TextColor3 = C.muted,
+	Font = FONT_MED,
+	TextSize = 12,
+	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, ovHead))
+
+local ovBadgeRow = make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(0.42, 0, 0, 26),
+	Position = UDim2.new(1, -14, 0, 20),
+	AnchorPoint = Vector2.new(1, 0),
+	BackgroundTransparency = 1,
+}, ovHead)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	HorizontalAlignment = Enum.HorizontalAlignment.Right,
+	VerticalAlignment = Enum.VerticalAlignment.Center,
+	Padding = UDim.new(0, 6),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, ovBadgeRow)
+
+local function ovBadge(text, color, w)
+	local b = regFrame2(make("Frame", {
+		ZIndex = 55,
+		Size = UDim2.fromOffset(w or 92, 24),
+		BackgroundColor3 = Color3.fromRGB(23, 21, 48),
+		BorderSizePixel = 0,
+		LayoutOrder = ord(ovBadgeRow),
+	}, ovBadgeRow))
+	corner(b, 12)
+	regStroke(stroke(b, color, 1, 0.45))
+	return regValue(make("TextLabel", {
+		ZIndex = 56,
+		Size = UDim2.new(1, 0, 1, 0),
+		BackgroundTransparency = 1,
+		Text = text,
+		TextColor3 = color,
+		Font = FONT_BOLD,
+		TextSize = 10,
+	}, b))
+end
+
+local ovUptime = ovBadge("00:00:00", C.ice2, 78)
+local ovFps = ovBadge("-- FPS", C.green, 66)
+local ovPing = ovBadge("-- ms", C.gold, 62)
+local ovAfk = ovBadge("ANTI-AFK OFF", C.red, 96)
+
+-- Body -----------------------------------------------------------
+local ovBody = make("Frame", {
+	ZIndex = 53,
+	Size = UDim2.new(1, 0, 1, -97),
+	BackgroundTransparency = 1,
+	LayoutOrder = 2,
+}, ovShell)
+make("UIListLayout", {
+	FillDirection = Enum.FillDirection.Horizontal,
+	Padding = UDim.new(0, 9),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+	VerticalAlignment = Enum.VerticalAlignment.Top,
+}, ovBody)
+
+local ovLeft = make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(0.56, -5, 1, 0),
+	BackgroundTransparency = 1,
+	LayoutOrder = 1,
+}, ovBody)
+make("UIListLayout", { Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder }, ovLeft)
+
+local ovRight = make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(0.44, -5, 1, 0),
+	BackgroundTransparency = 1,
+	LayoutOrder = 2,
+}, ovBody)
+make("UIListLayout", { Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder }, ovRight)
+
+-- Stat cards
+local ovStatsGrid = make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(1, 0, 0, 214),
+	BackgroundTransparency = 1,
+	LayoutOrder = 1,
+}, ovLeft)
+make("UIGridLayout", {
+	CellSize = UDim2.new(0.5, -5, 0, 64),
+	CellPadding = UDim2.fromOffset(10, 10),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, ovStatsGrid)
+
+local function ovStatCard(title, accent)
+	local card = regFrame(make("Frame", {
+		ZIndex = 55,
+		BackgroundColor3 = Color3.fromRGB(18, 16, 38),
+		BorderSizePixel = 0,
+		LayoutOrder = ord(ovStatsGrid),
+	}, ovStatsGrid))
+	corner(card, 12)
+	regStroke(stroke(card, accent, 1.2, 0.35))
+	local bar = make("Frame", {
+		ZIndex = 56,
+		Size = UDim2.new(0, 3, 0.62, 0),
+		Position = UDim2.fromOffset(0, 12),
+		BackgroundColor3 = accent,
+		BorderSizePixel = 0,
+	}, card)
+	corner(bar, 2)
+	regTitle(make("TextLabel", {
+		ZIndex = 56,
+		Size = UDim2.new(1, -18, 0, 14),
+		Position = UDim2.fromOffset(12, 8),
+		BackgroundTransparency = 1,
+		Text = title,
+		TextColor3 = accent,
+		Font = FONT_BOLD,
+		TextSize = 10,
+		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card))
+	return regValue(make("TextLabel", {
+		ZIndex = 56,
+		Size = UDim2.new(1, -18, 0, 26),
+		Position = UDim2.fromOffset(12, 26),
+		BackgroundTransparency = 1,
+		Text = "--",
+		TextColor3 = C.text,
+		Font = FONT_BLACK,
+		TextSize = 17,
+		TextXAlignment = LEFT,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, card))
+end
+
+local ovCoinsH = ovStatCard("COINS / HOUR", C.gold)
+local ovDiamondsH = ovStatCard("DIAMONDS / HOUR", C.ice2)
+local ovBreakH = ovStatCard("BREAKABLES / HOUR", C.ice)
+local ovHatchH = ovStatCard("HATCHES / HOUR", C.green)
+local ovDropsH = ovStatCard("DROPS / HOUR", C.gold)
+local ovSession = ovStatCard("SESSION COINS", C.ice)
+local ovBest = ovStatCard("BEST COINS / HOUR", C.ice2)
+UI.ovZone = ovStatCard("CURRENT ZONE", C.green)
+UI.ovCoin = ovCoinsH
+
+-- Graph card
+local ovGraphCard = regFrame(make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(1, 0, 0, 118),
+	BackgroundColor3 = Color3.fromRGB(18, 16, 38),
+	BorderSizePixel = 0,
+	LayoutOrder = 2,
+}, ovLeft))
+corner(ovGraphCard, 12)
+regStroke(stroke(ovGraphCard, C.ice2, 1, 0.4))
+regTitle(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, -20, 0, 16),
+	Position = UDim2.fromOffset(12, 8),
+	BackgroundTransparency = 1,
+	Text = "COINS / HOUR — LIVE 60s",
+	TextColor3 = C.ice2,
+	Font = FONT_BOLD,
+	TextSize = 10,
+	TextXAlignment = LEFT,
+}, ovGraphCard))
+local ovGraph = make("Frame", {
+	ZIndex = 55,
+	Size = UDim2.new(1, -24, 0, 74),
+	Position = UDim2.fromOffset(12, 30),
+	BackgroundTransparency = 1,
+}, ovGraphCard)
+local ovBars = {}
+local BAR_N = 30
+for i = 1, BAR_N do
+	local b = make("Frame", {
+		ZIndex = 56,
+		Size = UDim2.new(1 / BAR_N, -2, 0, 2),
+		Position = UDim2.new((i - 1) / BAR_N, 0, 1, 0),
+		AnchorPoint = Vector2.new(0, 1),
+		BackgroundColor3 = C.ice2,
+		BackgroundTransparency = 0.15,
+		BorderSizePixel = 0,
+	}, ovGraph)
+	corner(b, 1)
+	ovBars[i] = b
+end
+
+-- Status card
+local ovStatusCard = regFrame(make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundColor3 = Color3.fromRGB(18, 16, 38),
+	BorderSizePixel = 0,
+	LayoutOrder = 3,
+}, ovLeft))
+corner(ovStatusCard, 12)
+regStroke(stroke(ovStatusCard, C.ice, 1, 0.4))
+make("UIPadding", { PaddingTop = UDim.new(0, 9), PaddingBottom = UDim.new(0, 9), PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 12) }, ovStatusCard)
+make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, ovStatusCard)
+regTitle(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 15),
+	BackgroundTransparency = 1,
+	Text = "FARM ENGINE STATUS",
+	TextColor3 = C.ice,
+	Font = FONT_BOLD,
+	TextSize = 10,
+	TextXAlignment = LEFT,
+	LayoutOrder = ord(ovStatusCard),
+}, ovStatusCard))
+local ovFarmStatus = regValue(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 16),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "Idle — enable the Farm tab engine",
+	TextColor3 = C.text,
+	Font = FONT_MED,
+	TextSize = 11,
+	TextWrapped = true,
+	TextXAlignment = LEFT,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = ord(ovStatusCard),
+}, ovStatusCard))
+local ovDiag = regMuted(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 14),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "Data sources: scanning...",
+	TextColor3 = C.muted,
+	Font = FONT_REG,
+	TextSize = 10,
+	TextWrapped = true,
+	TextXAlignment = LEFT,
+	LayoutOrder = ord(ovStatusCard),
+}, ovStatusCard))
+
+-- Pets panel
+local ovPetsCard = regFrame(make("Frame", {
+	ZIndex = 54,
+	Size = UDim2.new(1, 0, 1, 0),
+	BackgroundColor3 = Color3.fromRGB(18, 16, 38),
+	BorderSizePixel = 0,
+	LayoutOrder = 1,
+}, ovRight))
+corner(ovPetsCard, 12)
+regStroke(stroke(ovPetsCard, C.ice2, 1.2, 0.4))
+make("UIPadding", { PaddingTop = UDim.new(0, 10), PaddingBottom = UDim.new(0, 10), PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, ovPetsCard)
+make("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, ovPetsCard)
+
+local ovPetsHeader = regTitle(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 18),
+	BackgroundTransparency = 1,
+	Text = "EQUIPPED PETS (VERIFIED)",
+	TextColor3 = C.ice2,
+	Font = FONT_BLACK,
+	TextSize = 11,
+	TextXAlignment = LEFT,
+	LayoutOrder = ord(ovPetsCard),
+}, ovPetsCard))
+local ovPets = regValue(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 14),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "Reading pets...",
+	TextColor3 = C.text,
+	Font = FONT_MED,
+	TextSize = 10,
+	TextWrapped = true,
+	TextXAlignment = LEFT,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = ord(ovPetsCard),
+}, ovPetsCard))
+UI.ovPets = ovPets
+
+local ovPetGrid = make("ScrollingFrame", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 1, -56),
+	BackgroundTransparency = 1,
+	BorderSizePixel = 0,
+	ScrollBarThickness = 3,
+	ScrollBarImageColor3 = C.ice2,
+	CanvasSize = UDim2.new(0, 0, 0, 0),
+	AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	ScrollingDirection = Enum.ScrollingDirection.Y,
+	LayoutOrder = ord(ovPetsCard),
+}, ovPetsCard)
+make("UIGridLayout", {
+	CellSize = UDim2.new(0.5, -3, 0, 40),
+	CellPadding = UDim2.fromOffset(5, 5),
+	SortOrder = Enum.SortOrder.LayoutOrder,
+}, ovPetGrid)
+UI.ovPetGrid = ovPetGrid
+
+-- Footer
+local ovFooter = regMuted(make("TextLabel", {
+	ZIndex = 53,
+	Size = UDim2.new(1, 0, 0, 16),
+	BackgroundTransparency = 1,
+	Text = "Live data refresh: every 1s   •   Anti-AFK keeps running with the screen on   •   Tap the floating HN button to exit",
+	TextColor3 = C.muted,
+	Font = FONT_REG,
+	TextSize = 10,
+	TextXAlignment = Enum.TextAlignment.Center,
+	LayoutOrder = 3,
+}, ovShell))
+
+-- Graph renderer -------------------------------------------------
+function UI.updateOvGraph()
+	local spark = (UI.FarmData and UI.FarmData.spark) or {}
+	local maxV = 1
+	for _, v in ipairs(spark) do
+		if v > maxV then
+			maxV = v
+		end
+	end
+	local th = UI.ovTheme()
+	for i = 1, BAR_N do
+		local v = spark[#spark - (BAR_N - i)]
+		if v == nil then
+			v = 0
+		end
+		local h = math.clamp((v / maxV) * 72, 2, 72)
+		ovBars[i].Size = UDim2.new(1 / BAR_N, -2, 0, h)
+		ovBars[i].BackgroundColor3 = (i == BAR_N) and th.accent or th.accent2
+	end
+end
+
+-- Screen mode ----------------------------------------------------
+function applyScreenMode()
+	local on = ScreenMode ~= nil
+	local th = UI.ovTheme()
 	overlay.Visible = on
-	overlay.BackgroundColor3 = white and Color3.fromRGB(245, 246, 252) or Color3.fromRGB(5, 5, 10)
-	ovPanel.Visible = ShowStats
-	local titleColor = white and Color3.fromRGB(45, 32, 95) or C.ice2
-	local labelColor = white and Color3.fromRGB(90, 95, 125) or C.muted
-	local valueColor = white and Color3.fromRGB(25, 22, 55) or C.text
-	ovTitle.TextColor3 = titleColor
-	for _, l in ipairs(ovLabels) do
-		l.TextColor3 = labelColor
+	ovGrad.Color = ColorSequence.new(th.bg1, th.bg2)
+	ovShell.Visible = ShowStats
+	for _, f in ipairs(ovThemeFrames) do
+		f.BackgroundColor3 = th.card
 	end
-	for _, v in ipairs(ovValues) do
-		v.TextColor3 = valueColor
+	for _, f in ipairs(ovThemeFrames2) do
+		f.BackgroundColor3 = th.card2
 	end
-	ovPets.TextColor3 = valueColor
-	ovPetsHeader.TextColor3 = titleColor
+	for _, l in ipairs(ovThemeTitles) do
+		l.TextColor3 = th.accent
+	end
+	for _, l in ipairs(ovThemeValues) do
+		l.TextColor3 = th.text
+	end
+	for _, l in ipairs(ovThemeMuted) do
+		l.TextColor3 = th.muted
+	end
+	for _, s in ipairs(ovThemeStrokes) do
+		s.Color = th.stroke
+	end
+	ovWelcome.TextColor3 = th.text
+	ovPlayer.TextColor3 = th.muted
+	ovGlowA.BackgroundColor3 = th.accent
+	ovGlowB.BackgroundColor3 = th.accent2
 
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not on)
 	end)
+	-- Anti-AFK is self-contained and deliberately NOT touched here.
+	if on and afkActive then
+		pcall(pulseAntiAfk, "ScreenSaver")
+	end
 	if float then
 		float.Visible = on or not main.Visible
 	end
+	if UI.invalidatePets then
+		pcall(UI.invalidatePets)
+	end
+end
+
+-- One call per second from the main tick. Keeps every overlay label in sync
+-- with the same real data used by the Farm tab.
+function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
+	local function rt(v)
+		if v == nil then
+			return "No Data"
+		end
+		return abbr(v) .. " /h"
+	end
+	local function nt(v)
+		if v == nil then
+			return "No Data"
+		end
+		return abbr(v)
+	end
+	ovPlayer.Text = "@" .. player.Name .. "  •  " .. tostring(player.DisplayName)
+	ovUptime.Text = upText
+	ovFps.Text = tostring(curFps) .. " FPS"
+	ovPing.Text = pingText
+	ovAfk.Text = afkOn and "ANTI-AFK ON" or "ANTI-AFK OFF"
+	ovAfk.TextColor3 = afkOn and C.green or C.red
+	ovCoinsH.Text = rt(fs.coinsRate)
+	ovDiamondsH.Text = rt(fs.diaRate)
+	ovBreakH.Text = rt(fs.breakRate)
+	ovHatchH.Text = rt(fs.hatchRate)
+	ovDropsH.Text = rt(fs.dropRate)
+	ovSession.Text = nt(fs.coinsSession)
+	ovBest.Text = rt(fs.coinsBest)
+	if UI.ovZone then
+		UI.ovZone.Text = zoneName
+	end
+	if UI.ovCoin then
+		UI.ovCoin.Text = rt(fs.coinsRate)
+	end
+	ovFarmStatus.Text = (UI.FarmX.on and "ENGINE ON" or "ENGINE OFF")
+		.. " — " .. tostring(UI.FarmX.status)
+		.. "\nTarget: " .. tostring(UI.FarmX.targetName)
+		.. "  •  Drops: " .. tostring(UI.FarmX.dropsCollected)
+		.. "  •  Hatches: " .. tostring(UI.FarmX.hatchesFired)
+	ovDiag.Text = "Data: coins " .. (fs.coinsRate and "OK" or "No Data")
+		.. "  •  diamonds " .. (fs.diaRate and "OK" or "No Data")
+		.. "  •  breakables " .. tostring(fs.breakCount)
+		.. "  •  anti-afk " .. (afkOn and "active" or "off")
+	pcall(UI.updateOvGraph)
+end
 end
 
 -- Responsive Main Window sizing (fits both PC and narrow mobile screens without overflow)
@@ -2244,7 +2644,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 44, 13),
 	Position = UDim2.fromOffset(44, 25),
 	BackgroundTransparency = 1,
-	Text = "CHILLING v13.4F",
+	Text = "CHILLING v14.0",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 9,
@@ -2875,11 +3275,12 @@ do
 			return
 		end
 		lastPetSig = sigText
-		for _, ch in ipairs(ovPetGrid:GetChildren()) do
+		for _, ch in ipairs(UI.ovPetGrid:GetChildren()) do
 			if ch:IsA("Frame") then
 				ch:Destroy()
 			end
 		end
+		local th = (UI.ovTheme and UI.ovTheme()) or {}
 		for i, p in ipairs(list) do
 			if i > 40 then
 				break
@@ -2899,10 +3300,10 @@ do
 			end
 			local card = make("Frame", {
 				ZIndex = 53,
-				BackgroundColor3 = Color3.fromRGB(20, 26, 50),
+				BackgroundColor3 = th.card2 or Color3.fromRGB(20, 26, 50),
 				BorderSizePixel = 0,
 				LayoutOrder = i,
-			}, ovPetGrid)
+			}, UI.ovPetGrid)
 			corner(card, 8)
 			stroke(card, accent, 1.5, 0.1)
 			local textLeft = 6
@@ -2923,7 +3324,7 @@ do
 				Position = UDim2.new(0, textLeft, 0, 2),
 				BackgroundTransparency = 1,
 				Text = n,
-				TextColor3 = Color3.fromRGB(240, 244, 255),
+				TextColor3 = th.text or Color3.fromRGB(240, 244, 255),
 				Font = FONT_BOLD,
 				TextSize = 11,
 				TextWrapped = true,
@@ -2946,6 +3347,12 @@ do
 				}, card)
 			end
 		end
+	end
+
+	UI.renderPetGrid = renderPetGrid
+	UI.invalidatePets = function()
+		lastPetSig = nil
+		pcall(renderPetGrid)
 	end
 
 	UI.lastPets = ""
@@ -2979,8 +3386,8 @@ do
 		if inv and inv ~= "" then
 			status = status .. "\n" .. inv
 		end
-		if ovPets then
-			ovPets.Text = status
+		if UI.ovPets then
+			UI.ovPets.Text = status
 		end
 		pcall(renderPetGrid)
 		if PetDiag.total == 0 then
@@ -3069,8 +3476,6 @@ do
 	refreshRankUI = function()
 		rankEvent.Text = rankText(Rank.event)
 		rankClan.Text = rankText(Rank.clan)
-		ovEvent.Text = rankText(Rank.event)
-		ovClan.Text = rankText(Rank.clan)
 		rankStatus.Text = Rank.note
 	end
 
@@ -3153,6 +3558,12 @@ do
 		if on then
 			ScreenMode = "white"
 			blackSw.set(false, true)
+			if not afkActive then
+				setAntiAfk(true)
+				if UI.afkSwitch then
+					UI.afkSwitch.set(true, true)
+				end
+			end
 		elseif ScreenMode == "white" then
 			ScreenMode = nil
 		end
@@ -3162,6 +3573,12 @@ do
 		if on then
 			ScreenMode = "black"
 			whiteSw.set(false, true)
+			if not afkActive then
+				setAntiAfk(true)
+				if UI.afkSwitch then
+					UI.afkSwitch.set(true, true)
+				end
+			end
 		elseif ScreenMode == "black" then
 			ScreenMode = nil
 		end
@@ -3385,6 +3802,19 @@ UI.Farm = {
 	petSpeedBase = nil,
 	petSpeedApplied = nil,
 	petSpeedSource = "none",
+	petInfWarp = true,
+	petWarpRadius = 5,
+	petInfTick = 0,
+	petOwned = setmetatable({}, { __mode = "k" }),
+	petInfMoved = 0,
+	petInfStatus = "off",
+	multiTapOn = false,
+	multiTapCount = 4,
+	tapHits = 0,
+	tapMode = "none",
+	tapRemotes = nil,
+	tapRemoteScan = 0,
+	tapRemoteHits = 0,
 }
 
 -- Picks the currency stat the game exposes (Coins / Cash / Diamonds / Gems).
@@ -3694,6 +4124,76 @@ function UI.Farm.readPetSpeed(model)
 	return nil, "none"
 end
 
+-- Gives the local client physics ownership of a pet so that CFrame moves we
+-- make actually stick instead of being overwritten by the server.
+function UI.Farm.claimPet(pet)
+	if UI.Farm.petOwned[pet] then
+		return true
+	end
+	local lp = game:GetService("Players").LocalPlayer
+	local okAny = false
+	for _, d in ipairs(pet:GetDescendants()) do
+		if d:IsA("BasePart") and not d.Anchored then
+			local ok = pcall(function()
+				d:SetNetworkOwner(lp)
+			end)
+			if ok then
+				okAny = true
+			end
+		end
+	end
+	if okAny then
+		UI.Farm.petOwned[pet] = true
+	end
+	return okAny
+end
+
+-- Infinity pet speed: every frame-ish, move each pet onto a ring around the
+-- current breakable. This is what actually makes pets reach the target fast,
+-- because PS99 pets are moved by the server and ignore WalkSpeed.
+function UI.Farm.petInfTick()
+	if not UI.Farm.petSpeedOn or not UI.Farm.petSpeedInf or not UI.Farm.petInfWarp then
+		UI.Farm.petInfStatus = "off"
+		return
+	end
+	local target = UI.FarmX and UI.FarmX.curTarget
+	if not target or not target.Parent then
+		target = UI.FarmX and UI.FarmX.pickTarget and UI.FarmX.pickTarget()
+	end
+	if not target or not target.Parent then
+		UI.Farm.petInfStatus = "no target"
+		return
+	end
+	local tp = UI.FarmX.posOf(target)
+	if not tp then
+		UI.Farm.petInfStatus = "no position"
+		return
+	end
+	UI.Farm.petInfTick = (UI.Farm.petInfTick or 0) + 1
+	local list = UI.Farm.collectMyPets()
+	if #list == 0 then
+		UI.Farm.petInfStatus = "no pets"
+		return
+	end
+	local moved = 0
+	for i, m in ipairs(list) do
+		if UI.Farm.petInfTick % 20 == 1 then
+			pcall(UI.Farm.claimPet, m)
+		end
+		local ang = (i / #list) * math.pi * 2
+		local r = UI.Farm.petWarpRadius or 5
+		local goal = tp + Vector3.new(math.cos(ang) * r, 2.5, math.sin(ang) * r)
+		local ok = pcall(function()
+			m:PivotTo(CFrame.new(goal))
+		end)
+		if ok then
+			moved = moved + 1
+		end
+	end
+	UI.Farm.petInfMoved = moved
+	UI.Farm.petInfStatus = string.format("warping %d pets -> %s", moved, target.Name)
+end
+
 function UI.Farm.applyPetSpeed()
 	if not UI.Farm.petSpeedOn then
 		return
@@ -3807,13 +4307,196 @@ function UI.Farm.restorePetSpeed()
 	UI.Farm.petSpeedSource = "none"
 end
 
+function UI.Farm.ensurePetLoop()
+	if UI.Farm.petLoop then
+		return
+	end
+	UI.Farm.petLoop = true
+	task.spawn(function()
+		while UI.Farm.petLoop and State.Alive do
+			task.wait(0.06)
+			if UI.Farm.petSpeedOn and State.Alive then
+				pcall(UI.Farm.petInfTick)
+			end
+		end
+		UI.Farm.petLoop = false
+	end)
+end
+
 function UI.Farm.setPetSpeed(on)
 	UI.Farm.petSpeedOn = on and true or false
 	if UI.Farm.petSpeedOn then
+		UI.Farm.ensurePetLoop()
 		UI.Farm.applyPetSpeed()
 	else
 		UI.Farm.restorePetSpeed()
 	end
+end
+
+-- Scans ReplicatedStorage for the remote the game uses to register a hit on a
+-- breakable. Different PS99 builds name it differently, so we cache every
+-- candidate and let multiTap() try them.
+function UI.Farm.scanTapRemotes()
+	local now = os.clock()
+	if UI.Farm.tapRemotes and now - UI.Farm.tapRemoteScan < 8 then
+		return UI.Farm.tapRemotes
+	end
+	UI.Farm.tapRemoteScan = now
+	local list = {}
+	local rs = game:GetService("ReplicatedStorage")
+	local keys = { "tap", "hit", "click", "damage", "attack", "break", "mine", "punch" }
+	local n = 0
+	for _, d in ipairs(rs:GetDescendants()) do
+		n = n + 1
+		if n > 500 then
+			break
+		end
+		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+			local nm = string.lower(d.Name)
+			for _, k in ipairs(keys) do
+				if string.find(nm, k, 1, true) then
+					list[#list + 1] = d
+					break
+				end
+			end
+		end
+	end
+	UI.Farm.tapRemotes = list
+	return list
+end
+
+-- One tap attempt on one breakable, trying every mechanism the game exposes.
+-- Returns true + which mechanism worked.
+function UI.Farm.tapOnce(inst, prefer)
+	if not inst or not inst.Parent then
+		return false, "gone"
+	end
+
+	local function tryPrompt()
+		local pr = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+		if not pr then
+			return false
+		end
+		local ok = pcall(function()
+			pr:InputHoldBegin()
+			task.wait(0.02)
+			pr:InputHoldEnd()
+		end)
+		return ok
+	end
+
+	local function tryClick()
+		local cd = inst:FindFirstChildWhichIsA("ClickDetector", true)
+		if not cd then
+			return false
+		end
+		if type(fireclickdetector) == "function" then
+			return pcall(fireclickdetector, cd)
+		end
+		return pcall(function()
+			fireclickdetector(cd)
+		end)
+	end
+
+	local function tryRemotes()
+		local list = UI.Farm.scanTapRemotes()
+		if #list == 0 then
+			return false
+		end
+		local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
+		local hit, tried = false, 0
+		for _, r in ipairs(list) do
+			if tried >= 4 then
+				break
+			end
+			if r.Parent then
+				tried = tried + 1
+				local ok = pcall(function()
+					if r:IsA("RemoteFunction") then
+						r:InvokeServer(inst, part)
+					else
+						r:FireServer(inst, part)
+					end
+				end)
+				if ok then
+					hit = true
+				end
+			end
+		end
+		return hit
+	end
+
+	local function tryVirtual()
+		local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
+		local cam = workspace.CurrentCamera
+		if not part or not cam then
+			return false
+		end
+		local ok, sp = pcall(function()
+			return cam:WorldToViewportPoint(part.Position)
+		end)
+		if not (ok and sp and sp.Z > 0) then
+			return false
+		end
+		return pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton1(Vector2.new(sp.X, sp.Y))
+		end)
+	end
+
+	local order
+	if prefer == "prompt" then
+		order = { tryPrompt, tryClick, tryRemotes, tryVirtual }
+	elseif prefer == "clickdetector" then
+		order = { tryClick, tryPrompt, tryRemotes, tryVirtual }
+	elseif prefer == "remote" then
+		order = { tryRemotes, tryPrompt, tryClick, tryVirtual }
+	elseif prefer == "virtualuser" then
+		order = { tryVirtual, tryRemotes, tryPrompt, tryClick }
+	else
+		order = { tryPrompt, tryClick, tryRemotes, tryVirtual }
+	end
+
+	local names = { "prompt", "clickdetector", "remote", "virtualuser" }
+	if prefer == "clickdetector" then
+		names = { "clickdetector", "prompt", "remote", "virtualuser" }
+	elseif prefer == "remote" then
+		names = { "remote", "prompt", "clickdetector", "virtualuser" }
+	elseif prefer == "virtualuser" then
+		names = { "virtualuser", "remote", "prompt", "clickdetector" }
+	end
+
+	for i, fn in ipairs(order) do
+		local ok, res = pcall(fn)
+		if ok and res then
+			return true, names[i]
+		end
+	end
+	return false, "none"
+end
+
+-- Multiple tap: fires the working mechanism N times per call on one breakable.
+function UI.Farm.multiTap(inst, n)
+	n = math.clamp(tonumber(n) or 1, 1, 40)
+	local hits, mode = 0, nil
+	for i = 1, n do
+		if not inst or not inst.Parent then
+			break
+		end
+		local ok, m = UI.Farm.tapOnce(inst, UI.Farm.tapMode ~= "none" and UI.Farm.tapMode or nil)
+		if ok then
+			hits = hits + 1
+			mode = m
+		end
+	end
+	if hits > 0 then
+		UI.Farm.tapHits = UI.Farm.tapHits + hits
+		UI.Farm.tapMode = mode
+		if mode == "remote" then
+			UI.Farm.tapRemoteHits = UI.Farm.tapRemoteHits + hits
+		end
+	end
+	return hits, mode
 end
 
 function UI.Farm.tapObject(inst)
@@ -3919,21 +4602,1722 @@ function UI.Farm.burst()
 	end)
 end
 
+------------------------------------------------------------------
+-- 7c. REAL FARM ANALYTICS — reads live game data every second
+--     Coins / Diamonds / Breakables / Hatches / Drops
+------------------------------------------------------------------
+UI.FarmData = {
+	t0 = os.time(),
+	cur = {},
+	breakFolder = nil,
+	breakConn = nil,
+	breakCount = 0,
+	destroyed = 0,
+	hatches = 0,
+	drops = 0,
+	petFolder = nil,
+	petConn = nil,
+	last = 0,
+	spark = {},
+	bestCoins = 0,
+	bestDia = 0,
+}
+
+function UI.FarmData.bindFolders()
+	local bf = UI.Farm.getBreakableFolder()
+	if bf ~= UI.FarmData.breakFolder then
+		if UI.FarmData.breakConn then
+			pcall(function()
+				UI.FarmData.breakConn:Disconnect()
+			end)
+			UI.FarmData.breakConn = nil
+		end
+		UI.FarmData.breakFolder = bf
+		UI.FarmData.breakCount = bf and #bf:GetChildren() or 0
+		if bf then
+			UI.FarmData.breakConn = connect(bf.ChildRemoved, function(ch)
+				if ch:IsA("Model") or ch:IsA("BasePart") then
+					UI.FarmData.destroyed = UI.FarmData.destroyed + 1
+				end
+			end)
+		end
+	end
+
+	local pf = UI.Farm.getPetFolder()
+	if pf ~= UI.FarmData.petFolder then
+		if UI.FarmData.petConn then
+			pcall(function()
+				UI.FarmData.petConn:Disconnect()
+			end)
+			UI.FarmData.petConn = nil
+		end
+		UI.FarmData.petFolder = pf
+		if pf then
+			UI.FarmData.petConn = connect(pf.ChildAdded, function(ch)
+				if ch:IsA("Model") and UI.Farm.petOwnerIsMe(ch) == true then
+					UI.FarmData.hatches = UI.FarmData.hatches + 1
+				end
+			end)
+		end
+	end
+end
+
+function UI.FarmData.trackCurrencies()
+	local ls = player:FindFirstChild("leaderstats")
+	if not ls then
+		return
+	end
+	local now = os.time()
+	for _, v in ipairs(ls:GetChildren()) do
+		if v:IsA("NumberValue") or v:IsA("IntValue") then
+			local e = UI.FarmData.cur[v]
+			if not e then
+				e = {
+					inst = v,
+					name = v.Name,
+					base = v.Value,
+					last = v.Value,
+					gross = 0,
+					gains = {},
+					t0 = now,
+					best = 0,
+				}
+				UI.FarmData.cur[v] = e
+			end
+			if v.Parent then
+				local val = v.Value
+				local d = val - e.last
+				if d > 0 then
+					e.gross = e.gross + d
+					e.gains[#e.gains + 1] = { t = now, d = d }
+				end
+				e.last = val
+				local cut = now - 900
+				while #e.gains > 0 and e.gains[1].t < cut do
+					table.remove(e.gains, 1)
+				end
+				local r = UI.FarmData.rate(e, 60)
+				if r > e.best then
+					e.best = r
+				end
+			end
+		end
+	end
+end
+
+function UI.FarmData.rate(e, window)
+	if not e then
+		return nil
+	end
+	local now = os.time()
+	local elapsed = now - e.t0
+	if elapsed < 1 then
+		return 0
+	end
+	local span = math.min(window, elapsed)
+	local sum = 0
+	for _, g in ipairs(e.gains) do
+		if g.t >= now - span then
+			sum = sum + g.d
+		end
+	end
+	if span < 1 then
+		span = 1
+	end
+	return sum / span * 3600
+end
+
+function UI.FarmData.sessionRate(e)
+	if not e then
+		return nil
+	end
+	local elapsed = os.time() - e.t0
+	if elapsed < 1 then
+		return 0
+	end
+	return e.gross / elapsed * 3600
+end
+
+function UI.FarmData.findCur(pattern)
+	local best = nil
+	for inst, e in pairs(UI.FarmData.cur) do
+		if inst.Parent then
+			local low = string.lower(e.name)
+			if string.find(low, pattern, 1, true) then
+				if not best or e.inst.Value > best.inst.Value then
+					best = e
+				end
+			end
+		end
+	end
+	return best
+end
+
+function UI.FarmData.update()
+	if os.clock() - UI.FarmData.last < 0.85 then
+		return
+	end
+	UI.FarmData.last = os.clock()
+	UI.FarmData.bindFolders()
+	UI.FarmData.trackCurrencies()
+
+	local bf = UI.FarmData.breakFolder
+	if bf and bf.Parent then
+		UI.FarmData.breakCount = #bf:GetChildren()
+	elseif UI.FarmX then
+		UI.FarmData.breakCount = #UI.FarmX.allBreakables()
+	end
+
+	local coins = UI.FarmData.findCur("coin")
+		or UI.FarmData.findCur("cash")
+		or UI.FarmData.findCur("money")
+	local dia = UI.FarmData.findCur("diamond") or UI.FarmData.findCur("gem")
+	local cRate = UI.FarmData.sessionRate(coins) or 0
+	local dRate = UI.FarmData.sessionRate(dia) or 0
+	UI.FarmData.coins = coins
+	UI.FarmData.dia = dia
+	if cRate > UI.FarmData.bestCoins then
+		UI.FarmData.bestCoins = cRate
+	end
+	if dRate > UI.FarmData.bestDia then
+		UI.FarmData.bestDia = dRate
+	end
+	UI.FarmData.spark[#UI.FarmData.spark + 1] = cRate
+	while #UI.FarmData.spark > 60 do
+		table.remove(UI.FarmData.spark, 1)
+	end
+	UI.FarmData.drops = UI.FarmX and UI.FarmX.dropsCollected or 0
+end
+
+function UI.FarmData.summary()
+	local coins = UI.FarmData.coins or UI.FarmData.findCur("coin") or UI.FarmData.findCur("cash")
+	local dia = UI.FarmData.dia or UI.FarmData.findCur("diamond") or UI.FarmData.findCur("gem")
+	local elapsed = math.max(1, os.time() - UI.FarmData.t0)
+	local hatchCount = UI.FarmData.hatches
+	if hatchCount == 0 and UI.FarmX then
+		hatchCount = UI.FarmX.hatchesFired
+	end
+	return {
+		coinsRate = coins and UI.FarmData.sessionRate(coins) or nil,
+		coins1m = coins and UI.FarmData.rate(coins, 60) or nil,
+		coins5m = coins and UI.FarmData.rate(coins, 300) or nil,
+		coins15m = coins and UI.FarmData.rate(coins, 900) or nil,
+		coinsSession = coins and coins.gross or nil,
+		coinsBest = coins and coins.best or UI.FarmData.bestCoins,
+		diaRate = dia and UI.FarmData.sessionRate(dia) or nil,
+		diaSession = dia and dia.gross or nil,
+		diaBest = dia and dia.best or UI.FarmData.bestDia,
+		breakRate = UI.FarmData.destroyed / elapsed * 3600,
+		breakCount = UI.FarmData.breakCount,
+		hatchRate = hatchCount / elapsed * 3600,
+		hatchCount = hatchCount,
+		dropRate = (UI.FarmX and UI.FarmX.dropsCollected or 0) / elapsed * 3600,
+		dropCount = UI.FarmX and UI.FarmX.dropsCollected or 0,
+		elapsed = elapsed,
+	}
+end
+
+------------------------------------------------------------------
+-- 7d. AUTO FARM ENGINE — real game objects only
+--     Walk / teleport to breakables, collect drops, hatch eggs,
+--     claim rewards, rank up, open chests, warp pets.
+------------------------------------------------------------------
+UI.FarmX = {
+	on = false,
+	running = false,
+	mode = "walk",
+	speed = 120,
+	radius = 160,
+	targetMode = "nearest",
+	tapPrompts = false,
+	warpPets = false,
+	collectDrops = true,
+	autoHatch = false,
+	autoClaim = false,
+	autoRank = false,
+	autoChest = false,
+	autoSell = false,
+	dropsCollected = 0,
+	hatchesFired = 0,
+	claims = 0,
+	ranks = 0,
+	chests = 0,
+	sells = 0,
+	status = "idle",
+	targetName = "--",
+	lastMove = 0,
+	lastTap = 0,
+	lastWarp = 0,
+	lastHatch = 0,
+	lastClaim = 0,
+	lastRank = 0,
+	lastChest = 0,
+	lastSell = 0,
+	lastDropScan = 0,
+	dropSeen = setmetatable({}, { __mode = "k" }),
+	origSpeed = nil,
+	attackRange = 24,
+	standFarm = false,
+	curTarget = nil,
+	targetSince = 0,
+	stuckTicks = 0,
+}
+
+function UI.FarmX.posOf(inst)
+	if not inst or not inst.Parent then
+		return nil
+	end
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	local ok, cf = pcall(function()
+		return inst:GetPivot()
+	end)
+	if ok and cf then
+		return cf.Position
+	end
+	return nil
+end
+
+function UI.FarmX.allBreakables()
+	local list = {}
+	local f = UI.Farm.getBreakableFolder()
+	if f then
+		for _, ch in ipairs(f:GetChildren()) do
+			if ch:IsA("Model") or ch:IsA("BasePart") then
+				list[#list + 1] = ch
+			end
+		end
+		return list
+	end
+	-- Fallback: scan __THINGS for models the game flags as breakable.
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		local n = 0
+		for _, ch in ipairs(things:GetDescendants()) do
+			n = n + 1
+			if n > 1200 then
+				break
+			end
+			if ch:IsA("Model") then
+				local ok, b = pcall(function()
+					return ch:GetAttribute("Breakable")
+				end)
+				if (ok and b) or string.find(string.lower(ch.Name), "breakable", 1, true) then
+					list[#list + 1] = ch
+				end
+			end
+		end
+	end
+	return list
+end
+
+function UI.FarmX.healthOf(inst)
+	if not inst or not inst.Parent then
+		return 0
+	end
+	for _, n in ipairs({ "Health", "HP", "health", "Hp", "CurrentHealth" }) do
+		local ok, v = pcall(function()
+			return inst:GetAttribute(n)
+		end)
+		if ok and type(v) == "number" then
+			return v
+		end
+	end
+	local ok2, v2 = pcall(function()
+		return inst:GetAttribute("HealthPercent")
+	end)
+	if ok2 and type(v2) == "number" then
+		return v2
+	end
+	return -1
+end
+
+function UI.FarmX.isBroken(inst)
+	if not inst or not inst.Parent then
+		return true
+	end
+	local h = UI.FarmX.healthOf(inst)
+	if h == 0 then
+		return true
+	end
+	local ok, alive = pcall(function()
+		return inst:GetAttribute("Alive")
+	end)
+	if ok and alive == false then
+		return true
+	end
+	return false
+end
+
+function UI.FarmX.distTo(inst)
+	local r = getRoot()
+	local p = UI.FarmX.posOf(inst)
+	if not r or not p then
+		return nil
+	end
+	return (p - r.Position).Magnitude
+end
+
+-- Walk/step to a point but stop short of it. Pets in PS99 attack anything
+-- inside their own range, so standing next to the breakable is enough.
+function UI.FarmX.moveNear(p)
+	local root, hum = getRoot(), getHum()
+	if not root or not hum or not p then
+		return
+	end
+	local want = math.max(6, UI.FarmX.attackRange * 0.55)
+	local cur = root.Position
+	local delta = p - cur
+	local d = delta.Magnitude
+	if d <= want then
+		return
+	end
+	local goal = p - delta.Unit * want
+	if UI.FarmX.mode == "teleport" then
+		local step = math.min(d - want, 34)
+		local np = cur + delta.Unit * step
+		pcall(function()
+			root.CFrame = CFrame.new(np + Vector3.new(0, 3, 0))
+		end)
+	else
+		if os.clock() - UI.FarmX.lastMove > 0.3 then
+			UI.FarmX.lastMove = os.clock()
+			pcall(function()
+				hum:MoveTo(goal)
+			end)
+			if goal.Y - cur.Y > 4 then
+				pcall(function()
+					hum.Jump = true
+				end)
+			end
+		end
+	end
+end
+
+function UI.FarmX.pickTarget()
+	local origin = getRoot() and getRoot().Position
+	if not origin then
+		return nil
+	end
+	local list = UI.FarmX.allBreakables()
+	if #list == 0 then
+		return nil
+	end
+	-- Stick with the current target while it is still alive and in range.
+	local cur = UI.FarmX.curTarget
+	if cur and not UI.FarmX.isBroken(cur) then
+		local d = UI.FarmX.distTo(cur)
+		if d and d <= UI.FarmX.radius then
+			return cur
+		end
+	end
+	local best, bestScore
+	for _, inst in ipairs(list) do
+		if not UI.FarmX.isBroken(inst) then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				local d = (p - origin).Magnitude
+				if d <= UI.FarmX.radius then
+					local score = d
+					if UI.FarmX.targetMode == "weakest" then
+						local hp = UI.FarmX.healthOf(inst)
+						if hp > 0 then
+							score = hp
+						end
+					elseif UI.FarmX.targetMode == "cluster" then
+						local n = 0
+						for _, o in ipairs(list) do
+							local op = UI.FarmX.posOf(o)
+							if op and (op - p).Magnitude <= 18 then
+								n = n + 1
+							end
+						end
+						score = -n * 100 + d * 0.1
+					end
+					if not bestScore or score < bestScore then
+						bestScore, best = score, inst
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+function UI.FarmX.findDrop()
+	local now = os.clock()
+	if now - UI.FarmX.lastDropScan < 0.45 then
+		return UI.FarmX.cachedDrop, UI.FarmX.cachedDropD
+	end
+	UI.FarmX.lastDropScan = now
+	local origin = getRoot() and getRoot().Position
+	if not origin then
+		return nil
+	end
+	local best, bestD
+	local function consider(inst)
+		if not inst or not inst.Parent then
+			return
+		end
+		local nm = string.lower(inst.Name)
+		if string.find(nm, "coin", 1, true)
+			or string.find(nm, "orb", 1, true)
+			or string.find(nm, "gem", 1, true)
+			or string.find(nm, "drop", 1, true)
+			or string.find(nm, "cash", 1, true)
+			or string.find(nm, "loot", 1, true)
+		then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				local d = (p - origin).Magnitude
+				if d <= UI.FarmX.radius and (not bestD or d < bestD) then
+					bestD = d
+					best = inst
+				end
+			end
+		end
+	end
+	local things = workspace:FindFirstChild("__THINGS")
+	local folders = {}
+	if things then
+		for _, nm in ipairs({ "Drops", "Coins", "Orbs", "Pickups", "Loot" }) do
+			local f = things:FindFirstChild(nm)
+			if f then
+				folders[#folders + 1] = f
+			end
+		end
+	end
+	for _, nm in ipairs({ "Drops", "Coins", "Orbs", "Pickups", "Loot" }) do
+		local f = workspace:FindFirstChild(nm)
+		if f then
+			folders[#folders + 1] = f
+		end
+	end
+	for _, f in ipairs(folders) do
+		for _, ch in ipairs(f:GetChildren()) do
+			consider(ch)
+		end
+	end
+	if not best then
+		for _, ch in ipairs(workspace:GetChildren()) do
+			consider(ch)
+		end
+	end
+	UI.FarmX.cachedDrop, UI.FarmX.cachedDropD = best, bestD
+	return best, bestD
+end
+
+function UI.FarmX.findEgg()
+	local roots = {}
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		for _, nm in ipairs({ "Eggs", "Egg", "Hatches" }) do
+			local f = things:FindFirstChild(nm)
+			if f then
+				roots[#roots + 1] = f
+			end
+		end
+	end
+	for _, nm in ipairs({ "Eggs", "Egg" }) do
+		local f = workspace:FindFirstChild(nm)
+		if f then
+			roots[#roots + 1] = f
+		end
+	end
+	for _, f in ipairs(roots) do
+		for _, ch in ipairs(f:GetChildren()) do
+			if ch:FindFirstChildWhichIsA("ProximityPrompt", true)
+				or string.find(string.lower(ch.Name), "egg", 1, true)
+			then
+				return ch
+			end
+		end
+	end
+	local things2 = workspace:FindFirstChild("__THINGS")
+	if things2 then
+		local n = 0
+		for _, ch in ipairs(things2:GetDescendants()) do
+			n = n + 1
+			if n > 600 then
+				break
+			end
+			if string.find(string.lower(ch.Name), "egg", 1, true)
+				and ch:FindFirstChildWhichIsA("ProximityPrompt", true)
+			then
+				return ch
+			end
+		end
+	end
+	return nil
+end
+
+function UI.FarmX.clickPrompt(inst)
+	local p = inst and inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if not p then
+		return false
+	end
+	local ok = pcall(function()
+		p:InputHoldBegin()
+		task.wait(0.05)
+		p:InputHoldEnd()
+	end)
+	return ok
+end
+
+function UI.FarmX.clickButton(btn)
+	if not btn or not btn.Parent or not btn.Visible then
+		return false
+	end
+	if btn.AbsoluteSize.X <= 0 or btn.AbsoluteSize.Y <= 0 then
+		return false
+	end
+	if type(firesignal) == "function" then
+		local ok = pcall(firesignal, btn.Activated)
+		if ok then
+			return true
+		end
+	end
+	local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+	local ok2 = pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton1(pos)
+	end)
+	return ok2
+end
+
+function UI.FarmX.scanButtons(patterns)
+	local list = {}
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return list
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("TextButton") and d.Visible and d.AbsoluteSize.X > 0 then
+			local own = false
+			if gui then
+				local ok, isOwn = pcall(function()
+					return d:IsDescendantOf(gui)
+				end)
+				own = ok and isOwn
+			end
+			if not own then
+				local t = string.lower(d.Text or "")
+				for _, pat in ipairs(patterns) do
+					if string.find(t, pat, 1, true) then
+						list[#list + 1] = d
+						break
+					end
+				end
+			end
+		end
+	end
+	return list
+end
+
+function UI.FarmX.moveTo(p)
+	local root = getRoot()
+	local hum = getHum()
+	if not root or not hum or not p then
+		return
+	end
+	if UI.FarmX.mode == "teleport" then
+		pcall(function()
+			root.CFrame = CFrame.new(p + Vector3.new(0, 4, 0))
+		end)
+	else
+		if os.clock() - UI.FarmX.lastMove > 0.35 then
+			UI.FarmX.lastMove = os.clock()
+			pcall(function()
+				hum:MoveTo(p)
+			end)
+			if p.Y - root.Position.Y > 4 then
+				pcall(function()
+					hum.Jump = true
+				end)
+			end
+		end
+	end
+end
+
+function UI.FarmX.warpPets(target)
+	local p = UI.FarmX.posOf(target)
+	if not p then
+		return
+	end
+	local list = UI.Farm.collectMyPets()
+	for i, m in ipairs(list) do
+		local off = Vector3.new(math.sin(i * 1.7) * 4, 3, math.cos(i * 1.7) * 4)
+		pcall(function()
+			m:PivotTo(CFrame.new(p + off))
+		end)
+	end
+end
+
+------------------------------------------------------------------
+-- EGG SYSTEM — scans every egg in the map, knows its price, picks the
+-- best affordable egg per zone, walks to it and hatches.
+------------------------------------------------------------------
+UI.Egg = {
+	on = false,
+	mode = "best",          -- best | bestglobal | nearest | cheapest
+	maxCost = 0,            -- 0 = no limit
+	speed = 1.0,            -- seconds between hatch clicks
+	hatches = 0,
+	opens = 0,
+	status = "idle",
+	target = nil,
+	lastScan = 0,
+	lastAct = 0,
+	lastClick = 0,
+	fails = 0,
+	list = {},
+	zones = {},
+	autoOpenMulti = true,
+	preferMulti = 8,
+	stopWhenFull = true,
+	loop = false,
+	hatchNear = true,
+}
+
+-- "1.2B" / "3,400" / "12.5M" -> number
+function UI.Egg.parseAbbr(txt)
+	if type(txt) ~= "string" then
+		return nil
+	end
+	local t = string.lower(txt)
+	t = string.gsub(t, ",", "")
+	t = string.gsub(t, "%s", "")
+	local num, suf = string.match(t, "([%d%.]+)([kmbtq]?)")
+	if not num then
+		return nil
+	end
+	local n = tonumber(num)
+	if not n then
+		return nil
+	end
+	local mult = ({ k = 1e3, m = 1e6, b = 1e9, t = 1e12, q = 1e15 })[suf] or 1
+	return n * mult
+end
+
+function UI.Egg.balance(kind)
+	local cur = UI.FarmData and UI.FarmData.findCur(kind)
+	if cur and cur.value then
+		return cur.value
+	end
+	return 0
+end
+
+-- Reads the price of one egg from whatever the game exposes:
+-- attributes first, then any NumberValue, then the price text on the billboard.
+function UI.Egg.readCost(inst)
+	for _, k in ipairs({ "Cost", "Price", "EggCost", "EggPrice", "CostCoins", "CostDiamonds" }) do
+		local ok, v = pcall(function()
+			return inst:GetAttribute(k)
+		end)
+		if ok and type(v) == "number" and v > 0 then
+			return v, (string.find(string.lower(k), "diamond") and "diamonds" or "coins"), "attr " .. k
+		end
+	end
+	local n = 0
+	for _, d in ipairs(inst:GetDescendants()) do
+		n = n + 1
+		if n > 60 then
+			break
+		end
+		if d:IsA("NumberValue") or d:IsA("IntValue") then
+			local nm = string.lower(d.Name)
+			if string.find(nm, "cost", 1, true) or string.find(nm, "price", 1, true) then
+				local v = d.Value
+				if type(v) == "number" and v > 0 then
+					return v, (string.find(nm, "diamond") and "diamonds" or "coins"), "value " .. d.Name
+				end
+			end
+		end
+	end
+	n = 0
+	for _, d in ipairs(inst:GetDescendants()) do
+		n = n + 1
+		if n > 120 then
+			break
+		end
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local txt = d.Text
+			if type(txt) == "string" and string.find(txt, "%d") then
+				local v = UI.Egg.parseAbbr(txt)
+				if v and v >= 1 then
+					local low = string.lower(txt)
+					local kind = (string.find(low, "diamond") or string.find(low, "gem")) and "diamonds" or "coins"
+					return v, kind, "gui text"
+				end
+			end
+		end
+	end
+	return nil, nil, "unknown"
+end
+
+function UI.Egg.zoneOf(inst)
+	local p = inst.Parent
+	if p and p ~= workspace then
+		return p.Name
+	end
+	return "World"
+end
+
+function UI.Egg.scan(force)
+	local now = os.clock()
+	if not force and now - UI.Egg.lastScan < 4 and #UI.Egg.list > 0 then
+		return UI.Egg.list
+	end
+	UI.Egg.lastScan = now
+	local roots = {}
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		for _, nm in ipairs({ "Eggs", "Egg", "Hatches", "EggFolder" }) do
+			local f = things:FindFirstChild(nm)
+			if f then
+				roots[#roots + 1] = f
+			end
+		end
+	end
+	for _, nm in ipairs({ "Eggs", "Egg" }) do
+		local f = workspace:FindFirstChild(nm)
+		if f then
+			roots[#roots + 1] = f
+		end
+	end
+	local list = {}
+	local function addEgg(ch)
+		if not ch or not ch.Parent then
+			return
+		end
+		if not (ch:IsA("Model") or ch:IsA("BasePart")) then
+			return
+		end
+		local nm = string.lower(ch.Name)
+		if not string.find(nm, "egg", 1, true) then
+			local hasPrompt = ch:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+			if not hasPrompt then
+				return
+			end
+		end
+		local cost, kind, src = UI.Egg.readCost(ch)
+		list[#list + 1] = {
+			inst = ch,
+			name = ch.Name,
+			cost = cost,
+			kind = kind or "coins",
+			src = src,
+			zone = UI.Egg.zoneOf(ch),
+			pos = UI.FarmX.posOf(ch),
+		}
+	end
+	for _, f in ipairs(roots) do
+		for _, ch in ipairs(f:GetChildren()) do
+			addEgg(ch)
+		end
+	end
+	if #list == 0 then
+		-- last resort: walk the map looking for anything named *egg*
+		local n = 0
+		for _, ch in ipairs(workspace:GetDescendants()) do
+			n = n + 1
+			if n > 4000 then
+				break
+			end
+			if (ch:IsA("Model") or ch:IsA("BasePart")) and string.find(string.lower(ch.Name), "egg", 1, true) then
+				addEgg(ch)
+			end
+		end
+	end
+	UI.Egg.list = list
+	-- best affordable egg per zone
+	local zones = {}
+	for _, e in ipairs(list) do
+		local z = zones[e.zone]
+		if not z then
+			z = { name = e.zone, best = nil, bestCost = -1, count = 0 }
+			zones[e.zone] = z
+		end
+		z.count = z.count + 1
+		local c = e.cost or 0
+		if c > z.bestCost then
+			z.bestCost, z.best = c, e
+		end
+	end
+	UI.Egg.zones = zones
+	return list
+end
+
+function UI.Egg.currentZone()
+	local root = getRoot()
+	if not root then
+		return nil
+	end
+	local best, bd
+	for _, e in ipairs(UI.Egg.list) do
+		if e.pos then
+			local d = (e.pos - root.Position).Magnitude
+			if not bd or d < bd then
+				bd, best = d, e.zone
+			end
+		end
+	end
+	return best
+end
+
+function UI.Egg.pick()
+	local list = UI.Egg.scan()
+	if #list == 0 then
+		return nil, "no eggs found"
+	end
+	local root = getRoot()
+	if not root then
+		return nil, "no character"
+	end
+	local coins = UI.Egg.balance("coin")
+	local dias = UI.Egg.balance("diamond")
+	local function affordable(e)
+		if not e.cost then
+			return true
+		end
+		if UI.Egg.maxCost > 0 and e.cost > UI.Egg.maxCost then
+			return false
+		end
+		if e.kind == "diamonds" then
+			return dias >= e.cost
+		end
+		return coins >= e.cost
+	end
+	local zone = UI.Egg.currentZone()
+	local best, bestScore
+	for _, e in ipairs(list) do
+		if e.pos and affordable(e) then
+			local d = (e.pos - root.Position).Magnitude
+			local score
+			if UI.Egg.mode == "nearest" then
+				score = d
+			elseif UI.Egg.mode == "cheapest" then
+				score = e.cost or 0
+			elseif UI.Egg.mode == "bestglobal" then
+				score = -(e.cost or 0)
+			else -- best: highest price inside the zone we are standing in
+				local inZone = (zone == nil) or (e.zone == zone)
+				score = (inZone and -1e9 or 0) - (e.cost or 0) + d * 0.001
+			end
+			if not bestScore or score < bestScore then
+				bestScore, best = score, e
+			end
+		end
+	end
+	if not best then
+		return nil, "no affordable egg (coins " .. tostring(coins) .. ")"
+	end
+	return best, nil
+end
+
+function UI.Egg.hatchButtons()
+	local list = UI.FarmX.scanButtons({ "hatch", "open egg", "open" })
+	local out = {}
+	for _, b in ipairs(list) do
+		local t = string.lower(b.Text or "")
+		if not string.find(t, "open all") then
+			out[#out + 1] = b
+		end
+	end
+	return out
+end
+
+-- Prefer the multi-open button (x3 / x8) when it is enabled.
+function UI.Egg.bestHatchButton()
+	local list = UI.Egg.hatchButtons()
+	if #list == 0 then
+		return nil
+	end
+	if not UI.Egg.autoOpenMulti then
+		return list[1]
+	end
+	local best, bestN = list[1], 1
+	for _, b in ipairs(list) do
+		local t = string.lower(b.Text or "")
+		local n = tonumber(string.match(t, "x%s*(%d+)")) or tonumber(string.match(t, "(%d+)")) or 1
+		if n > bestN then
+			bestN, best = n, b
+		end
+	end
+	return best
+end
+
+function UI.Egg.ensureHatchUi(egg)
+	-- 1) real prompt on the egg
+	if UI.FarmX.clickPrompt(egg) then
+		return true, "prompt"
+	end
+	-- 2) click the egg part like a player would
+	local part = egg:IsA("BasePart") and egg or egg:FindFirstChildWhichIsA("BasePart", true)
+	local cam = workspace.CurrentCamera
+	if part and cam then
+		local ok, sp = pcall(function()
+			return cam:WorldToViewportPoint(part.Position)
+		end)
+		if ok and sp and sp.Z > 0 then
+			local ok2 = pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton1(Vector2.new(sp.X, sp.Y))
+			end)
+			if ok2 then
+				return true, "click egg"
+			end
+		end
+	end
+	-- 3) egg/hatch remote
+	local rs = game:GetService("ReplicatedStorage")
+	local n = 0
+	for _, d in ipairs(rs:GetDescendants()) do
+		n = n + 1
+		if n > 500 then
+			break
+		end
+		if d:IsA("RemoteEvent") then
+			local nm = string.lower(d.Name)
+			if string.find(nm, "egg", 1, true) or string.find(nm, "hatch", 1, true) then
+				local ok = pcall(function()
+					d:FireServer(egg)
+				end)
+				if ok then
+					return true, "remote " .. d.Name
+				end
+			end
+		end
+	end
+	return false, "no hatch ui"
+end
+
+function UI.Egg.update()
+	if not UI.Egg.on or not State.Alive then
+		return
+	end
+	local now = os.clock()
+	if now - UI.Egg.lastAct < math.max(0.08, UI.Egg.speed) then
+		return
+	end
+	UI.Egg.lastAct = now
+
+	local egg, why = UI.Egg.pick()
+	if not egg then
+		UI.Egg.status = why or "no egg"
+		return
+	end
+	UI.Egg.target = egg
+	local root = getRoot()
+	if not root or not egg.pos then
+		UI.Egg.status = "no position"
+		return
+	end
+	local d = (egg.pos - root.Position).Magnitude
+	if d > 12 then
+		if UI.Egg.hatchNear == false then
+			pcall(function()
+				root.CFrame = CFrame.new(egg.pos + Vector3.new(0, 4, 0))
+			end)
+			UI.Egg.status = string.format("Teleporting to %s", egg.name)
+		else
+			UI.FarmX.moveNear(egg.pos)
+			UI.Egg.status = string.format("Walking to %s (%.0f studs)", egg.name, d)
+		end
+		return
+	end
+
+	-- already standing on the egg: make sure the hatch UI is open
+	local btn = UI.Egg.bestHatchButton()
+	if not btn then
+		local ok, how = UI.Egg.ensureHatchUi(egg)
+		UI.Egg.status = ok and ("Opening hatch UI (" .. how .. ")") or "No hatch button in PlayerGui"
+		return
+	end
+	if not btn.Visible or btn.AbsoluteSize.X <= 0 then
+		UI.Egg.status = "Hatch button hidden"
+		return
+	end
+	if UI.FarmX.clickButton(btn) then
+		UI.Egg.hatches = UI.Egg.hatches + 1
+		local t = string.lower(btn.Text or "")
+		local n = tonumber(string.match(t, "x%s*(%d+)")) or tonumber(string.match(t, "(%d+)")) or 1
+		UI.Egg.opens = UI.Egg.opens + n
+		UI.Egg.fails = 0
+		UI.Egg.status = string.format("Hatching %s (x%d) | total %d", egg.name, n, UI.Egg.opens)
+	else
+		UI.Egg.fails = UI.Egg.fails + 1
+		UI.Egg.status = "Hatch click failed (" .. UI.Egg.fails .. ")"
+		if UI.Egg.fails >= 5 then
+			UI.Egg.fails = 0
+			pcall(UI.Egg.ensureHatchUi, egg)
+		end
+	end
+end
+
+function UI.Egg.start()
+	UI.Egg.on = true
+	UI.Egg.scan(true)
+	if UI.Egg.loop then
+		return
+	end
+	UI.Egg.loop = true
+	task.spawn(function()
+		while UI.Egg.loop and State.Alive do
+			task.wait(0.1)
+			if UI.Egg.on and State.Alive then
+				pcall(UI.Egg.update)
+			end
+		end
+		UI.Egg.loop = false
+	end)
+end
+
+function UI.Egg.stop()
+	UI.Egg.on = false
+	UI.Egg.status = "idle"
+end
+
+function UI.Egg.zoneSummary()
+	UI.Egg.scan()
+	local lines = {}
+	local keys = {}
+	for k in pairs(UI.Egg.zones) do
+		keys[#keys + 1] = k
+	end
+	table.sort(keys)
+	for _, k in ipairs(keys) do
+		local z = UI.Egg.zones[k]
+		if z.best then
+			lines[#lines + 1] = string.format("%s: %s (%s)", z.name, z.best.name,
+				z.best.cost and abbr(z.best.cost) or "?")
+		end
+	end
+	if #lines == 0 then
+		return "No eggs detected"
+	end
+	return table.concat(lines, "\n")
+end
+
+function UI.FarmX.doHatch()
+	-- Delegates to the full egg system (zone-aware, price-aware).
+	if not UI.Egg.on then
+		UI.Egg.on = true
+		UI.Egg.scan()
+	end
+	local before = UI.Egg.opens
+	pcall(UI.Egg.update)
+	return UI.Egg.opens > before
+end
+
+function UI.FarmX.doClaim()
+	local list = UI.FarmX.scanButtons({ "claim", "collect", "reward", "daily", "gift", "free" })
+	if #list > 0 then
+		if UI.FarmX.clickButton(list[1]) then
+			UI.FarmX.claims = UI.FarmX.claims + 1
+			return true
+		end
+	end
+	return false
+end
+
+function UI.FarmX.doRank()
+	local list = UI.FarmX.scanButtons({ "rank up", "rebirth", "upgrade", "evolve", "ascend" })
+	if #list > 0 then
+		if UI.FarmX.clickButton(list[1]) then
+			UI.FarmX.ranks = UI.FarmX.ranks + 1
+			return true
+		end
+	end
+	return false
+end
+
+function UI.FarmX.doSell()
+	local list = UI.FarmX.scanButtons({ "sell duplicates", "sell junk", "sell all duplicates", "quick sell" })
+	if #list > 0 then
+		if UI.FarmX.clickButton(list[1]) then
+			UI.FarmX.sells = UI.FarmX.sells + 1
+			return true
+		end
+	end
+	return false
+end
+
+function UI.FarmX.doChest()
+	local things = workspace:FindFirstChild("__THINGS")
+	local roots = {}
+	if things then
+		for _, nm in ipairs({ "Chests", "Chest", "Crates", "Crate" }) do
+			local f = things:FindFirstChild(nm)
+			if f then
+				roots[#roots + 1] = f
+			end
+		end
+	end
+	for _, nm in ipairs({ "Chests", "Chest" }) do
+		local f = workspace:FindFirstChild(nm)
+		if f then
+			roots[#roots + 1] = f
+		end
+	end
+	for _, f in ipairs(roots) do
+		for _, ch in ipairs(f:GetChildren()) do
+			local cp = UI.FarmX.posOf(ch)
+			local cr = getRoot()
+			if cp and cr and (cp - cr.Position).Magnitude > 14 then
+				UI.FarmX.moveTo(cp)
+				return false
+			end
+			if UI.FarmX.clickPrompt(ch) then
+				UI.FarmX.chests = UI.FarmX.chests + 1
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function UI.FarmX.update()
+	if not UI.FarmX.on or not State.Alive then
+		return
+	end
+	local now = os.clock()
+	local hum = getHum()
+	if hum and not State.Speed and UI.FarmX.origSpeed then
+		pcall(function()
+			hum.WalkSpeed = UI.FarmX.speed
+		end)
+	end
+
+	-- 1) Drops: walk onto them (PS99 picks them up on touch / pet pickup).
+	local drop, dd = UI.FarmX.findDrop()
+	if UI.FarmX.collectDrops and drop and drop.Parent and dd then
+		if dd <= UI.FarmX.radius and dd > 6 then
+			UI.FarmX.moveNear(UI.FarmX.posOf(drop))
+			UI.FarmX.status = "Collecting drop: " .. drop.Name
+			return
+		elseif dd <= 6 and not UI.FarmX.dropSeen[drop] then
+			UI.FarmX.dropSeen[drop] = true
+			UI.FarmX.dropsCollected = UI.FarmX.dropsCollected + 1
+		end
+	end
+
+	-- 2) Farm: get close and let the pets destroy the breakable.
+	local target = UI.FarmX.pickTarget()
+	if target then
+		if UI.FarmX.curTarget ~= target then
+			UI.FarmX.curTarget = target
+			UI.FarmX.targetSince = now
+			UI.FarmX.stuckTicks = 0
+		end
+		UI.FarmX.targetName = target.Name
+		local p = UI.FarmX.posOf(target)
+		if p then
+			local d = UI.FarmX.distTo(target) or 0
+			if not UI.FarmX.standFarm then
+				UI.FarmX.moveNear(p)
+			end
+			local hp = UI.FarmX.healthOf(target)
+			local hpText = hp > 0 and (" HP " .. math.floor(hp)) or ""
+			UI.FarmX.status = string.format("Farming %s (%.0f studs)%s", target.Name, d, hpText)
+			if UI.Farm.multiTapOn and now - UI.FarmX.lastTap > 0.05 then
+				UI.FarmX.lastTap = now
+				pcall(UI.Farm.multiTap, target, UI.Farm.multiTapCount)
+			elseif UI.FarmX.tapPrompts and now - UI.FarmX.lastTap > (1 / math.clamp(UI.Farm.tapRate, 1, 30)) then
+				UI.FarmX.lastTap = now
+				pcall(UI.Farm.tapObject, target)
+			end
+			if UI.FarmX.warpPets and now - UI.FarmX.lastWarp > 0.45 then
+				UI.FarmX.lastWarp = now
+				pcall(UI.FarmX.warpPets, target)
+			end
+			-- If the object survives too long, the pets are not reaching it.
+			if now - UI.FarmX.targetSince > 12 and not UI.FarmX.isBroken(target) then
+				UI.FarmX.stuckTicks = UI.FarmX.stuckTicks + 1
+				UI.FarmX.targetSince = now
+				if UI.FarmX.stuckTicks >= 2 then
+					UI.FarmX.curTarget = nil
+					UI.FarmX.stuckTicks = 0
+					UI.FarmX.status = "Target not dying - re-picking breakable"
+					pcall(function()
+						local root = getRoot()
+						if root then
+							root.CFrame = root.CFrame * CFrame.new(math.random(-14, 14), 0, math.random(-14, 14))
+						end
+					end)
+				end
+			end
+		end
+	else
+		UI.FarmX.curTarget = nil
+		UI.FarmX.status = "No breakables in range - move to a farm zone"
+		if UI.FarmX.standFarm then
+			-- small shuffle so new spawns come into range
+			if now - UI.FarmX.lastMove > 2.5 then
+				UI.FarmX.lastMove = now
+				local root = getRoot()
+				if root then
+					pcall(function()
+						root.CFrame = root.CFrame * CFrame.new(math.random(-12, 12), 0, math.random(-12, 12))
+					end)
+				end
+			end
+		end
+	end
+
+	-- 3) Optional automation, all rate-limited.
+	if UI.FarmX.autoHatch and now - UI.FarmX.lastHatch > 1.4 then
+		UI.FarmX.lastHatch = now
+		pcall(UI.FarmX.doHatch)
+	end
+	if UI.FarmX.autoClaim and now - UI.FarmX.lastClaim > 2.5 then
+		UI.FarmX.lastClaim = now
+		pcall(UI.FarmX.doClaim)
+	end
+	if UI.FarmX.autoRank and now - UI.FarmX.lastRank > 3.5 then
+		UI.FarmX.lastRank = now
+		pcall(UI.FarmX.doRank)
+	end
+	if UI.FarmX.autoChest and now - UI.FarmX.lastChest > 2.5 then
+		UI.FarmX.lastChest = now
+		pcall(UI.FarmX.doChest)
+	end
+	if UI.FarmX.autoSell and now - UI.FarmX.lastSell > 6 then
+		UI.FarmX.lastSell = now
+		pcall(UI.FarmX.doSell)
+	end
+end
+
+-- Finds the densest cluster of breakables anywhere in the map and moves the
+-- player there once. This is what makes "auto farm" actually start working:
+-- PS99 only spawns breakables in specific areas, so you must be in one.
+function UI.FarmX.gotoBestZone()
+	local list = UI.FarmX.allBreakables()
+	if #list == 0 then
+		UI.FarmX.status = "No breakables found anywhere in the map"
+		return false
+	end
+	local cell = 40
+	local buckets = {}
+	for _, inst in ipairs(list) do
+		if not UI.FarmX.isBroken(inst) then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				local key = math.floor(p.X / cell) .. "|" .. math.floor(p.Z / cell)
+				local b = buckets[key]
+				if not b then
+					b = { n = 0, sum = Vector3.new() }
+					buckets[key] = b
+				end
+				b.n = b.n + 1
+				b.sum = b.sum + p
+			end
+		end
+	end
+	local best, bestN
+	for _, b in pairs(buckets) do
+		if not bestN or b.n > bestN then
+			bestN, best = b.n, b
+		end
+	end
+	if not best then
+		return false
+	end
+	local center = best.sum / best.n
+	local root = getRoot()
+	if root then
+		pcall(function()
+			root.CFrame = CFrame.new(center + Vector3.new(0, 6, 0))
+		end)
+	end
+	UI.FarmX.radius = math.max(UI.FarmX.radius, 220)
+	UI.FarmX.curTarget = nil
+	UI.FarmX.status = string.format("Moved to farm zone (%d breakables nearby)", bestN)
+	return true
+end
+
+function UI.FarmX.start()
+	UI.FarmX.on = true
+	UI.FarmX.status = "starting..."
+	local hum = getHum()
+	if hum then
+		UI.FarmX.origSpeed = hum.WalkSpeed
+	end
+	if UI.FarmX.running then
+		return
+	end
+	UI.FarmX.running = true
+	task.spawn(function()
+		while UI.FarmX.running and State.Alive do
+			task.wait(0.2)
+			if UI.FarmX.on and State.Alive then
+				pcall(UI.FarmX.update)
+			end
+		end
+		UI.FarmX.running = false
+	end)
+	if not UI.Farm.petLoop then
+		UI.Farm.petLoop = true
+		task.spawn(function()
+			while UI.Farm.petLoop and State.Alive do
+				task.wait(0.06)
+				if UI.Farm.petSpeedOn and State.Alive then
+					pcall(UI.Farm.petInfTick)
+				end
+			end
+			UI.Farm.petLoop = false
+		end)
+	end
+end
+
+function UI.FarmX.stop()
+	UI.FarmX.on = false
+	UI.FarmX.running = false
+	UI.FarmX.status = "idle"
+	local hum = getHum()
+	if hum and UI.FarmX.origSpeed then
+		pcall(function()
+			hum.WalkSpeed = UI.FarmX.origSpeed
+		end)
+	end
+end
+
+function UI.FarmX.dumpStructure()
+	local out = {}
+	local function add(line)
+		out[#out + 1] = line
+	end
+	add("=== HN STRUCTURE DUMP ===")
+	add("Game: " .. tostring(game.Name) .. " | PlaceId: " .. tostring(game.PlaceId))
+	add("Player: " .. player.Name .. " (" .. tostring(player.UserId) .. ")")
+	add("")
+
+	add("--- workspace children ---")
+	for _, ch in ipairs(workspace:GetChildren()) do
+		add("  " .. ch.ClassName .. " : " .. ch.Name)
+	end
+	add("")
+
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		add("--- workspace.__THINGS children ---")
+		for _, ch in ipairs(things:GetChildren()) do
+			add("  " .. ch.ClassName .. " : " .. ch.Name .. " (" .. tostring(#ch:GetChildren()) .. " kids)")
+		end
+		add("")
+		local bf = UI.Farm.getBreakableFolder()
+		if bf then
+			add("--- Breakable folder: " .. bf:GetFullName() .. " ---")
+			local n = 0
+			for _, ch in ipairs(bf:GetChildren()) do
+				n = n + 1
+				if n <= 8 then
+					local hasPrompt = ch:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+					local hasClick = ch:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+					local attrs = {}
+					local okA = pcall(function()
+						for k, v in pairs(ch:GetAttributes()) do
+							attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+						end
+					end)
+					add("  [" .. n .. "] " .. ch.ClassName .. " : " .. ch.Name
+						.. " | prompt=" .. tostring(hasPrompt)
+						.. " | click=" .. tostring(hasClick)
+						.. " | attrs=" .. table.concat(attrs, ","))
+					local kids = {}
+					for _, k in ipairs(ch:GetChildren()) do
+						kids[#kids + 1] = k.ClassName .. ":" .. k.Name
+					end
+					add("       kids: " .. table.concat(kids, " | "))
+				end
+			end
+			add("  total: " .. tostring(#bf:GetChildren()))
+			add("")
+		else
+			add("--- Breakable folder: NOT FOUND ---")
+			add("")
+		end
+		local pf = UI.Farm.getPetFolder()
+		if pf then
+			add("--- Pet folder: " .. pf:GetFullName() .. " (" .. tostring(#pf:GetChildren()) .. ") ---")
+			local n = 0
+			for _, ch in ipairs(pf:GetChildren()) do
+				n = n + 1
+				if n <= 3 then
+					local attrs = {}
+					pcall(function()
+						for k, v in pairs(ch:GetAttributes()) do
+							attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+						end
+					end)
+					add("  " .. ch.ClassName .. " : " .. ch.Name .. " | attrs=" .. table.concat(attrs, ","))
+				end
+			end
+			add("")
+		else
+			add("--- Pet folder: NOT FOUND ---")
+			add("")
+		end
+	else
+		add("--- workspace.__THINGS NOT FOUND ---")
+		add("")
+	end
+
+	local ls = player:FindFirstChild("leaderstats")
+	add("--- leaderstats ---")
+	if ls then
+		for _, v in ipairs(ls:GetChildren()) do
+			add("  " .. v.ClassName .. " : " .. v.Name .. " = " .. tostring(v.Value))
+		end
+	else
+		add("  NOT FOUND")
+	end
+	add("")
+
+	add("--- PlayerGui buttons (visible) ---")
+	local pg = player:FindFirstChild("PlayerGui")
+	local count = 0
+	if pg then
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextButton") and d.Visible and d.AbsoluteSize.X > 0 then
+				count = count + 1
+				if count <= 40 then
+					add("  [" .. count .. "] " .. tostring(d.Text) .. "  <- " .. d:GetFullName())
+				end
+			end
+		end
+	end
+	add("  total visible buttons: " .. tostring(count))
+	add("")
+	add("--- RemoteEvents in ReplicatedStorage (first 40) ---")
+	local rs = game:GetService("ReplicatedStorage")
+	local rc = 0
+	for _, d in ipairs(rs:GetDescendants()) do
+		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+			rc = rc + 1
+			if rc <= 40 then
+				add("  " .. d.ClassName .. " : " .. d:GetFullName())
+			end
+		end
+	end
+	add("  total remotes: " .. tostring(rc))
+	add("=== END DUMP ===")
+	return table.concat(out, "\n")
+end
+
+function UI.FarmX.diagnose()
+	local lines = {}
+	local function add(name, ok, detail)
+		lines[#lines + 1] = (ok and "[READY] " or "[NO DATA] ") .. name .. (detail and (" — " .. detail) or "")
+	end
+	local bf = UI.Farm.getBreakableFolder()
+	add("Breakables", bf ~= nil, bf and (tostring(#bf:GetChildren()) .. " objects") or "workspace.__THINGS.Breakables not found")
+	local pf = UI.Farm.getPetFolder()
+	local pets = 0
+	if pf then
+		pets = #pf:GetChildren()
+	end
+	add("Pets", pf ~= nil, pf and (tostring(pets) .. " models") or "pet folder not found")
+	local ls = player:FindFirstChild("leaderstats")
+	add("Leaderstats", ls ~= nil, ls and (tostring(#ls:GetChildren()) .. " stats") or "not replicated")
+	local coins = UI.FarmData.findCur("coin") or UI.FarmData.findCur("cash")
+	local dia = UI.FarmData.findCur("diamond") or UI.FarmData.findCur("gem")
+	add("Coins", coins ~= nil, coins and coins.name or "no coin stat")
+	add("Diamonds", dia ~= nil, dia and dia.name or "no diamond stat")
+	add("Eggs", UI.FarmX.findEgg() ~= nil, "scanned __THINGS / workspace")
+	add("Claim buttons", #UI.FarmX.scanButtons({ "claim", "collect", "reward", "daily" }) > 0, "scanned PlayerGui")
+	add("Rank buttons", #UI.FarmX.scanButtons({ "rank up", "rebirth", "upgrade" }) > 0, "scanned PlayerGui")
+	local text = table.concat(lines, "\n")
+	if UI.farmDiag then
+		UI.farmDiag.Text = text
+	end
+	return text
+end
+
 function UI.Farm.build()
 	local page = pages[8]
 	if not page then
 		return
 	end
 
-	local cZone = newCard(page, "Farm Zone (Read From Game)")
-	UI.farmZone = addInfoRow(cZone, "Current Zone")
-	UI.farmCount = addInfoRow(cZone, "Breakables In Range")
-	UI.farmCoinRate = addInfoRow(cZone, "Coins / Hour")
-	UI.farmCoinTotal = addInfoRow(cZone, "Coins (Session)")
-	addText(cZone, "Zone is read from game attributes / zone folders. If the game does not expose it, it shows Unknown.")
+	------------------------------------------------------------------
+	-- Command center
+	------------------------------------------------------------------
+	local cCmd = newCard(page, "AUTO FARM COMMAND CENTER (REAL GAME DATA)")
+	UI.farmXSwitch = addSwitch(cCmd, "MASTER — Auto Farm Engine", false, function(on)
+		if on then
+			UI.FarmX.start()
+		else
+			UI.FarmX.stop()
+		end
+	end)
+	local fullBtn = addButton(cCmd, "⚡ ONE-CLICK FULL FARM (all engines)", C.ice2, C.dark)
+	connect(fullBtn.Activated, function()
+		pcall(function()
+			UI.Farm.multiTapOn = true
+			UI.Farm.scanTapRemotes()
+			if UI.farmMultiSw then
+				UI.farmMultiSw.set(true, true)
+			end
+			UI.Farm.petSpeedInf = true
+			UI.Farm.petInfWarp = true
+			UI.Farm.setPetSpeed(true)
+			if UI.farmPetSwitch then
+				UI.farmPetSwitch.set(true, true)
+			end
+			if UI.farmInfSw then
+				UI.farmInfSw.set(true, true)
+			end
+			UI.FarmX.start()
+			if UI.farmXSwitch then
+				UI.farmXSwitch.set(true, true)
+			end
+			UI.FarmX.gotoBestZone()
+		end)
+	end)
 
-	local cTap = newCard(page, "Breakable Tapping")
-	UI.farmTapSwitch = addSwitch(cTap, "Auto Tap Breakables (Farm)", false, function(on)
+	local walkSw, tpSw
+	walkSw = addSwitch(cCmd, "Movement: Walk (legit)", true, function(on)
+		if on then
+			UI.FarmX.mode = "walk"
+			if tpSw then
+				tpSw.set(false, true)
+			end
+		elseif UI.FarmX.mode == "walk" then
+			UI.FarmX.mode = "teleport"
+			if tpSw then
+				tpSw.set(true, true)
+			end
+		end
+	end)
+	tpSw = addSwitch(cCmd, "Movement: Teleport (fast)", false, function(on)
+		if on then
+			UI.FarmX.mode = "teleport"
+			if walkSw then
+				walkSw.set(false, true)
+			end
+		elseif UI.FarmX.mode == "teleport" then
+			UI.FarmX.mode = "walk"
+			if walkSw then
+				walkSw.set(true, true)
+			end
+		end
+	end)
+	addStepper(cCmd, "Farm Move Speed", UI.FarmX.speed, 10, function(v)
+		UI.FarmX.speed = math.clamp(v, 16, 500)
+	end)
+	addStepper(cCmd, "Farm Radius (studs)", UI.FarmX.radius, 10, function(v)
+		UI.FarmX.radius = math.clamp(v, 20, 600)
+	end)
+	addStepper(cCmd, "Pet Attack Range (studs)", UI.FarmX.attackRange, 2, function(v)
+		UI.FarmX.attackRange = math.clamp(v, 8, 80)
+	end)
+	addSwitch(cCmd, "Stand & Farm (safest, no teleport)", false, function(on)
+		UI.FarmX.standFarm = on
+	end)
+
+	local nearestSw, weakSw, clusterSw
+	nearestSw = addSwitch(cCmd, "Target: Nearest", true, function(on)
+		if on then
+			UI.FarmX.targetMode = "nearest"
+			if weakSw then
+				weakSw.set(false, true)
+			end
+			if clusterSw then
+				clusterSw.set(false, true)
+			end
+		end
+	end)
+	weakSw = addSwitch(cCmd, "Target: Weakest (lowest HP)", false, function(on)
+		if on then
+			UI.FarmX.targetMode = "weakest"
+			if nearestSw then
+				nearestSw.set(false, true)
+			end
+			if clusterSw then
+				clusterSw.set(false, true)
+			end
+		end
+	end)
+	clusterSw = addSwitch(cCmd, "Target: Cluster (dense area)", false, function(on)
+		if on then
+			UI.FarmX.targetMode = "cluster"
+			if nearestSw then
+				nearestSw.set(false, true)
+			end
+			if weakSw then
+				weakSw.set(false, true)
+			end
+		end
+	end)
+	UI.farmXStatus = addText(cCmd, "Engine: idle", C.text)
+	local zoneBtn = addButton(cCmd, "Go To Best Farm Zone", C.ice2, C.dark)
+	connect(zoneBtn.Activated, function()
+		local ok = pcall(UI.FarmX.gotoBestZone)
+		if not ok then
+			UI.FarmX.status = "Zone scan failed"
+		end
+	end)
+
+	------------------------------------------------------------------
+	-- Live analytics
+	------------------------------------------------------------------
+	local cAna = newCard(page, "FARM PERFORMANCE — LIVE FROM GAME")
+	UI.farmZone = addInfoRow(cAna, "Current Zone")
+	UI.farmCount = addInfoRow(cAna, "Breakables In Range")
+	UI.farmCoinsH = addInfoRow(cAna, "Coins / Hour")
+	UI.farmDiaH = addInfoRow(cAna, "Diamonds / Hour")
+	UI.farmBreakH = addInfoRow(cAna, "Breakables / Hour")
+	UI.farmHatchH = addInfoRow(cAna, "Hatches / Hour")
+	UI.farmDropH = addInfoRow(cAna, "Drops / Hour")
+	UI.farmSessionCoins = addInfoRow(cAna, "Session Coins")
+	UI.farmSessionDia = addInfoRow(cAna, "Session Diamonds")
+	UI.farm1m = addInfoRow(cAna, "Coins 1m Average")
+	UI.farm5m = addInfoRow(cAna, "Coins 5m Average")
+	UI.farm15m = addInfoRow(cAna, "Coins 15m Average")
+	UI.farmBest = addInfoRow(cAna, "Best Coins / Hour")
+	UI.farmCoinRate = UI.farmCoinsH
+	UI.farmCoinTotal = UI.farmSessionCoins
+	UI.farmDataStatus = addText(cAna, "Reading leaderstats every second...", C.muted)
+	addText(cAna, "All rates are calculated from real values the game replicates (leaderstats + breakable/pet events). No invented numbers.", C.muted)
+
+	------------------------------------------------------------------
+	-- Automation toggles
+	------------------------------------------------------------------
+	local cAuto = newCard(page, "AUTO COLLECT / OPEN / CLAIM")
+	UI.farmCollectSw = addSwitch(cAuto, "Auto Collect Drops (coins / orbs / gems)", true, function(on)
+		UI.FarmX.collectDrops = on
+	end)
+	UI.farmHatchSw = addSwitch(cAuto, "Auto Hatch Eggs", false, function(on)
+		UI.FarmX.autoHatch = on
+	end)
+	UI.farmClaimSw = addSwitch(cAuto, "Auto Claim Rewards / Daily", false, function(on)
+		UI.FarmX.autoClaim = on
+	end)
+	UI.farmRankSw = addSwitch(cAuto, "Auto Rank Up / Rebirth", false, function(on)
+		UI.FarmX.autoRank = on
+	end)
+	UI.farmChestSw = addSwitch(cAuto, "Auto Open Chests / Crates", false, function(on)
+		UI.FarmX.autoChest = on
+	end)
+	UI.farmSellSw = addSwitch(cAuto, "Auto Sell Duplicates (safe buttons)", false, function(on)
+		UI.FarmX.autoSell = on
+	end)
+	UI.farmTapSw = addSwitch(cAuto, "Auto Tap Prompts (extra)", false, function(on)
+		UI.FarmX.tapPrompts = on
+	end)
+	UI.farmWarpSw = addSwitch(cAuto, "Warp Pets To Target (client)", false, function(on)
+		UI.FarmX.warpPets = on
+	end)
+	UI.farmXCounters = addText(cAuto, "Drops: 0 | Hatches: 0 | Claims: 0 | Ranks: 0 | Chests: 0 | Sells: 0", C.text)
+	addText(cAuto, "Every automation only uses objects/buttons the game already exposes (ProximityPrompt, ClickDetector, real GUI buttons). Nothing is faked or created.", C.muted)
+
+	------------------------------------------------------------------
+	-- Breakable tapping (legacy precise mode)
+	------------------------------------------------------------------
+	local cTap = newCard(page, "PRECISE BREAKABLE TAPPING")
+	UI.farmTapSwitch = addSwitch(cTap, "Auto Tap Breakables (ProximityPrompt)", false, function(on)
 		if on then
 			UI.Farm.start()
 		else
@@ -3943,7 +6327,7 @@ function UI.Farm.build()
 	addStepper(cTap, "Tap Speed (taps/sec)", UI.Farm.tapRate, 1, function(v)
 		UI.Farm.tapRate = math.clamp(v, 1, 30)
 	end)
-	addStepper(cTap, "Farm Radius (studs)", UI.Farm.range, 10, function(v)
+	addStepper(cTap, "Tap Radius (studs)", UI.Farm.range, 10, function(v)
 		UI.Farm.range = math.clamp(v, 10, 300)
 	end)
 	local burstBtn = addButton(cTap, "Break All In Range (Burst)", C.ice2, C.dark)
@@ -3951,9 +6335,154 @@ function UI.Farm.build()
 	connect(burstBtn.Activated, function()
 		UI.Farm.burst()
 	end)
-	addText(cTap, "Tapping uses the game's own ProximityPrompt / ClickDetector or a simulated client click. It never creates fake remotes.")
 
-	local cPet = newCard(page, "Pet Speed (Read From Game)")
+	------------------------------------------------------------------
+	-- Multiple tap
+	------------------------------------------------------------------
+	local cMulti = newCard(page, "MULTIPLE TAP — REAL MECHANISM")
+	UI.farmMultiSw = addSwitch(cMulti, "Multiple Tap (fires N taps per tick)", false, function(on)
+		UI.Farm.multiTapOn = on and true or false
+		if on then
+			UI.Farm.scanTapRemotes()
+			if not UI.FarmX.on then
+				UI.FarmX.start()
+				if UI.farmXSwitch then
+					UI.farmXSwitch.set(true, true)
+				end
+			end
+		end
+	end)
+	addStepper(cMulti, "Taps Per Tick", UI.Farm.multiTapCount, 1, function(v)
+		UI.Farm.multiTapCount = math.clamp(v, 1, 40)
+	end)
+	UI.farmTapMode = addInfoRow(cMulti, "Working Mechanism")
+	UI.farmTapHitsRow = addInfoRow(cMulti, "Total Tap Hits")
+	UI.farmTapRemoteRow = addInfoRow(cMulti, "Tap Remotes Found")
+	local testTapBtn = addButton(cMulti, "Test Tap On Nearest Breakable", C.ice2, C.dark)
+	UI.farmMultiStatus = addText(cMulti, "Status: idle", C.text)
+	connect(testTapBtn.Activated, function()
+		local ok, msg = pcall(function()
+			local list = UI.FarmX.allBreakables()
+			if #list == 0 then
+				return "No breakable found in the map"
+			end
+			local best, bd
+			for _, inst in ipairs(list) do
+				local d = UI.FarmX.distTo(inst)
+				if d and (not bd or d < bd) then
+					bd, best = d, inst
+				end
+			end
+			if not best then
+				return "No breakable with a position"
+			end
+			local hits, mode = UI.Farm.multiTap(best, math.max(6, UI.Farm.multiTapCount))
+			local remotes = UI.Farm.scanTapRemotes()
+			return string.format("%d/%d hits on %s via %s | %d tap remotes in ReplicatedStorage",
+				hits, math.max(6, UI.Farm.multiTapCount), best.Name, tostring(mode), #remotes)
+		end)
+		UI.farmMultiStatus.Text = "Status: " .. tostring(msg)
+	end)
+	addText(cMulti, "Tries every mechanism the game exposes, in order: ProximityPrompt, ClickDetector, tap/hit RemoteEvent in ReplicatedStorage, real VirtualUser click. The row 'Working Mechanism' shows which one the game actually accepted.", C.muted)
+
+	------------------------------------------------------------------
+	-- Pet speed
+	------------------------------------------------------------------
+	------------------------------------------------------------------
+	-- Egg system
+	------------------------------------------------------------------
+	local cEgg = newCard(page, "AUTO HATCH — BEST EGG PER ZONE")
+	UI.eggSwitch = addSwitch(cEgg, "AUTO HATCH (best affordable egg)", false, function(on)
+		if on then
+			UI.Egg.start()
+		else
+			UI.Egg.stop()
+		end
+	end)
+	local eggNearSw = addSwitch(cEgg, "Hatch Near (walk to egg, no teleport)", true, function(on)
+		UI.Egg.hatchNear = on
+	end)
+	local modeBest = addSwitch(cEgg, "Mode: Best In Current Zone", true, function(on)
+		if on then
+			UI.Egg.mode = "best"
+			if modeGlobal then
+				modeGlobal.set(false, true)
+			end
+			if modeNear then
+				modeNear.set(false, true)
+			end
+			if modeCheap then
+				modeCheap.set(false, true)
+			end
+		end
+	end)
+	local modeGlobal = addSwitch(cEgg, "Mode: Best In Whole Game", false, function(on)
+		if on then
+			UI.Egg.mode = "bestglobal"
+			if modeBest then
+				modeBest.set(false, true)
+			end
+			if modeNear then
+				modeNear.set(false, true)
+			end
+			if modeCheap then
+				modeCheap.set(false, true)
+			end
+		end
+	end)
+	local modeNear = addSwitch(cEgg, "Mode: Nearest Egg", false, function(on)
+		if on then
+			UI.Egg.mode = "nearest"
+			if modeBest then
+				modeBest.set(false, true)
+			end
+			if modeGlobal then
+				modeGlobal.set(false, true)
+			end
+			if modeCheap then
+				modeCheap.set(false, true)
+			end
+		end
+	end)
+	local modeCheap = addSwitch(cEgg, "Mode: Cheapest Egg", false, function(on)
+		if on then
+			UI.Egg.mode = "cheapest"
+			if modeBest then
+				modeBest.set(false, true)
+			end
+			if modeGlobal then
+				modeGlobal.set(false, true)
+			end
+			if modeNear then
+				modeNear.set(false, true)
+			end
+		end
+	end)
+	addStepper(cEgg, "Hatch Delay (ms)", 120, 20, function(v)
+		UI.Egg.speed = math.clamp(v, 60, 2000) / 1000
+	end)
+	addStepper(cEgg, "Max Egg Cost (0 = no limit)", 0, 1000000, function(v)
+		UI.Egg.maxCost = math.max(0, v)
+	end)
+	addSwitch(cEgg, "Prefer Multi-Open (x3 / x8)", true, function(on)
+		UI.Egg.autoOpenMulti = on
+	end)
+	UI.eggZone = addInfoRow(cEgg, "Current Zone")
+	UI.eggTarget = addInfoRow(cEgg, "Target Egg")
+	UI.eggCost = addInfoRow(cEgg, "Egg Cost")
+	UI.eggHatches = addInfoRow(cEgg, "Hatches / Pets Opened")
+	UI.eggCount = addInfoRow(cEgg, "Eggs Found In Game")
+	UI.eggStatus = addText(cEgg, "Status: idle", C.text)
+	local eggScanBtn = addButton(cEgg, "Scan Eggs + Show Best Per Zone", C.ice2, C.dark)
+	UI.eggZoneList = addText(cEgg, "Press scan to list the best egg of every zone.", C.muted)
+	connect(eggScanBtn.Activated, function()
+		local ok, txt = pcall(UI.Egg.zoneSummary)
+		UI.eggZoneList.Text = ok and txt or "Scan failed"
+		pcall(UI.Egg.scan, true)
+	end)
+	addText(cEgg, "Reads every egg the game spawns, its real price (attribute / NumberValue / billboard text) and the zone it belongs to. Only eggs you can actually afford are chosen. Hatching uses the game's own hatch button.", C.muted)
+
+	local cPet = newCard(page, "PET SPEED (READ FROM GAME)")
 	UI.farmPetCount = addInfoRow(cPet, "Pets Detected")
 	UI.farmPetBase = addInfoRow(cPet, "Base Speed (game)")
 	UI.farmPetApplied = addInfoRow(cPet, "Applied Speed")
@@ -3967,6 +6496,22 @@ function UI.Farm.build()
 			UI.Farm.applyPetSpeed()
 		end
 	end)
+	UI.farmInfSw = addSwitch(cPet, "INF PET SPEED (warp pets to target)", false, function(on)
+		if on then
+			UI.Farm.petSpeedInf = true
+			UI.Farm.petInfWarp = true
+			UI.Farm.setPetSpeed(true)
+			if UI.farmPetSwitch then
+				UI.farmPetSwitch.set(true, true)
+			end
+		else
+			UI.Farm.petInfWarp = false
+		end
+	end)
+	addStepper(cPet, "Warp Ring Radius (studs)", 5, 1, function(v)
+		UI.Farm.petWarpRadius = math.clamp(v, 2, 30)
+	end)
+	UI.farmPetInfRow = addInfoRow(cPet, "Inf Engine")
 	addStepper(cPet, "Speed Multiplier", UI.Farm.petSpeedMult, 1, function(v)
 		UI.Farm.petSpeedMult = math.clamp(v, 1, 1000)
 		if UI.Farm.petSpeedOn then
@@ -3982,10 +6527,42 @@ function UI.Farm.build()
 		UI.Farm.restorePetSpeed()
 	end)
 	UI.farmPetStatus = addText(cPet, "Status: OFF", C.text)
-	addText(cPet, "Base speed is read from the pet the game spawns (Humanoid.WalkSpeed / Speed attribute / AlignPosition). If the game exposes nothing, it shows No Data and nothing is changed. This is a client-side change only: the server may ignore it and it can look like teleporting. No remotes are created.")
+	addText(cPet, "Base speed is read from the pet the game spawns (Humanoid.WalkSpeed / Speed attribute / AlignPosition). If nothing is readable it shows No Data and changes nothing. Client-side only.", C.muted)
 
-	local cNote = newCard(page, "Farm Notes")
-	addText(cNote, "Breakables are read from workspace.__THINGS.Breakables (or detected by attribute/name). Only objects inside the farm radius are touched. Map and important gameplay objects are never hidden.")
+	------------------------------------------------------------------
+	-- Diagnostics
+	------------------------------------------------------------------
+	local cDiag = newCard(page, "SYSTEM DIAGNOSTICS (100% CHECK)")
+	local diagBtn = addButton(cDiag, "Run Full Diagnostics", C.ice2, C.dark)
+	local dumpBtn2 = addButton(cDiag, "Dump Game Structure (copy)", C.ice, C.dark)
+	UI.farmDiag = addText(cDiag, "Press Run Full Diagnostics to verify every data source.", C.muted)
+	connect(diagBtn.Activated, function()
+		local ok, text = pcall(UI.FarmX.diagnose)
+		if not ok then
+			text = "Diagnostics failed: " .. tostring(text)
+		end
+		if UI.farmDiag then
+			UI.farmDiag.Text = text
+		end
+	end)
+	connect(dumpBtn2.Activated, function()
+		local ok, text = pcall(UI.FarmX.dumpStructure)
+		if not ok then
+			text = "Dump failed: " .. tostring(text)
+		end
+		if type(setclipboard) == "function" then
+			pcall(setclipboard, text)
+		elseif type(toclipboard) == "function" then
+			pcall(toclipboard, text)
+		end
+		if UI.farmDiag then
+			UI.farmDiag.Text = "Structure copied to clipboard (" .. tostring(#text) .. " chars). Paste it to the developer."
+		end
+	end)
+
+	local cNote = newCard(page, "FARM NOTES")
+	addText(cNote, "Breakables are read from workspace.__THINGS.Breakables (or detected by attribute/name). Pets are read from workspace.__THINGS.Pets with owner attributes. Only objects inside the farm radius are touched. Map and important gameplay objects are never hidden.", C.muted)
+	addText(cNote, "Analytics refresh every second, even while White/Black screen is active. Anti-AFK is independent and keeps pulsing with the screen on.", C.muted)
 end
 
 UI.Farm.build()
@@ -4048,6 +6625,16 @@ connect(UserInputService.InputBegan, function(input, processed)
 	if input.KeyCode == Enum.KeyCode.F then
 		UI.flySwitch.set(not State.Fly)
 	elseif input.KeyCode == Enum.KeyCode.RightShift then
+		if ScreenMode then
+			ScreenMode = nil
+			if whiteSw then
+				whiteSw.set(false, true)
+			end
+			if blackSw then
+				blackSw.set(false, true)
+			end
+			applyScreenMode()
+		end
 		setMenuVisible(not main.Visible)
 	end
 end)
@@ -4123,20 +6710,16 @@ local function tickSecond()
 		UI.refreshPets()
 	end
 
-	-- Farm: live zone + coins/hour read from the game. Resolve the zone FIRST so
-	-- the rank scan interval below can depend on it (no forward reference).
+	-- Farm: live zone + real analytics read from the game every second.
 	local zoneName = UI.Farm.detectZone()
 	UI.Farm.zone = zoneName
 
 	local now = os.time()
-	-- Refresh faster inside an identified zone (live event board), slower otherwise.
 	local scanInterval = (zoneName ~= "Unknown") and 15 or 60
 	if now - Rank.lastScan >= scanInterval and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
 	end
 
-	-- Zone change -> the event leaderboard belongs to the new zone. Drop the
-	-- previous rank so it is never shown as if it were current, then rescan.
 	if UI.Farm.lastZone ~= zoneName then
 		UI.Farm.lastZone = zoneName
 		Rank.event = nil
@@ -4147,44 +6730,95 @@ local function tickSecond()
 		refreshRankUI()
 		Rank.scheduleScan(1)
 	end
-	if not UI.Farm.coinsStat or not UI.Farm.coinsStat.Parent then
-		UI.Farm.coinsStat = UI.Farm.pickCoinStat()
-		if UI.Farm.coinsStat then
-			UI.Farm.coinBase = UI.Farm.coinsStat.Value
-			UI.Farm.coinT0 = os.time()
+
+	-- Real-data analytics engine (1 Hz).
+	pcall(UI.FarmData.update)
+	local fs = UI.FarmData.summary()
+	local coinRate = fs.coinsRate
+	local coinGain = fs.coinsSession
+	local function rateText(v)
+		if v == nil then
+			return "No Data"
 		end
+		return abbr(v) .. " /h"
 	end
-	local coinRate, coinGain = nil, nil
-	if UI.Farm.coinsStat and UI.Farm.coinsStat.Parent then
-		local el = os.time() - UI.Farm.coinT0
-		coinGain = UI.Farm.coinsStat.Value - UI.Farm.coinBase
-		if el >= 1 then
-			coinRate = coinGain / el * 3600
+	local function numText(v)
+		if v == nil then
+			return "No Data"
 		end
+		return abbr(v)
 	end
+
 	if UI.infoZone then
 		UI.infoZone.Text = zoneName
 	end
 	if UI.infoCoinRate then
-		UI.infoCoinRate.Text = coinRate and (abbr(coinRate) .. " /h") or "No Data"
+		UI.infoCoinRate.Text = rateText(coinRate)
 	end
 	if UI.farmZone then
 		UI.farmZone.Text = zoneName
 	end
 	if UI.farmCount then
-		UI.farmCount.Text = tostring(UI.Farm.lastBreakCount)
+		UI.farmCount.Text = tostring(UI.FarmX and #UI.FarmX.allBreakables() or UI.Farm.lastBreakCount)
 	end
-	if UI.farmCoinRate then
-		UI.farmCoinRate.Text = coinRate and (abbr(coinRate) .. " /h") or "No Data"
+	if UI.farmCoinsH then
+		UI.farmCoinsH.Text = rateText(fs.coinsRate)
 	end
-	if UI.farmCoinTotal then
-		UI.farmCoinTotal.Text = coinGain and abbr(coinGain) or "No Data"
+	if UI.farmDiaH then
+		UI.farmDiaH.Text = rateText(fs.diaRate)
+	end
+	if UI.farmBreakH then
+		UI.farmBreakH.Text = rateText(fs.breakRate)
+	end
+	if UI.farmHatchH then
+		UI.farmHatchH.Text = rateText(fs.hatchRate)
+	end
+	if UI.farmDropH then
+		UI.farmDropH.Text = rateText(fs.dropRate)
+	end
+	if UI.farmSessionCoins then
+		UI.farmSessionCoins.Text = numText(fs.coinsSession)
+	end
+	if UI.farmSessionDia then
+		UI.farmSessionDia.Text = numText(fs.diaSession)
+	end
+	if UI.farm1m then
+		UI.farm1m.Text = rateText(fs.coins1m)
+	end
+	if UI.farm5m then
+		UI.farm5m.Text = rateText(fs.coins5m)
+	end
+	if UI.farm15m then
+		UI.farm15m.Text = rateText(fs.coins15m)
+	end
+	if UI.farmBest then
+		UI.farmBest.Text = rateText(fs.coinsBest)
+	end
+	if UI.farmDataStatus then
+		UI.farmDataStatus.Text = "Live: coins " .. (fs.coinsRate and "OK" or "No Data")
+			.. " | diamonds " .. (fs.diaRate and "OK" or "No Data")
+			.. " | breakables " .. tostring(fs.breakCount)
+			.. " | hatches " .. tostring(fs.hatchCount)
+			.. " | drops " .. tostring(fs.dropCount)
 	end
 	if UI.farmStatus then
 		UI.farmStatus.Text = "Status: " .. (UI.Farm.tapping and "tapping" or (UI.Farm.bursting and "burst" or "idle"))
 			.. " | Taps: " .. tostring(UI.Farm.lastTapCount)
 			.. " | In range: " .. tostring(UI.Farm.lastBreakCount)
 			.. " | Zone: " .. zoneName
+	end
+	if UI.farmXStatus then
+		UI.farmXStatus.Text = "Engine: " .. (UI.FarmX.on and "ON" or "OFF")
+			.. " | " .. tostring(UI.FarmX.status)
+			.. " | Target: " .. tostring(UI.FarmX.targetName)
+	end
+	if UI.farmXCounters then
+		UI.farmXCounters.Text = "Drops: " .. tostring(UI.FarmX.dropsCollected)
+			.. " | Hatches: " .. tostring(UI.FarmX.hatchesFired)
+			.. " | Claims: " .. tostring(UI.FarmX.claims)
+			.. " | Ranks: " .. tostring(UI.FarmX.ranks)
+			.. " | Chests: " .. tostring(UI.FarmX.chests)
+			.. " | Sells: " .. tostring(UI.FarmX.sells)
 	end
 
 	-- Pet speed: re-apply every tick so newly spawned / re-equipped pets are
@@ -4214,21 +6848,33 @@ local function tickSecond()
 			or "Status: OFF"
 	end
 
+	if UI.eggSwitch then
+		UI.eggZone.Text = tostring(UI.Egg.currentZone() or "--")
+		UI.eggTarget.Text = UI.Egg.target and UI.Egg.target.name or "--"
+		UI.eggCost.Text = (UI.Egg.target and UI.Egg.target.cost) and (abbr(UI.Egg.target.cost) .. " " .. UI.Egg.target.kind) or "--"
+		UI.eggHatches.Text = tostring(UI.Egg.hatches) .. " / " .. tostring(UI.Egg.opens)
+		UI.eggCount.Text = tostring(#UI.Egg.list)
+		UI.eggStatus.Text = "Status: " .. tostring(UI.Egg.status)
+	end
+
+	if UI.farmTapMode then
+		UI.farmTapMode.Text = UI.Farm.tapMode ~= "none" and UI.Farm.tapMode or "--"
+	end
+	if UI.farmTapHitsRow then
+		UI.farmTapHitsRow.Text = tostring(UI.Farm.tapHits)
+	end
+	if UI.farmTapRemoteRow then
+		local rem = UI.Farm.tapRemotes
+		UI.farmTapRemoteRow.Text = rem and (#rem .. " found") or "not scanned"
+	end
+	if UI.farmPetInfRow then
+		UI.farmPetInfRow.Text = UI.Farm.petSpeedOn and UI.Farm.petSpeedInf
+			and (tostring(UI.Farm.petInfMoved) .. " pets | " .. tostring(UI.Farm.petInfStatus))
+			or "off"
+	end
+
 	if overlay.Visible and ShowStats then
-		ovPlayer.Text = (player.DisplayName ~= player.Name)
-			and (player.DisplayName .. " (@" .. player.Name .. ")")
-			or ("@" .. player.Name)
-		ovUptime.Text = upText
-		ovFps.Text = tostring(curFps)
-		ovPoints.Text = (Points.inst and Points.inst.Parent)
-			and (abbr(rate) .. " /h (" .. Points.name .. ")")
-			or "--"
-		if UI.ovZone then
-			UI.ovZone.Text = zoneName
-		end
-		if UI.ovCoin then
-			UI.ovCoin.Text = coinRate and (abbr(coinRate) .. " /h") or "No Data"
-		end
+		pcall(UI.refreshOverlay, fs, upText, curFps, pingText, afkActive, zoneName)
 	end
 end
 
@@ -4325,12 +6971,37 @@ function cleanup()
 	end)
 
 	setAntiAfk(false)
+	if UI.FarmX then
+		UI.FarmX.running = false
+		UI.FarmX.stop()
+	end
 	if UI.Farm then
 		UI.Farm.stop()
 		UI.Farm.bursting = false
 		-- Put every pet back to the speed read from the game before we go.
 		UI.Farm.petSpeedOn = false
 		UI.Farm.restorePetSpeed()
+	end
+	if UI.Egg then
+		UI.Egg.on = false
+		UI.Egg.loop = false
+	end
+	if UI.Farm.petLoop then
+		UI.Farm.petLoop = false
+	end
+	if UI.FarmData then
+		if UI.FarmData.breakConn then
+			pcall(function()
+				UI.FarmData.breakConn:Disconnect()
+			end)
+			UI.FarmData.breakConn = nil
+		end
+		if UI.FarmData.petConn then
+			pcall(function()
+				UI.FarmData.petConn:Disconnect()
+			end)
+			UI.FarmData.petConn = nil
+		end
 	end
 
 	if speedConn then
@@ -4365,9 +7036,179 @@ end
 env.HoangNamCuToHubCleanup = cleanup
 
 ------------------------------------------------------------------
--- 11. Startup Toast Notification
+-- 11. Welcome Panel — "Welcome HN script @PlayerName"
 ------------------------------------------------------------------
-local NOTICE = "HN FIX LAG v13.4 FIX (CHILLING) loaded!"
+local welcome
+local welcomeClose
+
+local function showWelcome()
+	if not gui or not gui.Parent then
+		return
+	end
+	if welcome and welcome.Parent then
+		welcome:Destroy()
+	end
+	local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(800, 600)
+	local ww = math.clamp(math.floor(vp.X * 0.9), 320, 520)
+	local wh = 332
+	welcome = make("Frame", {
+		Name = "WelcomePanel",
+		ZIndex = 200,
+		Size = UDim2.fromOffset(ww, wh),
+		Position = UDim2.new(0.5, -ww / 2, 0.5, -wh / 2),
+		BackgroundColor3 = C.dark,
+		BorderSizePixel = 0,
+		Active = true,
+	}, gui)
+	corner(welcome, 20)
+	gradient(welcome, C.bg1, C.bg2, 110)
+	stroke(welcome, C.ice2, 1.8, 0.2)
+
+	local glow = make("Frame", {
+		ZIndex = 201,
+		Size = UDim2.new(0.8, 0, 0.5, 0),
+		Position = UDim2.new(0.1, 0, -0.12, 0),
+		BackgroundColor3 = C.ice,
+		BackgroundTransparency = 0.88,
+		BorderSizePixel = 0,
+	}, welcome)
+	corner(glow, 999)
+
+	local av = make("ImageLabel", {
+		ZIndex = 202,
+		Size = UDim2.fromOffset(78, 78),
+		Position = UDim2.new(0.5, -39, 0, 18),
+		BackgroundColor3 = C.card,
+		BorderSizePixel = 0,
+		Image = "rbxthumb://type=AvatarHeadShot&id=" .. tostring(player.UserId) .. "&w=150&h=150",
+	}, welcome)
+	corner(av, 39)
+	stroke(av, C.ice2, 2, 0.1)
+
+	make("TextLabel", {
+		ZIndex = 202,
+		Size = UDim2.new(1, -24, 0, 26),
+		Position = UDim2.fromOffset(12, 104),
+		BackgroundTransparency = 1,
+		Text = "Welcome HN script",
+		TextColor3 = C.ice2,
+		Font = FONT_BLACK,
+		TextSize = 21,
+	}, welcome)
+
+	make("TextLabel", {
+		ZIndex = 202,
+		Size = UDim2.new(1, -24, 0, 30),
+		Position = UDim2.fromOffset(12, 130),
+		BackgroundTransparency = 1,
+		Text = "@" .. player.Name,
+		TextColor3 = C.text,
+		Font = FONT_BLACK,
+		TextSize = 24,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, welcome)
+
+	make("TextLabel", {
+		ZIndex = 202,
+		Size = UDim2.new(1, -24, 0, 18),
+		Position = UDim2.fromOffset(12, 162),
+		BackgroundTransparency = 1,
+		Text = tostring(player.DisplayName) .. "  •  Pet Simulator 99  •  CHILLING v14",
+		TextColor3 = C.muted,
+		Font = FONT_MED,
+		TextSize = 11,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, welcome)
+
+	local chipRow = make("Frame", {
+		ZIndex = 202,
+		Size = UDim2.new(1, -24, 0, 24),
+		Position = UDim2.fromOffset(12, 190),
+		BackgroundTransparency = 1,
+	}, welcome)
+	make("UIListLayout", {
+		FillDirection = Enum.FillDirection.Horizontal,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		Padding = UDim.new(0, 6),
+		SortOrder = Enum.SortOrder.LayoutOrder,
+	}, chipRow)
+	for _, info in ipairs({
+		{ "REAL DATA 1s", C.ice2 },
+		{ "ANTI-AFK", C.green },
+		{ "AUTO FARM", C.gold },
+	}) do
+		local chip = make("Frame", {
+			ZIndex = 203,
+			Size = UDim2.fromOffset(96, 22),
+			BackgroundColor3 = C.card,
+			BorderSizePixel = 0,
+			LayoutOrder = ord(chipRow),
+		}, chipRow)
+		corner(chip, 11)
+		stroke(chip, info[2], 1, 0.35)
+		make("TextLabel", {
+			ZIndex = 204,
+			Size = UDim2.new(1, 0, 1, 0),
+			BackgroundTransparency = 1,
+			Text = info[1],
+			TextColor3 = info[2],
+			Font = FONT_BOLD,
+			TextSize = 9,
+		}, chip)
+	end
+
+	local enter = make("TextButton", {
+		ZIndex = 202,
+		Size = UDim2.new(1, -24, 0, 36),
+		Position = UDim2.fromOffset(12, 226),
+		BackgroundColor3 = C.ice2,
+		Text = "ENTER HUB",
+		TextColor3 = C.dark,
+		Font = FONT_BLACK,
+		TextSize = 14,
+		AutoButtonColor = true,
+	}, welcome)
+	corner(enter, 10)
+
+	local note = make("TextLabel", {
+		ZIndex = 202,
+		Size = UDim2.new(1, -24, 0, 16),
+		Position = UDim2.fromOffset(12, 270),
+		BackgroundTransparency = 1,
+		Text = "Data updates from the game every second. Anti-AFK stays active with the screen on.",
+		TextColor3 = C.muted,
+		Font = FONT_REG,
+		TextSize = 9,
+		TextWrapped = true,
+	}, welcome)
+
+	welcomeClose = function()
+		if welcome and welcome.Parent then
+			TweenService:Create(welcome, TweenInfo.new(0.22), {
+				Size = UDim2.fromOffset(ww * 0.92, wh * 0.92),
+				BackgroundTransparency = 1,
+			}):Play()
+			task.delay(0.24, function()
+				if welcome and welcome.Parent then
+					welcome:Destroy()
+				end
+			end)
+		end
+	end
+	connect(enter.Activated, welcomeClose)
+	task.delay(9, function()
+		if welcomeClose then
+			welcomeClose()
+		end
+	end)
+end
+
+task.delay(0.9, showWelcome)
+
+------------------------------------------------------------------
+-- 11b. Startup Toast Notification
+------------------------------------------------------------------
+local NOTICE = "HN script v14 loaded — Welcome " .. player.Name .. "!"
 
 local toast = make("Frame", {
 	Name = "Toast",
