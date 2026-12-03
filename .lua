@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.0 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.2 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -1672,6 +1672,68 @@ local function detectClanName()
 	return ""
 end
 
+-- Models that make up the live EVENT area. The rank is only ever read from a
+-- board standing inside these models, so a board outside the event area can
+-- never be used again.
+local function findEventZones()
+	local out, seen = {}, {}
+	local function push(m)
+		if m and m.Parent and not seen[m] then
+			seen[m] = true
+			out[#out + 1] = m
+		end
+	end
+	local words = { "event", "contest", "eventzone", "eventarea", "eventworld", "eventplace", "eventisland" }
+	local function isEventName(nm)
+		local low = string.lower(tostring(nm))
+		for _, w in ipairs(words) do
+			if string.find(low, w, 1, true) then
+				return true
+			end
+		end
+		return false
+	end
+	local containers = {}
+	local things = workspace:FindFirstChild("__THINGS")
+	local world = workspace:FindFirstChild("__WORLD")
+	if things then
+		containers[#containers + 1] = things
+	end
+	if world then
+		containers[#containers + 1] = world
+	end
+	containers[#containers + 1] = workspace
+	for _, c in ipairs(containers) do
+		for _, ch in ipairs(c:GetChildren()) do
+			if (ch:IsA("Model") or ch:IsA("Folder")) and isEventName(ch.Name) then
+				if ch:IsA("Model") then
+					push(ch)
+				end
+				for _, sub in ipairs(ch:GetChildren()) do
+					if sub:IsA("Model") then
+						push(sub)
+					end
+				end
+			end
+		end
+		for _, nm in ipairs({ "Zones", "Areas", "Worlds", "Maps", "Regions", "EventZones", "Events", "Event" }) do
+			local f = c:FindFirstChild(nm)
+			if f then
+				for _, sub in ipairs(f:GetChildren()) do
+					if sub:IsA("Model") and isEventName(sub.Name) then
+						push(sub)
+					end
+				end
+			end
+		end
+	end
+	local zoneModel = UI.Farm and UI.Farm.getZoneModel and UI.Farm.getZoneModel()
+	if zoneModel and isEventName(zoneModel.Name) then
+		push(zoneModel)
+	end
+	return out
+end
+
 local function scanRanks()
 	if Rank.busy or not State.Alive then
 		return
@@ -1693,32 +1755,24 @@ local function scanRanks()
 				end
 			end
 
-			-- PS99-native, ZONE-SCOPED scan: read only the live event-zone model
-			-- the player is currently standing in (plus the player's own event
-			-- HUD). This keeps the board tied to the zone you are actually in.
-			local zoneModel = UI.Farm and UI.Farm.getZoneModel and UI.Farm.getZoneModel()
+			-- EVENT AREA ONLY. The board has to stand inside the event area the
+			-- player is in. Boards elsewhere on the map and the player's own HUD
+			-- copy are deliberately ignored.
+			local eventZones = findEventZones()
 			local scoped = false
-			if zoneModel and zoneModel.Parent then
+			local where = "no event area"
+			for _, z in ipairs(eventZones) do
+				scoped = true
+				where = "event area: " .. tostring(z.Name)
 				local n = 0
-				for _, d in ipairs(zoneModel:GetDescendants()) do
+				for _, d in ipairs(z:GetDescendants()) do
 					consider(d)
 					n = n + 1
 					if n % 400 == 0 then
 						task.wait()
 					end
 				end
-				scoped = true
 			end
-
-			-- Always include the local player's event UI (event HUD / board).
-			local pg = player:FindFirstChild("PlayerGui")
-			if pg then
-				for _, d in ipairs(pg:GetDescendants()) do
-					consider(d)
-				end
-			end
-
-			-- Fallback only when the zone model is not identifiable.
 			if not scoped then
 				local n = 0
 				for _, d in ipairs(workspace:GetDescendants()) do
@@ -1728,6 +1782,53 @@ local function scanRanks()
 						task.wait()
 					end
 				end
+				where = "nearest event board"
+			end
+
+			-- Last resort: the event board can be a ScreenGui the game puts in
+			-- PlayerGui. Only event-named ones are accepted, never clan boards.
+			if #candidates == 0 then
+				local pg = player:FindFirstChild("PlayerGui")
+				if pg then
+					for _, d in ipairs(pg:GetDescendants()) do
+						if (d:IsA("SurfaceGui") or d:IsA("BillboardGui") or d:IsA("ScreenGui"))
+							and ancestorMatches(d, EVENT_KEYS)
+							and not ancestorMatches(d, CLAN_KEYS)
+						then
+							candidates[#candidates + 1] = d
+						end
+					end
+					if #candidates > 0 then
+						where = "event HUD"
+					end
+				end
+			end
+
+			-- Distance filter: a board that is not next to the player is not in
+			-- the event area, so it is dropped.
+			local rootPos = getRoot() and getRoot().Position
+			if rootPos and #candidates > 0 then
+				local kept = {}
+				for _, b in ipairs(candidates) do
+					local bp = nil
+					pcall(function()
+						local ad = b.Adornee
+						if ad and ad:IsA("BasePart") then
+							bp = ad.Position
+							return
+						end
+						local par = b.Parent
+						if par and par:IsA("BasePart") then
+							bp = par.Position
+						elseif par and par:IsA("Model") then
+							bp = par:GetPivot().Position
+						end
+					end)
+					if not bp or (bp - rootPos).Magnitude <= 600 then
+						kept[#kept + 1] = b
+					end
+				end
+				candidates = kept
 			end
 
 			local clanName = Rank.clanName ~= "" and Rank.clanName or detectClanName()
@@ -1758,7 +1859,6 @@ local function scanRanks()
 			Rank.boards = found
 			Rank.updated = os.time()
 			Rank.zone = UI.Farm and UI.Farm.zone or "Unknown"
-			local where = scoped and ("zone: " .. tostring(zoneModel.Name)) or "workspace"
 			if found == 0 then
 				Rank.note = "No event/clan leaderboard replicated in " .. where .. "."
 			elseif not eventRank then
@@ -2695,36 +2795,38 @@ make("TextLabel", {
 	TextSize = 14,
 }, logo)
 
-make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 44, 16),
-	Position = UDim2.fromOffset(44, 9),
-	BackgroundTransparency = 1,
-	Text = "HN FIX LAG",
-	TextColor3 = C.ice2,
-	Font = FONT_BLACK,
-	TextSize = isSmallScreen and 11 or 12,
-	TextXAlignment = LEFT,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-}, sidebar)
-make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 44, 13),
-	Position = UDim2.fromOffset(44, 25),
-	BackgroundTransparency = 1,
-	Text = "CHILLING v14.0",
-	TextColor3 = C.ice,
-	Font = FONT_MED,
-	TextSize = 9,
-	TextXAlignment = LEFT,
-	TextTruncate = Enum.TextTruncate.AtEnd,
-}, sidebar)
-make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 14, 13),
-	Position = UDim2.fromOffset(8, 43),
+local brandTitle = make("TextLabel", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 50, 15),
+	Position = UDim2.fromOffset(46, 7),
 	BackgroundTransparency = 1,
 	Text = "HoangNamCuToHub",
+	TextColor3 = C.ice2,
+	Font = FONT_BLACK,
+	TextSize = isSmallScreen and 9 or 10,
+	TextScaled = true,
+	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, sidebar)
+make("UITextSizeConstraint", { MaxTextSize = isSmallScreen and 9 or 10, MinTextSize = 6 }, brandTitle)
+make("TextLabel", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
+	Position = UDim2.fromOffset(46, 23),
+	BackgroundTransparency = 1,
+	Text = "HN SCRIPT v14.1",
+	TextColor3 = C.ice,
+	Font = FONT_MED,
+	TextSize = 8,
+	TextXAlignment = LEFT,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, sidebar)
+make("TextLabel", {
+	Size = UDim2.fromOffset(SIDEBAR_W - 14, 12),
+	Position = UDim2.fromOffset(8, 44),
+	BackgroundTransparency = 1,
+	Text = "Pet Simulator 99",
 	TextColor3 = C.muted,
 	Font = FONT_MED,
-	TextSize = 9,
+	TextSize = 8,
 	TextXAlignment = LEFT,
 	TextTruncate = Enum.TextTruncate.AtEnd,
 }, sidebar)
@@ -3187,6 +3289,29 @@ local function addStepper(card, labelText, initial, step, onChange)
 	connect(plus.Activated, function()
 		apply(value + step)
 	end)
+end
+
+-- Copies text to the executor clipboard and returns a short confirmation.
+local function copyText(txt)
+	if type(setclipboard) == "function" then
+		local ok = pcall(setclipboard, txt)
+		if ok then
+			return true
+		end
+	end
+	if type(toclipboard) == "function" then
+		local ok = pcall(toclipboard, txt)
+		if ok then
+			return true
+		end
+	end
+	if type(writeclipboard) == "function" then
+		local ok = pcall(writeclipboard, txt)
+		if ok then
+			return true
+		end
+	end
+	return false
 end
 
 local function addTextBox(card, labelText, placeholder, onChange)
@@ -3961,6 +4086,10 @@ UI.Farm = {
 	multiTapOn = false,
 	multiTapCount = 4,
 	multiTapRate = 10,
+	multiTapAll = false,
+	tapForce = "auto",
+	tapRemote = nil,
+	tapRemoteNames = "",
 	multiLoop = false,
 	tapHits = 0,
 	tapMode = "none",
@@ -4233,17 +4362,36 @@ end
 -- itself spawns (Humanoid.WalkSpeed, or the Speed/WalkSpeed/BaseSpeed
 -- attribute PS99 sets on the pet, or the AlignPosition that moves it).
 -- If nothing readable exists the UI shows "No Data" and nothing is changed.
-function UI.Farm.getPetFolder()
-	local things = workspace:FindFirstChild("__THINGS")
-	if things then
-		for _, nm in ipairs({ "Pets", "Pet", "PetsFolder", "PetFolder" }) do
-			local f = things:FindFirstChild(nm)
-			if f then
-				return f
-			end
+-- Every container the game can keep pets in. PS99 builds differ, so all of
+-- them are read instead of guessing a single folder name.
+function UI.Farm.getPetFolders()
+	local out, seen = {}, {}
+	local function push(f)
+		if f and f.Parent and not seen[f] then
+			seen[f] = true
+			out[#out + 1] = f
 		end
 	end
-	return nil
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		for _, nm in ipairs({ "Pets", "Pet", "PetsFolder", "PetFolder", "EquippedPets", "PetModels", "SpawnedPets" }) do
+			push(things:FindFirstChild(nm))
+		end
+	end
+	for _, nm in ipairs({ "Pets", "Pet", "EquippedPets", "PetModels" }) do
+		push(workspace:FindFirstChild(nm))
+	end
+	local names = {}
+	for _, f in ipairs(out) do
+		names[#names + 1] = f.Name .. "(" .. tostring(#f:GetChildren()) .. ")"
+	end
+	UI.Farm.petFolderNames = table.concat(names, ", ")
+	return out
+end
+
+function UI.Farm.getPetFolder()
+	local l = UI.Farm.getPetFolders()
+	return l[1]
 end
 
 -- true = owned by us, false = owned by someone else, nil = no owner marker.
@@ -4288,10 +4436,7 @@ UI.Farm.petCacheT = UI.Farm.petCacheT or 0
 UI.Farm.petCacheSource = UI.Farm.petCacheSource or "none"
 
 function UI.Farm.collectMyPets(force)
-	local folder = UI.Farm.getPetFolder()
-	if not folder then
-		return {}, "no pet folder"
-	end
+	local folders = UI.Farm.getPetFolders()
 	local now = os.clock()
 	if not force and UI.Farm.petCacheList and now - (UI.Farm.petCacheT or 0) < 0.4 then
 		local cached = {}
@@ -4300,34 +4445,60 @@ function UI.Farm.collectMyPets(force)
 				cached[#cached + 1] = m
 			end
 		end
-		return cached, UI.Farm.petCacheSource or "cache"
+		if #cached > 0 then
+			return cached, UI.Farm.petCacheSource or "cache"
+		end
 	end
 	local origin = getRoot() and getRoot().Position
 	local cache = UI.Farm.petCache
-	local list = {}
+	local list, seen = {}, {}
 	local ownerData, heuristic = false, false
-	for _, m in ipairs(folder:GetChildren()) do
-		if m:IsA("Model") then
-			local own = UI.Farm.petOwnerIsMe(m)
-			if own == true then
-				list[#list + 1] = m
-				cache[m] = true
-				ownerData = true
-			elseif own == nil then
-				local keep = cache[m] == true
-				if not keep and origin then
-					local okP, p = pcall(function()
-						return m:GetPivot().Position
-					end)
-					keep = okP and p and (p - origin).Magnitude <= 60
+	local scanned = 0
+	local function addPet(m)
+		if not m or not m.Parent or seen[m] then
+			return
+		end
+		seen[m] = true
+		list[#list + 1] = m
+		cache[m] = true
+	end
+	local function scanFolder(f)
+		for _, m in ipairs(f:GetChildren()) do
+			if m:IsA("Model") then
+				scanned = scanned + 1
+				local own = UI.Farm.petOwnerIsMe(m)
+				if own == true then
+					addPet(m)
+					ownerData = true
+				elseif own == nil then
+					local keep = cache[m] == true
+					if not keep and origin then
+						local okP, p = pcall(function()
+							return m:GetPivot().Position
+						end)
+						keep = okP and p and (p - origin).Magnitude <= 300
+					end
+					if keep then
+						addPet(m)
+						heuristic = true
+					end
+				else
+					cache[m] = nil
 				end
-				if keep then
-					list[#list + 1] = m
-					cache[m] = true
-					heuristic = true
-				end
-			else
-				cache[m] = nil
+			end
+		end
+	end
+	for _, f in ipairs(folders) do
+		scanFolder(f)
+	end
+	-- Some builds parent the pets straight onto the character.
+	local char = player.Character
+	if char then
+		for _, m in ipairs(char:GetChildren()) do
+			if m:IsA("Model") and m ~= char and m:FindFirstChildWhichIsA("Humanoid", true) then
+				scanned = scanned + 1
+				addPet(m)
+				heuristic = true
 			end
 		end
 	end
@@ -4340,7 +4511,59 @@ function UI.Farm.collectMyPets(force)
 	UI.Farm.petCacheList = list
 	UI.Farm.petCacheT = now
 	UI.Farm.petCacheSource = src
+	UI.Farm.petScanned = scanned
 	return list, src
+end
+
+-- Moves one pet with every method the engine exposes, in order of reliability.
+function UI.Farm.movePetTo(m, pos, look)
+	if not m or not m.Parent then
+		return false
+	end
+	local ok = pcall(function()
+		if look and (look - pos).Magnitude >= 0.05 then
+			m:PivotTo(CFrame.lookAt(pos, look))
+		else
+			m:PivotTo(CFrame.new(pos))
+		end
+	end)
+	if ok then
+		return true
+	end
+	local part = m.PrimaryPart
+		or m:FindFirstChild("HumanoidRootPart")
+		or m:FindFirstChildWhichIsA("BasePart", true)
+	if part then
+		ok = pcall(function()
+			part.CFrame = look and CFrame.lookAt(pos, look) or CFrame.new(pos)
+		end)
+	end
+	return ok
+end
+
+-- Human readable pet scan report, used by the "Scan Pets" button.
+function UI.Farm.petDiag()
+	local folders = UI.Farm.getPetFolders()
+	local list, src = UI.Farm.collectMyPets(true)
+	local lines = {}
+	lines[#lines + 1] = "Pet folders: " .. (UI.Farm.petFolderNames ~= "" and UI.Farm.petFolderNames or "NONE FOUND")
+	lines[#lines + 1] = "Models scanned: " .. tostring(UI.Farm.petScanned or 0)
+	lines[#lines + 1] = "My pets detected: " .. tostring(#list)
+	lines[#lines + 1] = "Owner detection: " .. tostring(src)
+	lines[#lines + 1] = "Folders used: " .. tostring(#folders)
+	if #list > 0 then
+		local names = {}
+		for i = 1, math.min(#list, 6) do
+			names[#names + 1] = list[i].Name
+		end
+		lines[#lines + 1] = "Sample: " .. table.concat(names, ", ")
+		local m = list[1]
+		local hum = m:FindFirstChildWhichIsA("Humanoid", true)
+		lines[#lines + 1] = "Has Humanoid: " .. (hum and "yes" or "no")
+		local part = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
+		lines[#lines + 1] = "Network owner ok: " .. (UI.Farm.claimPet(m) and "yes" or "no")
+	end
+	return table.concat(lines, "\n")
 end
 
 -- Reads the real base speed of one pet from the game.
@@ -4412,7 +4635,22 @@ function UI.Farm.petInfTick()
 		target = UI.FarmX and UI.FarmX.pickTarget and UI.FarmX.pickTarget()
 	end
 	if not target or not target.Parent then
-		UI.Farm.petInfStatus = "no target"
+		-- Radius is ignored here: take the nearest live breakable anywhere, so
+		-- Inf Pet still works when the farm engine has no target in range.
+		local all = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
+		local bd, best
+		for _, inst in ipairs(all) do
+			if not UI.FarmX.isBroken(inst) then
+				local d = UI.FarmX.distTo(inst)
+				if d and (not bd or d < bd) then
+					bd, best = d, inst
+				end
+			end
+		end
+		target = best
+	end
+	if not target or not target.Parent then
+		UI.Farm.petInfStatus = "no breakable found"
 		return
 	end
 	local tp = UI.FarmX.posOf(target)
@@ -4445,19 +4683,15 @@ function UI.Farm.petInfTick()
 			end
 		end
 		local lookAt = Vector3.new(tp.X, newPos.Y, tp.Z)
-		local ok = pcall(function()
-			if (lookAt - newPos).Magnitude < 0.05 then
-				m:PivotTo(CFrame.new(newPos))
-			else
-				m:PivotTo(CFrame.lookAt(newPos, lookAt))
-			end
-		end)
+		local ok = UI.Farm.movePetTo(m, newPos, lookAt)
 		if ok then
 			moved = moved + 1
 			local hum = m:FindFirstChildWhichIsA("Humanoid", true)
 			if hum then
 				pcall(function()
 					hum.WalkSpeed = 1e6
+					hum.PlatformStand = false
+					hum:ChangeState(Enum.HumanoidStateType.Running)
 				end)
 			end
 		end
@@ -4621,7 +4855,7 @@ function UI.Farm.scanTapRemotes()
 	local n = 0
 	for _, d in ipairs(rs:GetDescendants()) do
 		n = n + 1
-		if n > 500 then
+		if n > 4000 then
 			break
 		end
 		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
@@ -4634,6 +4868,36 @@ function UI.Farm.scanTapRemotes()
 			end
 		end
 	end
+	-- __THINGS.__REMOTES holds the real gameplay remotes in PS99.
+	local things = workspace:FindFirstChild("__THINGS")
+	local rem = things and things:FindFirstChild("__REMOTES")
+	if rem then
+		for _, d in ipairs(rem:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+				local nm = string.lower(d.Name)
+				for _, k in ipairs(keys) do
+					if string.find(nm, k, 1, true) then
+						local dup = false
+						for _, e in ipairs(list) do
+							if e == d then
+								dup = true
+								break
+							end
+						end
+						if not dup then
+							list[#list + 1] = d
+						end
+						break
+					end
+				end
+			end
+		end
+	end
+	local names = {}
+	for i = 1, math.min(#list, 8) do
+		names[#names + 1] = list[i].Name
+	end
+	UI.Farm.tapRemoteNames = table.concat(names, ", ")
 	UI.Farm.tapRemotes = list
 	return list
 end
@@ -4673,18 +4937,42 @@ function UI.Farm.getTapFn(inst)
 			return nil
 		end
 		local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
-		local r = list[1]
+		local r = UI.Farm.tapRemote
+		if not (r and r.Parent) then
+			r = list[1]
+		end
 		if not r or not r.Parent then
 			return nil
 		end
 		return function()
-			return pcall(function()
-				if r:IsA("RemoteFunction") then
-					r:InvokeServer(inst, part)
-				else
-					r:FireServer(inst, part)
+			local shapes = {
+				function()
+					return { inst, part }
+				end,
+				function()
+					return { inst }
+				end,
+				function()
+					return { part }
+				end,
+				function()
+					return { inst.Name }
+				end,
+			}
+			for _, shape in ipairs(shapes) do
+				local args = shape()
+				local ok = pcall(function()
+					if r:IsA("RemoteFunction") then
+						r:InvokeServer(unpack(args))
+					else
+						r:FireServer(unpack(args))
+					end
+				end)
+				if ok then
+					return true
 				end
-			end)
+			end
+			return false
 		end
 	end
 	local function virtualFn()
@@ -4709,34 +4997,54 @@ function UI.Farm.getTapFn(inst)
 
 	local order = {}
 	local mode = UI.Farm.tapMode
+	local force = UI.Farm.tapForce or "auto"
 	local pr = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
 	local cd = inst:FindFirstChildWhichIsA("ClickDetector", true)
-	if mode == "prompt" and pr then
-		order[#order + 1] = { promptFn(pr), "prompt" }
-	end
-	if mode == "clickdetector" and cd then
-		order[#order + 1] = { clickFn(cd), "clickdetector" }
-	end
-	if mode == "remote" then
-		local f = remoteFn()
-		if f then
-			order[#order + 1] = { f, "remote" }
-		end
-	end
-	if #order == 0 then
+	local function addPrompt()
 		if pr then
 			order[#order + 1] = { promptFn(pr), "prompt" }
 		end
+	end
+	local function addClick()
 		if cd then
 			order[#order + 1] = { clickFn(cd), "clickdetector" }
 		end
+	end
+	local function addRemote()
 		local f = remoteFn()
 		if f then
 			order[#order + 1] = { f, "remote" }
 		end
+	end
+	local function addVirtual()
 		local v = virtualFn()
 		if v then
 			order[#order + 1] = { v, "virtualuser" }
+		end
+	end
+	if force == "prompt" then
+		addPrompt()
+	elseif force == "clickdetector" then
+		addClick()
+	elseif force == "remote" then
+		addRemote()
+	elseif force == "virtualuser" then
+		addVirtual()
+	else
+		if mode == "prompt" then
+			addPrompt()
+		end
+		if mode == "clickdetector" then
+			addClick()
+		end
+		if mode == "remote" then
+			addRemote()
+		end
+		if #order == 0 then
+			addPrompt()
+			addClick()
+			addRemote()
+			addVirtual()
 		end
 	end
 	for _, entry in ipairs(order) do
@@ -4775,8 +5083,8 @@ function UI.Farm.multiTap(inst, n)
 		if not inst.Parent then
 			break
 		end
-		local ok = pcall(fn)
-		if ok then
+		local ok, res = pcall(fn)
+		if ok and res ~= false then
 			hits = hits + 1
 		else
 			fn, mode = UI.Farm.getTapFn(inst)
@@ -4815,14 +5123,28 @@ function UI.Farm.ensureMultiLoop()
 			local rate = math.clamp(tonumber(UI.Farm.multiTapRate) or 10, 2, 30)
 			task.wait(1 / rate)
 			if UI.Farm.multiTapOn and State.Alive then
-				local target = UI.FarmX and UI.FarmX.curTarget
-				if not target or not target.Parent then
-					target = UI.FarmX and UI.FarmX.pickTarget and UI.FarmX.pickTarget()
-				end
-				if target and target.Parent then
-					local d = UI.FarmX and UI.FarmX.distTo and UI.FarmX.distTo(target)
-					if not d or d <= (UI.Farm.range + 60) then
-						pcall(UI.Farm.multiTap, target, UI.Farm.multiTapCount)
+				if UI.Farm.multiTapAll then
+					local list = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
+					local rng = UI.Farm.range + 60
+					local per = math.max(1, math.floor((UI.Farm.multiTapCount or 4) / 2))
+					for _, inst in ipairs(list) do
+						if inst.Parent and not UI.FarmX.isBroken(inst) then
+							local d = UI.FarmX.distTo(inst)
+							if d and d <= rng then
+								pcall(UI.Farm.multiTap, inst, per)
+							end
+						end
+					end
+				else
+					local target = UI.FarmX and UI.FarmX.curTarget
+					if not target or not target.Parent then
+						target = UI.FarmX and UI.FarmX.pickTarget and UI.FarmX.pickTarget()
+					end
+					if target and target.Parent then
+						local d = UI.FarmX and UI.FarmX.distTo and UI.FarmX.distTo(target)
+						if not d or d <= (UI.Farm.range + 60) then
+							pcall(UI.Farm.multiTap, target, UI.Farm.multiTapCount)
+						end
 					end
 				end
 			end
@@ -8488,6 +8810,18 @@ function UI.Farm.build()
 	addStepper(cMulti, "Multi Tap Rate (ticks/sec)", UI.Farm.multiTapRate, 1, function(v)
 		UI.Farm.multiTapRate = math.clamp(v, 2, 30)
 	end)
+	local MECHS = { "auto", "prompt", "clickdetector", "remote", "virtualuser" }
+	local mechIdx = 1
+	local mechBtn = addButton(cMulti, "Mechanism: AUTO (tap to change)", C.ice, C.dark)
+	connect(mechBtn.Activated, function()
+		mechIdx = (mechIdx % #MECHS) + 1
+		UI.Farm.tapForce = MECHS[mechIdx]
+		UI.Farm.tapMode = nil
+		mechBtn.Text = "Mechanism: " .. string.upper(MECHS[mechIdx]) .. " (tap to change)"
+	end)
+	addSwitch(cMulti, "Tap EVERY breakable in range", false, function(on)
+		UI.Farm.multiTapAll = on and true or false
+	end)
 	UI.farmTapMode = addInfoRow(cMulti, "Working Mechanism")
 	UI.farmTapHitsRow = addInfoRow(cMulti, "Total Tap Hits")
 	UI.farmTapRemoteRow = addInfoRow(cMulti, "Tap Remotes Found")
@@ -8514,7 +8848,64 @@ function UI.Farm.build()
 			return string.format("%d/%d hits on %s via %s | %d tap remotes in ReplicatedStorage",
 				hits, math.max(6, UI.Farm.multiTapCount), best.Name, tostring(mode), #remotes)
 		end)
+		local copied = copyText(tostring(msg))
 		UI.farmMultiStatus.Text = "Status: " .. tostring(msg)
+			.. (copied and "  [COPIED]" or "")
+		if UI.farmTapMode then
+			UI.farmTapMode.Text = UI.Farm.tapMode ~= "none" and tostring(UI.Farm.tapMode) or "--"
+		end
+	end)
+	local copyTapBtn = addButton(cMulti, "Copy Tap Report (for the developer)", C.ice, C.dark)
+	connect(copyTapBtn.Activated, function()
+		local ok, txt = pcall(function()
+			local lines = {}
+			lines[#lines + 1] = "=== HN TAP REPORT ==="
+			lines[#lines + 1] = "Mechanism forced: " .. tostring(UI.Farm.tapForce)
+			lines[#lines + 1] = "Working mechanism: " .. tostring(UI.Farm.tapMode)
+			local rem = UI.Farm.scanTapRemotes()
+			lines[#lines + 1] = "Tap remotes found: " .. tostring(#rem)
+			for i = 1, math.min(#rem, 25) do
+				lines[#lines + 1] = "  " .. i .. ". " .. rem[i]:GetFullName()
+			end
+			local list = UI.FarmX.allBreakables()
+			lines[#lines + 1] = "Breakables in map: " .. tostring(#list)
+			local best, bd
+			for _, inst in ipairs(list) do
+				local d = UI.FarmX.distTo(inst)
+				if d and (not bd or d < bd) then
+					bd, best = d, inst
+				end
+			end
+			if best then
+				lines[#lines + 1] = "Nearest: " .. best:GetFullName()
+				lines[#lines + 1] = "  class: " .. best.ClassName
+				lines[#lines + 1] = "  distance: " .. string.format("%.0f", bd or 0)
+				lines[#lines + 1] = "  ProximityPrompt: " .. tostring(best:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil)
+				lines[#lines + 1] = "  ClickDetector: " .. tostring(best:FindFirstChildWhichIsA("ClickDetector", true) ~= nil)
+				local hits, mode = UI.Farm.multiTap(best, 6)
+				lines[#lines + 1] = "  test taps: " .. tostring(hits) .. "/6 via " .. tostring(mode)
+				local attrs = {}
+				for k, v in pairs(best:GetAttributes()) do
+					attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+				end
+				lines[#lines + 1] = "  attributes: " .. table.concat(attrs, ", ")
+			else
+				lines[#lines + 1] = "Nearest: none"
+			end
+			local pdiag = UI.Farm.petDiag()
+			lines[#lines + 1] = ""
+			lines[#lines + 1] = "=== HN PET REPORT ==="
+			lines[#lines + 1] = pdiag
+			return table.concat(lines, "\n")
+		end)
+		if not ok then
+			UI.farmMultiStatus.Text = "Report failed: " .. tostring(txt)
+			return
+		end
+		local copied = copyText(txt)
+		UI.farmMultiStatus.Text = copied
+			and "Report copied to clipboard. Paste it into the chat."
+			or "Clipboard unavailable. Screenshot the Farm tab instead."
 	end)
 	addText(cMulti, "Tries every mechanism the game exposes, in order: ProximityPrompt, ClickDetector, tap/hit RemoteEvent in ReplicatedStorage, real VirtualUser click. The row 'Working Mechanism' shows which one the game actually accepted.", C.muted)
 
@@ -8637,6 +9028,14 @@ function UI.Farm.build()
 			if UI.farmPetSwitch then
 				UI.farmPetSwitch.set(true, true)
 			end
+			-- Inf Pet needs a breakable to warp to, so the farm engine is
+			-- started automatically the first time it is switched on.
+			if not UI.FarmX.on then
+				UI.FarmX.start()
+				if UI.farmXSwitch then
+					UI.farmXSwitch.set(true, true)
+				end
+			end
 		else
 			UI.Farm.petInfWarp = false
 		end
@@ -8645,6 +9044,19 @@ function UI.Farm.build()
 		UI.Farm.petWarpRadius = math.clamp(v, 2, 30)
 	end)
 	UI.farmPetInfRow = addInfoRow(cPet, "Inf Engine")
+	local petScanBtn = addButton(cPet, "Scan My Pets (Diagnostics)", C.ice, C.dark)
+	UI.farmPetDiag = addText(cPet, "Press Scan My Pets to see exactly what the game exposes.", C.muted)
+	connect(petScanBtn.Activated, function()
+		local ok, txt = pcall(UI.Farm.petDiag)
+		if not ok then
+			UI.farmPetDiag.Text = "Scan failed: " .. tostring(txt)
+			return
+		end
+		local copied = copyText(txt)
+		UI.farmPetDiag.Text = txt
+			.. "\n\n"
+			.. (copied and ">> COPIED to clipboard. Paste it into the chat." or ">> Clipboard not available: screenshot this text instead.")
+	end)
 	addStepper(cPet, "Speed Multiplier", UI.Farm.petSpeedMult, 1, function(v)
 		UI.Farm.petSpeedMult = math.clamp(v, 1, 1000)
 		if UI.Farm.petSpeedOn then
@@ -9067,7 +9479,12 @@ local function tickSecond()
 	end
 	if UI.farmTapRemoteRow then
 		local rem = UI.Farm.tapRemotes
-		UI.farmTapRemoteRow.Text = rem and (#rem .. " found") or "not scanned"
+		if rem then
+			UI.farmTapRemoteRow.Text = #rem .. " found"
+				.. (UI.Farm.tapRemoteNames ~= "" and (" | " .. UI.Farm.tapRemoteNames) or "")
+		else
+			UI.farmTapRemoteRow.Text = "not scanned"
+		end
 	end
 	if UI.farmPetInfRow then
 		UI.farmPetInfRow.Text = UI.Farm.petSpeedOn and UI.Farm.petSpeedInf
@@ -9327,7 +9744,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  CHILLING v14",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.2",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
@@ -9462,7 +9879,7 @@ end)
 
 pcall(function()
 	StarterGui:SetCore("SendNotification", {
-		Title = "HN FIX LAG",
+		Title = "HoangNamCuToHub",
 		Text = NOTICE,
 		Duration = 4,
 	})
