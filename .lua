@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.8 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.9 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.8",
+	Text = "HN SCRIPT v14.9",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -7127,6 +7127,203 @@ function UI.FarmX.stop()
 	end
 end
 
+-- =====================================================================
+-- UPDATE DUMP - one click, everything needed to rebuild auto farm after a
+-- game update. Prints a SELF-CHECK so we can see exactly what the update
+-- renamed / moved / removed instead of guessing.
+-- =====================================================================
+function UI.Farm.updateDump()
+	local out = {}
+	local function add(l)
+		out[#out + 1] = l
+	end
+	local function kids(f, max)
+		local t = {}
+		local n = 0
+		for _, c in ipairs(f:GetChildren()) do
+			n = n + 1
+			if n <= (max or 40) then
+				t[#t + 1] = c.ClassName .. ":" .. c.Name
+			end
+		end
+		if n > (max or 40) then
+			t[#t + 1] = "..." .. (n - (max or 40)) .. " more"
+		end
+		return table.concat(t, " | "), n
+	end
+
+	add("=== HN UPDATE DUMP v14.9 ===")
+	add("Date: " .. os.date("%Y-%m-%d %H:%M:%S"))
+	add("Game: " .. tostring(game.Name) .. " | PlaceId: " .. tostring(game.PlaceId) .. " | JobId: " .. tostring(game.JobId))
+	add("Player: " .. player.Name .. " (" .. tostring(player.UserId) .. ")")
+	add("")
+
+	-- 1) workspace
+	add("--- 1. workspace children ---")
+	local ws, wsN = kids(workspace, 60)
+	add("  (" .. wsN .. ") " .. ws)
+	add("")
+
+	-- 2) __THINGS
+	local things = workspace:FindFirstChild("__THINGS")
+	add("--- 2. __THINGS ---")
+	if things then
+		for _, ch in ipairs(things:GetChildren()) do
+			add("  " .. ch.ClassName .. " : " .. ch.Name .. "  (" .. tostring(#ch:GetChildren()) .. " kids)")
+		end
+	else
+		add("  __THINGS NOT FOUND  <-- the update moved it")
+	end
+	add("")
+
+	-- 3) breakables
+	add("--- 3. BREAKABLES ---")
+	local bf = UI.Farm.getBreakableFolders()
+	add("  folders found: " .. tostring(#bf))
+	for _, f in ipairs(bf) do
+		add("  * " .. f:GetFullName() .. "  (" .. tostring(#f:GetChildren()) .. ")")
+	end
+	local sampleF = bf[1]
+	if sampleF then
+		local n = 0
+		for _, ch in ipairs(sampleF:GetChildren()) do
+			n = n + 1
+			if n <= 3 then
+				local attrs = {}
+				pcall(function()
+					for k, v in pairs(ch:GetAttributes()) do
+						attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+					end
+				end)
+				add("  sample[" .. n .. "] " .. ch.ClassName .. " : " .. ch.Name)
+				add("     attrs: " .. table.concat(attrs, ", "))
+				local k2, k2n = kids(ch, 15)
+				add("     kids(" .. k2n .. "): " .. k2)
+				add("     prompt=" .. tostring(ch:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil)
+					.. " click=" .. tostring(ch:FindFirstChildWhichIsA("ClickDetector", true) ~= nil))
+			end
+		end
+	end
+	add("")
+
+	-- 4) pets
+	add("--- 4. PETS ---")
+	local pf = UI.Farm.getPetFolders()
+	add("  folders found: " .. tostring(#pf) .. "  (" .. tostring(UI.Farm.petFolderNames) .. ")")
+	for _, f in ipairs(pf) do
+		add("  * " .. f:GetFullName() .. "  (" .. tostring(#f:GetChildren()) .. ")")
+	end
+	local plist = UI.Farm.collectMyPets(true)
+	add("  my pets detected: " .. tostring(#plist))
+	if plist[1] then
+		local m = plist[1]
+		add("  sample: " .. m:GetFullName())
+		local attrs = {}
+		pcall(function()
+			for k, v in pairs(m:GetAttributes()) do
+				attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
+			end
+		end)
+		add("  sample attrs: " .. (table.concat(attrs, ", ") ~= "" and table.concat(attrs, ", ") or "NONE"))
+		local k3, k3n = kids(m, 15)
+		add("  sample kids(" .. k3n .. "): " .. k3)
+	end
+	add("")
+
+	-- 5) zones
+	add("--- 5. ZONES / AREAS ---")
+	local zoneNames = {}
+	local seenZ = {}
+	for _, nm in ipairs({ "Zones", "Areas", "Worlds", "Maps", "Regions", "EventZones", "Events" }) do
+		local holder = (things and things:FindFirstChild(nm)) or workspace:FindFirstChild(nm)
+		if holder then
+			local t = {}
+			local n = 0
+			for _, c in ipairs(holder:GetChildren()) do
+				n = n + 1
+				if n <= 40 then t[#t + 1] = c.Name end
+			end
+			add("  " .. nm .. " (" .. n .. "): " .. table.concat(t, ", "))
+			seenZ[nm] = true
+		end
+	end
+	if next(seenZ) == nil then
+		add("  no zone container found by name")
+	end
+	add("")
+
+	-- 6) leaderstats
+	add("--- 6. LEADERSTATS ---")
+	local ls = player:FindFirstChild("leaderstats")
+	if ls then
+		for _, v in ipairs(ls:GetChildren()) do
+			add("  " .. v.ClassName .. " : " .. v.Name .. " = " .. tostring(v.Value))
+		end
+	else
+		add("  leaderstats NOT FOUND")
+	end
+	add("")
+
+	-- 7) remotes
+	add("--- 7. REMOTES (names only) ---")
+	local remNames = {}
+	local seenR = {}
+	local function addRem(d)
+		if seenR[d] then return end
+		seenR[d] = true
+		remNames[#remNames + 1] = d.Name
+	end
+	local rs = game:GetService("ReplicatedStorage")
+	for _, d in ipairs(rs:GetDescendants()) do
+		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+			addRem(d)
+		end
+	end
+	if things then
+		for _, d in ipairs(things:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") or d:IsA("UnreliableRemoteEvent") then
+				addRem(d)
+			end
+		end
+	end
+	table.sort(remNames)
+	add("  total: " .. tostring(#remNames))
+	add("  " .. table.concat(remNames, ", "))
+	add("")
+
+	-- 8) SELF CHECK
+	add("--- 8. SELF CHECK (what the update changed) ---")
+	local function check(label, ok, detail)
+		add("  [" .. (ok and "OK  " or "MISS") .. "] " .. label .. (detail and ("  -> " .. detail) or ""))
+	end
+	check("__THINGS exists", things ~= nil, things and things:GetFullName() or "missing")
+	check("Breakable folder(s)", #bf > 0, #bf .. " folder(s)")
+	check("Breakables present", sampleF ~= nil and #sampleF:GetChildren() > 0,
+		(sampleF and #sampleF:GetChildren() or 0) .. " objects")
+	check("BreakableID attribute", sampleF ~= nil and sampleF:GetChildren()[1] ~= nil
+		and sampleF:GetChildren()[1]:GetAttribute("BreakableID") ~= nil,
+		sampleF and sampleF:GetChildren()[1] and tostring(sampleF:GetChildren()[1]:GetAttribute("BreakableID")) or "-")
+	check("AreaID attribute", sampleF ~= nil and sampleF:GetChildren()[1] ~= nil
+		and sampleF:GetChildren()[1]:GetAttribute("AreaID") ~= nil,
+		sampleF and sampleF:GetChildren()[1] and tostring(sampleF:GetChildren()[1]:GetAttribute("AreaID")) or "-")
+	check("Pet folder(s)", #pf > 0, #pf .. " folder(s)")
+	check("Pets detected", #plist > 0, #plist .. " pet(s)")
+	check("leaderstats", ls ~= nil, ls and tostring(#ls:GetChildren()) .. " stats" or "missing")
+	check("Remotes", #remNames > 0, #remNames .. " remote(s)")
+	check("Farm engine target", UI.FarmX ~= nil and UI.FarmX.curTarget ~= nil,
+		UI.FarmX and UI.FarmX.curTarget and UI.Farm.labelOf(UI.FarmX.curTarget) or "no target")
+	add("")
+	add("--- 9. LIVE STATUS ---")
+	add("  kills: " .. tostring(UI.Farm.kills or 0))
+	add("  inf pet: mode=" .. tostring(UI.Farm.petInfMode) .. " status=" .. tostring(UI.Farm.petInfStatus))
+	add("  farm: on=" .. tostring(UI.FarmX and UI.FarmX.on) .. " mode=" .. tostring(UI.FarmX and UI.FarmX.mode)
+		.. " status=" .. tostring(UI.FarmX and UI.FarmX.status))
+	add("  zone: " .. tostring(UI.Farm.zone))
+	add("=== END ===")
+
+	return table.concat(out, "\n")
+end
+
 function UI.FarmX.dumpStructure()
 	local out = {}
 	local function add(line)
@@ -9464,6 +9661,19 @@ function UI.Farm.build()
 	------------------------------------------------------------------
 	local cDiag = newCard(page, "SYSTEM DIAGNOSTICS (100% CHECK)")
 	local diagBtn = addButton(cDiag, "Run Full Diagnostics", C.ice2, C.dark)
+	local upBtn = addButton(cDiag, "UPDATE DUMP - one click (copy all)", C.green, C.dark)
+	connect(upBtn.Activated, function()
+		local ok, txt = pcall(UI.Farm.updateDump)
+		if not ok then
+			UI.farmDiag.Text = "Update dump failed: " .. tostring(txt)
+			return
+		end
+		local copied = copyText(txt)
+		UI.farmDiag.Text = txt .. "\n\n"
+			.. (copied and (">> COPIED (" .. tostring(#txt) .. " chars). Paste it into the chat.")
+				or ">> Clipboard unavailable: screenshot this.")
+	end)
+	addText(cDiag, "After a game update, press UPDATE DUMP once and paste the text. It lists folders, attributes, pets, zones, leaderstats and remotes plus a SELF CHECK that shows exactly what the update renamed or moved.", C.muted)
 	local dumpBtn2 = addButton(cDiag, "Dump Game Structure (copy)", C.ice, C.dark)
 	UI.farmDiag = addText(cDiag, "Press Run Full Diagnostics to verify every data source.", C.muted)
 	connect(diagBtn.Activated, function()
@@ -10152,7 +10362,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.8",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.9",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
