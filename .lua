@@ -3237,6 +3237,42 @@ do
 		end
 	end)
 	UI.afkStatus = addText(cAfk, "Anti AFK: OFF", C.muted)
+
+	-- Quick toggle for the zone lock. UI.FarmX is created later in the file, so
+	-- every read here is lazy: at build time we fall back to the real default
+	-- (zoneLock = true) and tickSecond() refreshes the label every second.
+	local cZone = newCard(pMain, "Farm Zone Quick Toggle")
+	local zoneBtn = addButton(cZone, "Farm Only MY Zone: ON", C.ice2, C.dark, 30)
+	local function refreshZoneBtn()
+		local fx = UI.FarmX
+		local on
+		if fx then
+			on = fx.zoneLock and true or false
+		else
+			on = true
+		end
+		zoneBtn.Text = "Farm Only MY Zone: " .. (on and "ON" or "OFF")
+		zoneBtn.BackgroundColor3 = on and C.ice2 or C.track
+		zoneBtn.TextColor3 = on and C.dark or C.text
+	end
+	connect(zoneBtn.Activated, function()
+		local fx = UI.FarmX
+		if not fx then
+			zoneBtn.Text = "Farm engine still loading..."
+			return
+		end
+		fx.zoneLock = not fx.zoneLock
+		fx.curTarget = nil
+		fx.status = fx.zoneLock
+			and "Zone lock ON - farming only my zone"
+			or "Zone lock OFF - farming any zone"
+		refreshZoneBtn()
+	end)
+	UI.mainZoneBtn = zoneBtn
+	UI.refreshMainZone = refreshZoneBtn
+	UI.mainZoneInfo = addInfoRow(cZone, "My Zone")
+	addText(cZone, "ON = only break things inside the AreaID you are standing in. OFF = farm anything in radius. Full controls are in the Farm tab.", C.muted)
+	refreshZoneBtn()
 end
 
 ------------------------------------------------------------------
@@ -6039,6 +6075,15 @@ function UI.FarmX.update()
 	if not UI.FarmX.on or not State.Alive then
 		return
 	end
+	-- The Squishy engine also drives the character (it walks to the shop, the
+	-- pads and CustomerStop). Two controllers fighting over the same Humanoid
+	-- makes the player jitter between a breakable and the shop, so FarmX yields
+	-- while Squishy is running and takes over again the moment it stops.
+	local sq = UI.Squishy
+	if sq and sq.on and sq.pauseFarm then
+		UI.FarmX.status = "paused - Squishy event running"
+		return
+	end
 	local now = os.clock()
 	local hum = getHum()
 	if hum and not State.Speed and UI.FarmX.origSpeed then
@@ -6863,6 +6908,8 @@ local SQ = UI.Squishy
 SQ.on = false
 SQ.status = "OFF"
 SQ.teleport = true
+SQ.shopLevel = 1   -- DUMP v2: real pads are Level1..Level5, step on the next one
+SQ.pauseFarm = true -- FarmX yields the Humanoid while Squishy runs
 SQ.radius = 450
 SQ.actDelay = 0.45
 SQ.stockTime = 9
@@ -6934,17 +6981,119 @@ function SQ.isLevelPad(inst)
 	if not (inst:IsA("Model") or inst:IsA("BasePart")) then
 		return false
 	end
+	local nm = string.lower(inst.Name)
+	if string.find(nm, "levelbutton", 1, true) then
+		return false
+	end
+	local ok, lv = pcall(function()
+		return inst:GetAttribute("Level")
+	end)
+	local numeric = ok and type(lv) == "number"
+	if not numeric and not string.match(nm, "^level%d+$") then
+		return false
+	end
+	-- DUMP v2: Model "Level5" | parent=Level5 - every pad nests a clone of
+	-- itself. Only the outer pad is a real pad, so reject nested duplicates.
+	local par = inst.Parent
+	local guard = 0
+	while par and guard < 8 do
+		guard = guard + 1
+		if SQ.isLevelPadShallow(par) then
+			return false
+		end
+		par = par.Parent
+	end
+	return true
+end
+
+-- Same test without the ancestor walk (used by isLevelPad to avoid recursion).
+function SQ.isLevelPadShallow(inst)
+	if not inst then
+		return false
+	end
+	local okGui, isGui = pcall(function()
+		return inst:IsA("GuiObject")
+	end)
+	if okGui and isGui then
+		return false
+	end
+	local okM, isM = pcall(function()
+		return inst:IsA("Model") or inst:IsA("BasePart")
+	end)
+	if not okM or not isM then
+		return false
+	end
 	local ok, lv = pcall(function()
 		return inst:GetAttribute("Level")
 	end)
 	if ok and type(lv) == "number" then
 		return true
 	end
-	local nm = string.lower(inst.Name)
-	if string.find(nm, "levelbutton", 1, true) then
-		return false
+	return string.match(string.lower(inst.Name), "^level%d+$") ~= nil
+end
+
+-- Unique level pads, one per Level, preferring the copy that sits under
+-- "Sections" (the real shop floor from the dump). Returns
+-- { {level=N, inst=..., pos=Vector3}, ... } sorted by level.
+function SQ.levelPads(force)
+	if not force and SQ.padCache and os.clock() - (SQ.padCacheT or 0) < 4 then
+		return SQ.padCache
 	end
-	return string.match(nm, "^level%d+$") ~= nil
+	SQ.scan()
+	local byLevel = {}
+	local order = {}
+	for _, inst in ipairs(SQ.list("level")) do
+		if SQ.isLevelPad(inst) then
+			local lv = tonumber(SQ.attr(inst, "Level"))
+			if not lv then
+				lv = tonumber(string.match(string.lower(inst.Name), "^level(%d+)$") or "")
+			end
+			local p = UI.FarmX.posOf(inst)
+			if lv and p then
+				local underSections = false
+				pcall(function()
+					local par = inst.Parent
+					if par and string.lower(par.Name) == "sections" then
+						underSections = true
+					end
+				end)
+				local cur = byLevel[lv]
+				if not cur then
+					byLevel[lv] = { level = lv, inst = inst, pos = p, sections = underSections }
+					order[#order + 1] = lv
+				elseif underSections and not cur.sections then
+					byLevel[lv] = { level = lv, inst = inst, pos = p, sections = true }
+				end
+			end
+		end
+	end
+	table.sort(order)
+	local out = {}
+	for _, lv in ipairs(order) do
+		out[#out + 1] = byLevel[lv]
+	end
+	SQ.padCache = out
+	SQ.padCacheT = os.clock()
+	return out
+end
+
+-- The shop floor centre, straight from the dump: CustomerStop sits at
+-- 16025,2000,-15580 and the pads at 16101,2003..2034,-15580.
+function SQ.shopCenter()
+	local stop = SQ.list("collector")
+	for _, inst in ipairs(stop) do
+		if string.find(string.lower(inst.Name), "customerstop", 1, true) then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				return p
+			end
+		end
+	end
+	local pads = SQ.levelPads()
+	if pads[1] then
+		return pads[1].pos
+	end
+	return nil
 end
 
 -- Press a GUI button the way the game does: Activate(), then a click signal.
@@ -7104,10 +7253,15 @@ function SQ.scan(force)
 			dispLow = string.lower(disp)
 		end
 		-- BalloonGifts are a different event; never treat them as Squishy gifts.
+		-- DUMP v2 shows the folder itself carries no BalloonId attribute, so the
+		-- name check is what actually keeps it out of the gift group.
 		local okBal, bal = pcall(function()
 			return inst:GetAttribute("BalloonId")
 		end)
 		if okBal and bal ~= nil then
+			return
+		end
+		if string.find(low, "balloongift", 1, true) then
 			return
 		end
 		local okPid, pid = pcall(function()
@@ -7211,13 +7365,26 @@ function SQ.slotInfo(inst)
 	if info.visible == nil then
 		info.visible = true
 	end
-	-- A slot is locked when it has a Locked child/sibling that is visible.
+	-- A slot is locked when it has a VISIBLE Locked child/sibling. The dump
+	-- shows ImageLabel "Locked" inside every ItemSlot, but an unlocked slot can
+	-- keep the label around with Visible=false, so visibility decides.
+	local function labelShowsLock(x)
+		local okV, v = pcall(function()
+			return x.Visible
+		end)
+		if okV and v == false then
+			return false
+		end
+		return true
+	end
 	pcall(function()
 		for _, d in ipairs(inst:GetDescendants()) do
 			local dn = string.lower(d.Name)
 			if string.find(dn, "locked", 1, true) or string.find(dn, "unlock", 1, true) then
-				info.locked = true
-				break
+				if labelShowsLock(d) then
+					info.locked = true
+					break
+				end
 			end
 		end
 	end)
@@ -7227,7 +7394,7 @@ function SQ.slotInfo(inst)
 			if par then
 				for _, s in ipairs(par:GetChildren()) do
 					local sn = string.lower(s.Name)
-					if string.find(sn, "locked", 1, true) then
+					if string.find(sn, "locked", 1, true) and labelShowsLock(s) then
 						info.locked = true
 						break
 					end
@@ -7412,7 +7579,25 @@ function SQ.doTrade(now)
 	if not SQ.toggles.trade then
 		return false
 	end
-	local c, d = SQ.nearest("collector")
+	-- DUMP v2: the real trade anchor is Part "CustomerStop" (attr Faces=Booth)
+	-- at 16025,2000,-15580. CUSTOMER_PATH is just the walk path and the
+	-- "Celebrity" match is a GUI label, so prefer CustomerStop when it exists.
+	local c, d
+	for _, inst in ipairs(SQ.list("collector")) do
+		if string.find(string.lower(inst.Name), "customerstop", 1, true) then
+			local p = UI.FarmX.posOf(inst)
+			local root = getRoot()
+			if p and root then
+				local dd = (p - root.Position).Magnitude
+				if not d or dd < d then
+					c, d = inst, dd
+				end
+			end
+		end
+	end
+	if not c then
+		c, d = SQ.nearest("collector")
+	end
 	if not c then
 		return false
 	end
@@ -7550,18 +7735,45 @@ function SQ.doLevel(now)
 	if not SQ.toggles.level then
 		return false
 	end
-	-- Prefer a real Level pad (Model Level<N> with numeric Level attribute).
+	-- DUMP v2 gives us the real ladder: Level1..Level5, one unique pad each.
+	-- You step on the pad for the NEXT level, so target shopLevel + 1.
+	local pads = SQ.levelPads()
 	local pad, d
 	local root0 = getRoot()
-	for _, inst in ipairs(SQ.list("level")) do
-		if SQ.isLevelPad(inst) then
-			local p = UI.FarmX.posOf(inst)
-			if p and root0 then
-				local dd = (p - root0.Position).Magnitude
-				if not d or dd < d then
-					pad, d = inst, dd
+	local want = (SQ.shopLevel or 1) + 1
+	local chosen
+	for _, rec in ipairs(pads) do
+		if rec.level == want then
+			chosen = rec
+			break
+		end
+	end
+	if not chosen then
+		-- Next level pad is missing (max level reached): use the nearest pad
+		-- above the current level, else the nearest pad at all.
+		local bestD
+		for _, rec in ipairs(pads) do
+			if rec.level > (SQ.shopLevel or 1) and root0 then
+				local dd = (rec.pos - root0.Position).Magnitude
+				if not bestD or dd < bestD then
+					chosen, bestD = rec, dd
 				end
 			end
+		end
+	end
+	if not chosen and root0 then
+		local bestD
+		for _, rec in ipairs(pads) do
+			local dd = (rec.pos - root0.Position).Magnitude
+			if not bestD or dd < bestD then
+				chosen, bestD = rec, dd
+			end
+		end
+	end
+	if chosen then
+		pad = chosen.inst
+		if root0 then
+			d = (chosen.pos - root0.Position).Magnitude
 		end
 	end
 	if not pad then
@@ -7580,23 +7792,10 @@ function SQ.doLevel(now)
 		end
 		return false
 	end
-	-- Prefer something that really is a pad over a booth shell.
-	local bestPad
-	for _, inst in ipairs(SQ.list("level")) do
-		local nm = string.lower(inst.Name)
-		if string.find(nm, "pad", 1, true) then
-			bestPad = inst
-			break
-		end
-	end
-	if bestPad then
-		pad = bestPad
-		local p = UI.FarmX.posOf(pad)
-		local root = getRoot()
-		if p and root then
-			d = (p - root.Position).Magnitude
-		end
-	end
+	-- NOTE: an older build re-picked any instance with "pad" in its name here.
+	-- The real dump names the pads Level1..Level5, so that search matched a
+	-- positionless child Part, posOf() fell back to (0,0,0) and the bot walked
+	-- to the world origin forever. The pad chosen above is authoritative.
 	if d and d > 8 then
 		if now - SQ.lastMove > 0.5 then
 			SQ.lastMove = now
@@ -7609,6 +7808,14 @@ function SQ.doLevel(now)
 		SQ.lastAct = now
 		SQ.standOn(pad, "level pad " .. pad.Name)
 		SQ.stats.levels = SQ.stats.levels + 1
+		-- The pad we just stepped on is the level the shop is now at.
+		local lv = tonumber(SQ.attr(pad, "Level"))
+		if not lv then
+			lv = tonumber(string.match(string.lower(pad.Name), "^level(%d+)$") or "")
+		end
+		if lv and lv > (SQ.shopLevel or 1) then
+			SQ.shopLevel = lv
+		end
 	end
 	return true
 end
@@ -7930,11 +8137,18 @@ function SQ.build()
 	addSwitch(cSq, "Auto Stock Booth (stand on Stock Pad)", true, function(on)
 		SQ.toggles.stock = on and true or false
 	end)
+	addSwitch(cSq, "Pause Farm While Squishy Runs", true, function(on)
+		SQ.pauseFarm = on and true or false
+	end)
 	addSwitch(cSq, "Teleport (off = walk)", true, function(on)
 		SQ.teleport = on and true or false
 	end)
 	addStepper(cSq, "Scan Radius (studs)", SQ.radius, 25, function(v)
 		SQ.radius = math.clamp(v, 50, 3000)
+	end)
+	addStepper(cSq, "My Shop Level (1-5)", SQ.shopLevel, 1, function(v)
+		SQ.shopLevel = math.clamp(v, 1, 5)
+		SQ.padCache = nil
 	end)
 	addStepper(cSq, "Stock Phase (sec)", SQ.stockTime, 1, function(v)
 		SQ.stockTime = math.clamp(v, 2, 120)
@@ -7963,6 +8177,18 @@ function SQ.build()
 			SQ.standOn(pad, "Stock Pad")
 		elseif UI.sqStatus then
 			UI.sqStatus.Text = "No Stock Pad found - press Scan Squishy Objects Now"
+		end
+	end)
+	local bShop = addButton(cSq, "Go To Squishy Shop (CustomerStop)", C.ice, C.dark)
+	connect(bShop.Activated, function()
+		local c = SQ.shopCenter()
+		if c then
+			SQ.goTo(c)
+			if UI.sqStatus then
+				UI.sqStatus.Text = string.format("Went to shop at %.0f,%.0f,%.0f", c.X, c.Y, c.Z)
+			end
+		elseif UI.sqStatus then
+			UI.sqStatus.Text = "Shop not found - press Scan Squishy Objects Now"
 		end
 	end)
 	local bComb = addButton(cSq, "Go To Combine Boxes Pad", C.ice, C.dark)
@@ -8656,6 +8882,18 @@ local function tickSecond()
 	end
 	if UI.infoCoinRate then
 		UI.infoCoinRate.Text = rateText(coinRate)
+	end
+	if UI.refreshMainZone then
+		pcall(UI.refreshMainZone)
+	end
+	if UI.mainZoneInfo then
+		local fx = UI.FarmX
+		local z = fx and fx.currentZone
+		if z and z ~= "--" then
+			UI.mainZoneInfo.Text = tostring(z) .. (fx.zoneLock and "  (locked)" or "  (any zone)")
+		else
+			UI.mainZoneInfo.Text = "detecting..."
+		end
 	end
 	if UI.farmZone then
 		local mine = UI.FarmX and UI.FarmX.currentZone
