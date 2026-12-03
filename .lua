@@ -1889,12 +1889,26 @@ local FONT_REG = Enum.Font.Gotham
 local LEFT = Enum.TextXAlignment.Left
 local RIGHT = Enum.TextXAlignment.Right
 
+-- Property assignment is done one-by-one inside pcall so that a single
+-- unsupported property (different Roblox client versions) can never abort the
+-- whole GUI build. Bad props are collected in HN_BAD_PROPS for diagnostics.
+HN_BAD_PROPS = {}
 local function make(class, props, parent)
 	local inst = Instance.new(class)
 	for k, v in pairs(props) do
-		inst[k] = v
+		local ok, err = pcall(function()
+			inst[k] = v
+		end)
+		if not ok then
+			HN_BAD_PROPS[#HN_BAD_PROPS + 1] = class .. "." .. tostring(k) .. " = " .. tostring(v) .. "  (" .. tostring(err) .. ")"
+		end
 	end
-	inst.Parent = parent
+	local okP = pcall(function()
+		inst.Parent = parent
+	end)
+	if not okP then
+		HN_BAD_PROPS[#HN_BAD_PROPS + 1] = class .. " could not be parented to " .. tostring(parent and parent.Name)
+	end
 	return inst
 end
 
@@ -2462,7 +2476,7 @@ local ovFooter = regMuted(make("TextLabel", {
 	TextColor3 = C.muted,
 	Font = FONT_REG,
 	TextSize = 10,
-	TextXAlignment = Enum.TextAlignment.Center,
+	TextXAlignment = Enum.TextXAlignment.Center,
 	LayoutOrder = 3,
 }, ovShell))
 
