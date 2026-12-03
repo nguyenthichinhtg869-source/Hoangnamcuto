@@ -380,6 +380,7 @@ local afkActive = false
 local afkConn
 local afkInputConn
 local afkHeartbeatConn
+local afkWatchdogOn = false
 local afkLastPulse = 0
 local afkPulseCount = 0
 local afkLastReason = "Ready"
@@ -393,18 +394,36 @@ local function pulseAntiAfk(reason)
 	afkLastPulse = os.time()
 	afkLastReason = reason or "Keepalive"
 
-	local cam = workspace.CurrentCamera
-	local camCf = (cam and cam.CFrame) or CFrame.new()
-
+	-- 1) VirtualUser is the engine's own input simulator. The click must use a
+	-- Vector2 only: passing a CFrame as a second argument makes the call fail
+	-- silently inside pcall, which is why the old build could still idle out.
 	pcall(function()
 		VirtualUser:CaptureController()
-		VirtualUser:ClickButton2(Vector2.new(0, 0), camCf)
+		VirtualUser:ClickButton1(Vector2.new(2, 2))
+	end)
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new(2, 2))
 	end)
 
-	-- Anti-AFK is intentionally SELF-CONTAINED and independent from the Screen
-	-- Saver. It never touches the camera or 3D-rendering state, so toggling the
-	-- white/black screen can never break it. VirtualUser is a legitimate client
-	-- service and the simulated click is counted by the engine as real input.
+	-- 2) A tiny real movement request. Roblox resets its idle timer on
+	-- character movement even when 3D rendering is disabled, so this keeps the
+	-- 20-minute kick away while the white/black screen is on.
+	pcall(function()
+		local farmDriving = UI.FarmX and UI.FarmX.on
+		local hum, root = getHum(), getRoot()
+		if hum and root and not farmDriving then
+			hum:MoveTo(root.Position + Vector3.new(0, 0, 0.8))
+		end
+	end)
+
+	-- 3) Keep the camera alive without changing what the player sees.
+	pcall(function()
+		local cam = workspace.CurrentCamera
+		if cam then
+			cam.CFrame = cam.CFrame * CFrame.Angles(0, math.rad(0.01), 0)
+		end
+	end)
 end
 
 local function setAntiAfk(on)
@@ -414,6 +433,9 @@ local function setAntiAfk(on)
 		if not afkConn and player and player.Idled then
 			afkConn = player.Idled:Connect(function(idleTime)
 				pulseAntiAfk("Idled(" .. tostring(math.floor(tonumber(idleTime) or 0)) .. "s)")
+				task.delay(1, function()
+					pulseAntiAfk("Idled-retry")
+				end)
 			end)
 		end
 		if not afkInputConn then
@@ -422,18 +444,29 @@ local function setAntiAfk(on)
 			end)
 		end
 		if not afkHeartbeatConn then
-			-- Trigger every 600s (10m) of no real input, or every 300s (5m) safety pulse so 20m idle kick is prevented
-			local nextPulseAt = os.clock() + 300
 			afkHeartbeatConn = RunService.Heartbeat:Connect(function()
 				if not afkActive or not State.Alive then
 					return
 				end
 				local now = os.clock()
-				if now >= nextPulseAt or (now - afkLastRealInput) >= 600 then
-					nextPulseAt = now + 300
+				if now - afkLastRealInput >= 240 then
 					afkLastRealInput = now
-					pulseAntiAfk("Timer")
+					pulseAntiAfk("Heartbeat")
 				end
+			end)
+		end
+		-- Dedicated watchdog: independent from render/heartbeat throttling, so
+		-- it keeps pulsing even when the Screen Saver disables 3D rendering.
+		if not afkWatchdogOn then
+			afkWatchdogOn = true
+			task.spawn(function()
+				while afkActive and State.Alive do
+					task.wait(45)
+					if afkActive and State.Alive then
+						pcall(pulseAntiAfk, "Watchdog")
+					end
+				end
+				afkWatchdogOn = false
 			end)
 		end
 		pulseAntiAfk("Init")
@@ -2250,13 +2283,14 @@ make("UIListLayout", { Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.Layo
 -- Stat cards
 local ovStatsGrid = make("Frame", {
 	ZIndex = 54,
-	Size = UDim2.new(1, 0, 0, 214),
+	Size = UDim2.new(1, 0, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.Y,
 	BackgroundTransparency = 1,
 	LayoutOrder = 1,
 }, ovLeft)
 make("UIGridLayout", {
-	CellSize = UDim2.new(0.5, -5, 0, 64),
-	CellPadding = UDim2.fromOffset(10, 10),
+	CellSize = UDim2.new(0.5, -5, 0, 58),
+	CellPadding = UDim2.fromOffset(8, 8),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, ovStatsGrid)
 
@@ -2311,6 +2345,8 @@ local ovDropsH = ovStatCard("DROPS / HOUR", C.gold)
 local ovSession = ovStatCard("SESSION COINS", C.ice)
 local ovBest = ovStatCard("BEST COINS / HOUR", C.ice2)
 UI.ovZone = ovStatCard("CURRENT ZONE", C.green)
+UI.ovRank = ovStatCard("LEADERBOARD RANK", C.gold)
+UI.ovRankScore = ovStatCard("LEADERBOARD SCORE", C.ice2)
 UI.ovCoin = ovCoinsH
 
 -- Graph card
@@ -2579,6 +2615,14 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 	end
 	if UI.ovCoin then
 		UI.ovCoin.Text = rt(fs.coinsRate)
+	end
+	if UI.ovRank then
+		local r = Rank and Rank.event
+		UI.ovRank.Text = r and ("#" .. tostring(r)) or "Unranked"
+	end
+	if UI.ovRankScore then
+		local sc = Rank and Rank.eventScore
+		UI.ovRankScore.Text = sc and abbr(sc) or "Unranked"
 	end
 	ovFarmStatus.Text = (UI.FarmX.on and "ENGINE ON" or "ENGINE OFF")
 		.. " - " .. tostring(UI.FarmX.status)
@@ -3658,6 +3702,21 @@ do
 	local cMenu = newCard(pSet, "Interface Controls")
 	addText(cMenu, "PC: RightShift toggles menu | F toggles Fly.\nMobile: Tap '-' to minimize into the floating HN button.")
 
+	local cLayout = newCard(pSet, "Menu Layout")
+	local function applyMenuWidth(pct)
+		pct = math.clamp(tonumber(pct) or 100, 100, 150)
+		local w = math.floor(WIDTH * pct / 100)
+		main.Size = UDim2.fromOffset(w, HEIGHT)
+		main.Position = UDim2.new(0.5, -math.floor(w / 2), 0.5, -math.floor(HEIGHT / 2))
+		for _, pg in ipairs(pages) do
+			pg.Size = UDim2.fromOffset(w - CONTENT_X - 8, PAGE_H)
+		end
+	end
+	addStepper(cLayout, "Menu Width (100% - 150%)", 100, 5, function(v)
+		applyMenuWidth(v)
+	end)
+	addText(cLayout, "Changes the width of the whole menu and every tab instantly. 100% is the default, 150% is the widest.", C.muted)
+
 	local cScript = newCard(pSet, "Script Lifecycle")
 	addText(cScript, "Stop Script disables Fly, Speed, Anti-AFK, Optimizer, re-enables 3D Rendering, restores properties, and removes UI cleanly.")
 	local STOP_TEXT = "Stop Script"
@@ -3701,7 +3760,17 @@ do
 			or string.match(url, "^https://discordapp%.com/api/webhooks/%d+/[%w%-%_]+") ~= nil
 	end
 
-	local function postWebhook(title, body, embedColor)
+	local RARITY_COLORS = {
+		Huge = 16756768,
+		Titanic = 10181887,
+		Gargantuan = 16731501,
+	}
+	local function headshotUrl(size)
+		return "https://www.roblox.com/headshot-thumbnail/image?userId="
+			.. tostring(player.UserId) .. "&width=" .. tostring(size) .. "&height=" .. tostring(size) .. "&format=png"
+	end
+
+	local function postWebhook(title, body, embedColor, extra)
 		if not isValidDiscordWebhook(webhookUrl) then
 			if webhookStatus then
 				webhookStatus.Text = "Invalid or empty Discord Webhook URL."
@@ -3715,15 +3784,26 @@ do
 			end
 			return false
 		end
+		local embed = {
+			author = {
+				name = "HN Script  |  Pet Simulator 99",
+				icon_url = headshotUrl(128),
+			},
+			title = title,
+			description = body,
+			color = embedColor or 5693636,
+			fields = extra and extra.fields or nil,
+			thumbnail = { url = headshotUrl(420) },
+			footer = {
+				text = "HoangNamCuToHub v14  •  " .. os.date("%d/%m/%Y %H:%M:%S"),
+				icon_url = headshotUrl(64),
+			},
+			timestamp = DateTime.now():ToIsoDate(),
+		}
 		local payload = HttpService:JSONEncode({
-			username = "HN FIX LAG",
-			embeds = { {
-				title = title,
-				description = body,
-				color = embedColor or 5693636,
-				footer = { text = "HoangNamCuToHub v13.4 FIX | Pet Simulator 99" },
-				timestamp = DateTime.now():ToIsoDate(),
-			} },
+			username = "HN Script Alerts",
+			avatar_url = headshotUrl(128),
+			embeds = { embed },
 		})
 		local ok, response = pcall(req, {
 			Url = webhookUrl,
@@ -3755,9 +3835,17 @@ do
 
 	connect(testBtn.Activated, function()
 		postWebhook(
-			"HN FIX LAG - Connection Test",
-			"Player: @" .. player.Name .. " (" .. tostring(player.UserId) .. ")\nStatus: Webhook verified.",
-			5693636
+			"✅ Webhook Connected",
+			"**HN Script** is now linked to this channel.\nVerified rare-pet alerts will appear here automatically.",
+			5693636,
+			{ fields = {
+				{ name = "👤 Player", value = "@" .. player.Name, inline = true },
+				{ name = "🆔 User ID", value = tostring(player.UserId), inline = true },
+				{ name = "🎮 Game", value = "Pet Simulator 99", inline = true },
+				{ name = "📡 Status", value = "`ONLINE`", inline = true },
+				{ name = "⚙️ Build", value = "HoangNamCuToHub v14", inline = true },
+				{ name = "🕒 Time", value = "<t:" .. tostring(os.time()) .. ":F>", inline = true },
+			} }
 		)
 	end)
 
@@ -3804,12 +3892,16 @@ do
 		sentEventHashes[hash] = true
 
 		postWebhook(
-			"New " .. kind .. " Pet Verified!",
-			"Account: @" .. player.Name
-				.. "\nRarity: " .. kind
-				.. "\nVerified Event: " .. cleanMsg
-				.. "\nGame: Pet Simulator 99",
-			16766074
+			"🎉 New " .. kind .. " Hatched!",
+			"**@" .. player.Name .. "** just hatched a **" .. kind .. "** pet!\n\n> " .. cleanMsg,
+			RARITY_COLORS[kind] or 16756768,
+			{ fields = {
+				{ name = "👤 Player", value = "@" .. player.Name, inline = true },
+				{ name = "💎 Rarity", value = "**" .. kind .. "**", inline = true },
+				{ name = "🌍 Zone", value = tostring((UI.FarmX and UI.FarmX.currentZone) or "Unknown"), inline = true },
+				{ name = "🖥️ Server", value = "||" .. tostring(game.JobId) .. "||", inline = false },
+				{ name = "🕒 Time", value = "<t:" .. tostring(os.time()) .. ":F>", inline = true },
+			} }
 		)
 	end
 
@@ -3868,6 +3960,8 @@ UI.Farm = {
 	petInfStatus = "off",
 	multiTapOn = false,
 	multiTapCount = 4,
+	multiTapRate = 10,
+	multiLoop = false,
 	tapHits = 0,
 	tapMode = "none",
 	tapRemotes = nil,
@@ -4185,36 +4279,67 @@ function UI.Farm.petOwnerIsMe(model)
 	return nil
 end
 
--- Pets that belong to us. Owner attributes are authoritative; only when the
--- game exposes no owner marker at all do we fall back to "pets following us"
--- and we label that as a heuristic so the source is never hidden.
-function UI.Farm.collectMyPets()
-	local list = {}
+-- Pets that belong to us. Owner attributes are authoritative; when the game
+-- exposes no owner marker we use proximity ONCE and then remember the pet, so
+-- warping it away from the player does not make it disappear from the list.
+UI.Farm.petCache = UI.Farm.petCache or setmetatable({}, { __mode = "k" })
+UI.Farm.petCacheList = UI.Farm.petCacheList or {}
+UI.Farm.petCacheT = UI.Farm.petCacheT or 0
+UI.Farm.petCacheSource = UI.Farm.petCacheSource or "none"
+
+function UI.Farm.collectMyPets(force)
 	local folder = UI.Farm.getPetFolder()
 	if not folder then
-		return list, "no pet folder"
+		return {}, "no pet folder"
 	end
-	local root = getRoot()
-	local origin = root and root.Position
+	local now = os.clock()
+	if not force and UI.Farm.petCacheList and now - (UI.Farm.petCacheT or 0) < 0.4 then
+		local cached = {}
+		for _, m in ipairs(UI.Farm.petCacheList) do
+			if m and m.Parent then
+				cached[#cached + 1] = m
+			end
+		end
+		return cached, UI.Farm.petCacheSource or "cache"
+	end
+	local origin = getRoot() and getRoot().Position
+	local cache = UI.Farm.petCache
+	local list = {}
 	local ownerData, heuristic = false, false
 	for _, m in ipairs(folder:GetChildren()) do
 		if m:IsA("Model") then
 			local own = UI.Farm.petOwnerIsMe(m)
 			if own == true then
 				list[#list + 1] = m
+				cache[m] = true
 				ownerData = true
-			elseif own == nil and origin then
-				local okP, p = pcall(function()
-					return m:GetPivot().Position
-				end)
-				if okP and p and (p - origin).Magnitude <= 30 then
+			elseif own == nil then
+				local keep = cache[m] == true
+				if not keep and origin then
+					local okP, p = pcall(function()
+						return m:GetPivot().Position
+					end)
+					keep = okP and p and (p - origin).Magnitude <= 60
+				end
+				if keep then
 					list[#list + 1] = m
+					cache[m] = true
 					heuristic = true
 				end
+			else
+				cache[m] = nil
 			end
 		end
 	end
-	local src = ownerData and "owner attribute" or (heuristic and "proximity (heuristic)" or "none")
+	for m in pairs(cache) do
+		if not m.Parent then
+			cache[m] = nil
+		end
+	end
+	local src = ownerData and "owner attribute" or (heuristic and "proximity/cache (heuristic)" or "none")
+	UI.Farm.petCacheList = list
+	UI.Farm.petCacheT = now
+	UI.Farm.petCacheSource = src
 	return list, src
 end
 
@@ -4274,9 +4399,9 @@ function UI.Farm.claimPet(pet)
 	return okAny
 end
 
--- Infinity pet speed: every frame-ish, move each pet onto a ring around the
--- current breakable. This is what actually makes pets reach the target fast,
--- because PS99 pets are moved by the server and ignore WalkSpeed.
+-- Infinity pet speed: every tick move each pet smoothly toward a ring around
+-- the current breakable. Lerping (instead of snapping the pivot every frame)
+-- removes the vibration and keeps the pets glued to the target.
 function UI.Farm.petInfTick()
 	if not UI.Farm.petSpeedOn or not UI.Farm.petSpeedInf or not UI.Farm.petInfWarp then
 		UI.Farm.petInfStatus = "off"
@@ -4302,22 +4427,43 @@ function UI.Farm.petInfTick()
 		return
 	end
 	local moved = 0
+	local r = UI.Farm.petWarpRadius or 5
 	for i, m in ipairs(list) do
-		if UI.Farm.petInfTick % 20 == 1 then
+		if UI.Farm.petInfTick % 30 == 1 then
 			pcall(UI.Farm.claimPet, m)
 		end
 		local ang = (i / #list) * math.pi * 2
-		local r = UI.Farm.petWarpRadius or 5
 		local goal = tp + Vector3.new(math.cos(ang) * r, 2.5, math.sin(ang) * r)
+		local okCur, cur = pcall(function()
+			return m:GetPivot()
+		end)
+		local newPos = goal
+		if okCur and cur then
+			local delta = goal - cur.Position
+			if delta.Magnitude > 1.2 then
+				newPos = cur.Position + delta * 0.55
+			end
+		end
+		local lookAt = Vector3.new(tp.X, newPos.Y, tp.Z)
 		local ok = pcall(function()
-			m:PivotTo(CFrame.new(goal))
+			if (lookAt - newPos).Magnitude < 0.05 then
+				m:PivotTo(CFrame.new(newPos))
+			else
+				m:PivotTo(CFrame.lookAt(newPos, lookAt))
+			end
 		end)
 		if ok then
 			moved = moved + 1
+			local hum = m:FindFirstChildWhichIsA("Humanoid", true)
+			if hum then
+				pcall(function()
+					hum.WalkSpeed = 1e6
+				end)
+			end
 		end
 	end
 	UI.Farm.petInfMoved = moved
-	UI.Farm.petInfStatus = string.format("warping %d pets -> %s", moved, target.Name)
+	UI.Farm.petInfStatus = string.format("smooth warp %d pets -> %s", moved, target.Name)
 end
 
 function UI.Farm.applyPetSpeed()
@@ -4440,7 +4586,7 @@ function UI.Farm.ensurePetLoop()
 	UI.Farm.petLoop = true
 	task.spawn(function()
 		while UI.Farm.petLoop and State.Alive do
-			task.wait(0.06)
+			task.wait(0.03)
 			if UI.Farm.petSpeedOn and State.Alive then
 				pcall(UI.Farm.petInfTick)
 			end
@@ -4452,6 +4598,7 @@ end
 function UI.Farm.setPetSpeed(on)
 	UI.Farm.petSpeedOn = on and true or false
 	if UI.Farm.petSpeedOn then
+		UI.Farm.collectMyPets(true)
 		UI.Farm.ensurePetLoop()
 		UI.Farm.applyPetSpeed()
 	else
@@ -4491,128 +4638,154 @@ function UI.Farm.scanTapRemotes()
 	return list
 end
 
--- One tap attempt on one breakable, trying every mechanism the game exposes.
--- Returns true + which mechanism worked.
-function UI.Farm.tapOnce(inst, prefer)
+-- Resolves one working mechanism for a breakable and returns a reusable
+-- function + its name. Resolving once per burst is what makes Multiple Tap
+-- smooth instead of re-scanning the whole game on every single tap.
+function UI.Farm.getTapFn(inst)
 	if not inst or not inst.Parent then
-		return false, "gone"
+		return nil, "gone"
 	end
-
-	local function tryPrompt()
-		local pr = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-		if not pr then
-			return false
-		end
-		local ok = pcall(function()
-			pr:InputHoldBegin()
-			task.wait(0.02)
-			pr:InputHoldEnd()
-		end)
-		return ok
-	end
-
-	local function tryClick()
-		local cd = inst:FindFirstChildWhichIsA("ClickDetector", true)
-		if not cd then
-			return false
-		end
-		if type(fireclickdetector) == "function" then
-			return pcall(fireclickdetector, cd)
-		end
-		return pcall(function()
-			fireclickdetector(cd)
-		end)
-	end
-
-	local function tryRemotes()
-		local list = UI.Farm.scanTapRemotes()
-		if #list == 0 then
-			return false
-		end
-		local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
-		local hit, tried = false, 0
-		for _, r in ipairs(list) do
-			if tried >= 4 then
-				break
-			end
-			if r.Parent then
-				tried = tried + 1
-				local ok = pcall(function()
-					if r:IsA("RemoteFunction") then
-						r:InvokeServer(inst, part)
-					else
-						r:FireServer(inst, part)
-					end
-				end)
+	local function promptFn(pr)
+		return function()
+			if type(fireproximityprompt) == "function" then
+				local ok = pcall(fireproximityprompt, pr)
 				if ok then
-					hit = true
+					return true
 				end
 			end
+			return pcall(function()
+				pr:InputHoldBegin()
+				pr:InputHoldEnd()
+			end)
 		end
-		return hit
 	end
-
-	local function tryVirtual()
+	local function clickFn(cd)
+		return function()
+			if type(fireclickdetector) == "function" then
+				return pcall(fireclickdetector, cd)
+			end
+			return false
+		end
+	end
+	local function remoteFn()
+		local list = UI.Farm.scanTapRemotes()
+		if #list == 0 then
+			return nil
+		end
+		local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
+		local r = list[1]
+		if not r or not r.Parent then
+			return nil
+		end
+		return function()
+			return pcall(function()
+				if r:IsA("RemoteFunction") then
+					r:InvokeServer(inst, part)
+				else
+					r:FireServer(inst, part)
+				end
+			end)
+		end
+	end
+	local function virtualFn()
 		local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
 		local cam = workspace.CurrentCamera
 		if not part or not cam then
-			return false
+			return nil
 		end
 		local ok, sp = pcall(function()
 			return cam:WorldToViewportPoint(part.Position)
 		end)
 		if not (ok and sp and sp.Z > 0) then
-			return false
+			return nil
 		end
-		return pcall(function()
-			VirtualUser:CaptureController()
-			VirtualUser:ClickButton1(Vector2.new(sp.X, sp.Y))
-		end)
+		return function()
+			return pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton1(Vector2.new(sp.X, sp.Y))
+			end)
+		end
 	end
 
-	local order
-	if prefer == "prompt" then
-		order = { tryPrompt, tryClick, tryRemotes, tryVirtual }
-	elseif prefer == "clickdetector" then
-		order = { tryClick, tryPrompt, tryRemotes, tryVirtual }
-	elseif prefer == "remote" then
-		order = { tryRemotes, tryPrompt, tryClick, tryVirtual }
-	elseif prefer == "virtualuser" then
-		order = { tryVirtual, tryRemotes, tryPrompt, tryClick }
-	else
-		order = { tryPrompt, tryClick, tryRemotes, tryVirtual }
+	local order = {}
+	local mode = UI.Farm.tapMode
+	local pr = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+	local cd = inst:FindFirstChildWhichIsA("ClickDetector", true)
+	if mode == "prompt" and pr then
+		order[#order + 1] = { promptFn(pr), "prompt" }
 	end
-
-	local names = { "prompt", "clickdetector", "remote", "virtualuser" }
-	if prefer == "clickdetector" then
-		names = { "clickdetector", "prompt", "remote", "virtualuser" }
-	elseif prefer == "remote" then
-		names = { "remote", "prompt", "clickdetector", "virtualuser" }
-	elseif prefer == "virtualuser" then
-		names = { "virtualuser", "remote", "prompt", "clickdetector" }
+	if mode == "clickdetector" and cd then
+		order[#order + 1] = { clickFn(cd), "clickdetector" }
 	end
-
-	for i, fn in ipairs(order) do
+	if mode == "remote" then
+		local f = remoteFn()
+		if f then
+			order[#order + 1] = { f, "remote" }
+		end
+	end
+	if #order == 0 then
+		if pr then
+			order[#order + 1] = { promptFn(pr), "prompt" }
+		end
+		if cd then
+			order[#order + 1] = { clickFn(cd), "clickdetector" }
+		end
+		local f = remoteFn()
+		if f then
+			order[#order + 1] = { f, "remote" }
+		end
+		local v = virtualFn()
+		if v then
+			order[#order + 1] = { v, "virtualuser" }
+		end
+	end
+	for _, entry in ipairs(order) do
+		local fn, name = entry[1], entry[2]
 		local ok, res = pcall(fn)
 		if ok and res then
-			return true, names[i]
+			return fn, name
 		end
 	end
-	return false, "none"
+	return nil, "none"
 end
 
--- Multiple tap: fires the working mechanism N times per call on one breakable.
+function UI.Farm.tapOnce(inst, prefer)
+	local fn, name = UI.Farm.getTapFn(inst)
+	if fn then
+		local ok = pcall(fn)
+		if ok then
+			return true, name
+		end
+	end
+	return false, name or "none"
+end
+
+-- Multiple tap: resolve the mechanism once, then fire it N times quickly.
 function UI.Farm.multiTap(inst, n)
-	n = math.clamp(tonumber(n) or 1, 1, 40)
-	local hits, mode = 0, nil
+	n = math.clamp(tonumber(n) or 1, 1, 60)
+	if not inst or not inst.Parent then
+		return 0, "gone"
+	end
+	local fn, mode = UI.Farm.getTapFn(inst)
+	if not fn then
+		return 0, mode
+	end
+	local hits = 0
 	for i = 1, n do
-		if not inst or not inst.Parent then
+		if not inst.Parent then
 			break
 		end
-		local ok, m = UI.Farm.tapOnce(inst, UI.Farm.tapMode ~= "none" and UI.Farm.tapMode or nil)
+		local ok = pcall(fn)
 		if ok then
 			hits = hits + 1
-			mode = m
+		else
+			fn, mode = UI.Farm.getTapFn(inst)
+			if not fn then
+				break
+			end
+		end
+		if i % 8 == 0 then
+			task.wait()
 		end
 	end
 	if hits > 0 then
@@ -4626,75 +4799,36 @@ function UI.Farm.multiTap(inst, n)
 end
 
 function UI.Farm.tapObject(inst)
-	local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
-	if prompt then
-		local ok = pcall(function()
-			prompt:InputHoldBegin()
-			task.wait(0.03)
-			prompt:InputHoldEnd()
-		end)
-		if ok then
-			return true, "prompt"
-		end
-	end
-
-	local cd = inst:FindFirstChildWhichIsA("ClickDetector", true)
-	if cd and type(fireclickdetector) == "function" then
-		local ok = pcall(fireclickdetector, cd)
-		if ok then
-			return true, "clickdetector"
-		end
-	end
-
-	local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
-	local cam = workspace.CurrentCamera
-	if part and cam then
-		local ok, sp = pcall(function()
-			return cam:WorldToViewportPoint(part.Position)
-		end)
-		if ok and sp and sp.Z > 0 then
-			local ok2 = pcall(function()
-				VirtualUser:CaptureController()
-				VirtualUser:ClickButton1(Vector2.new(sp.X, sp.Y))
-			end)
-			if ok2 then
-				return true, "virtualuser"
-			end
-		end
-	end
-	return false, "none"
+	local hits, mode = UI.Farm.multiTap(inst, 1)
+	return hits > 0, mode
 end
 
-function UI.Farm.start()
-	if UI.Farm.tapping then
+-- Dedicated Multiple Tap loop. It runs on its own thread so it keeps tapping
+-- smoothly even when the Farm engine is busy moving the character.
+function UI.Farm.ensureMultiLoop()
+	if UI.Farm.multiLoop then
 		return
 	end
-	UI.Farm.tapping = true
+	UI.Farm.multiLoop = true
 	task.spawn(function()
-		while UI.Farm.tapping and State.Alive do
-			local list = UI.Farm.collectBreakables()
-			UI.Farm.lastBreakCount = #list
-			if #list == 0 then
-				task.wait(0.5)
-			else
-				local interval = 1 / math.clamp(UI.Farm.tapRate, 1, 30)
-				for _, inst in ipairs(list) do
-					if not UI.Farm.tapping or not State.Alive then
-						break
+		while UI.Farm.multiLoop and State.Alive do
+			local rate = math.clamp(tonumber(UI.Farm.multiTapRate) or 10, 2, 30)
+			task.wait(1 / rate)
+			if UI.Farm.multiTapOn and State.Alive then
+				local target = UI.FarmX and UI.FarmX.curTarget
+				if not target or not target.Parent then
+					target = UI.FarmX and UI.FarmX.pickTarget and UI.FarmX.pickTarget()
+				end
+				if target and target.Parent then
+					local d = UI.FarmX and UI.FarmX.distTo and UI.FarmX.distTo(target)
+					if not d or d <= (UI.Farm.range + 60) then
+						pcall(UI.Farm.multiTap, target, UI.Farm.multiTapCount)
 					end
-					if inst.Parent then
-						UI.Farm.tapObject(inst)
-						UI.Farm.lastTapCount = UI.Farm.lastTapCount + 1
-					end
-					task.wait(interval)
 				end
 			end
 		end
+		UI.Farm.multiLoop = false
 	end)
-end
-
-function UI.Farm.stop()
-	UI.Farm.tapping = false
 end
 
 -- One-shot burst: keep tapping everything in range until it clears (max 30s).
@@ -6213,10 +6347,7 @@ function UI.FarmX.update()
 			local hp = UI.FarmX.healthOf(target)
 			local hpText = hp > 0 and (" HP " .. math.floor(hp)) or ""
 			UI.FarmX.status = string.format("Farming %s (%.0f studs)%s", UI.Farm.labelOf(target), d, hpText)
-			if UI.Farm.multiTapOn and now - UI.FarmX.lastTap > 0.05 then
-				UI.FarmX.lastTap = now
-				pcall(UI.Farm.multiTap, target, UI.Farm.multiTapCount)
-			elseif UI.FarmX.tapPrompts and now - UI.FarmX.lastTap > (1 / math.clamp(UI.Farm.tapRate, 1, 30)) then
+			if UI.FarmX.tapPrompts and now - UI.FarmX.lastTap > (1 / math.clamp(UI.Farm.tapRate, 1, 30)) then
 				UI.FarmX.lastTap = now
 				pcall(UI.Farm.tapObject, target)
 			end
@@ -6360,7 +6491,7 @@ function UI.FarmX.start()
 		UI.Farm.petLoop = true
 		task.spawn(function()
 			while UI.Farm.petLoop and State.Alive do
-				task.wait(0.06)
+				task.wait(0.03)
 				if UI.Farm.petSpeedOn and State.Alive then
 					pcall(UI.Farm.petInfTick)
 				end
@@ -6536,442 +6667,45 @@ end
 
 HN_STAGE = "farm build"
 ------------------------------------------------------------------
--- EVENT ENGINE  (built from a live PS99 structure dump)
+-- EVENT TAB - cleared for the next update
 ------------------------------------------------------------------
--- Verified containers in workspace.__THINGS:
---   RandomEvents (Folder)      BalloonGifts (Folder, 6)
---   HiddenPresents (Model, 1)  Ornaments (Model, 350)
---   Hunt (Folder)              MagicOrbs (Folder, 2)
---   ShinyRelics (Model, 1)     Lootbags / Lootboxes / Chests / Lootables
---   EventFishingSpots / EventFishingPOIs / XMASPILLARS
---   __REMOTES (Folder)         __FAKE_INSTANCE_BREAK_ZONES (14)
--- and in workspace: MysteryStoreLevelPads, "Zone 1", PSX Hall, PSX Portal.
--- Nothing here is invented: every container below was seen in the dump.
-UI.Event = UI.Event or {}
-UI.Event.on = false
-UI.Event.kind = "all"
-UI.Event.radius = 250
-UI.Event.claimDelay = 0.35
-UI.Event.teleport = true
-UI.Event.collected = 0
-UI.Event.claims = 0
-UI.Event.list = {}
-UI.Event.counts = {}
-UI.Event.lastScan = 0
-UI.Event.lastMove = 0
-UI.Event.lastClaim = 0
-UI.Event.cur = nil
-UI.Event.curSince = 0
-UI.Event.status = "OFF"
-UI.Event.stuck = 0
-UI.Event.loopOn = false
-
-UI.Event.CONTAINERS = {
-	{ name = "BalloonGifts", kind = "gift" },
-	{ name = "HiddenPresents", kind = "gift" },
-	{ name = "Lootbags", kind = "gift" },
-	{ name = "Lootboxes", kind = "gift" },
-	{ name = "Chests", kind = "gift" },
-	{ name = "Lootables", kind = "gift" },
-	{ name = "Ornaments", kind = "ornament" },
-	{ name = "RandomEvents", kind = "event" },
-	{ name = "Hunt", kind = "event" },
-	{ name = "MagicOrbs", kind = "event" },
-	{ name = "ShinyRelics", kind = "event" },
-	{ name = "EventFishingSpots", kind = "event" },
-	{ name = "EventFishingPOIs", kind = "event" },
-	{ name = "XMASPILLARS", kind = "event" },
-	{ name = "Orbs", kind = "orb" },
+UI.Event = {
+	on = false,
+	loopOn = false,
+	status = "Next Upd",
 }
-
-function UI.Event.folders()
-	local out = {}
-	local things = workspace:FindFirstChild("__THINGS")
-	for _, def in ipairs(UI.Event.CONTAINERS) do
-		local f = nil
-		if things then
-			f = things:FindFirstChild(def.name)
-		end
-		if not f then
-			f = workspace:FindFirstChild(def.name)
-		end
-		if f then
-			out[#out + 1] = { inst = f, name = def.name, kind = def.kind }
-		end
-	end
-	return out
-end
-
-function UI.Event.remoteFolder()
-	local things = workspace:FindFirstChild("__THINGS")
-	if things then
-		return things:FindFirstChild("__REMOTES")
-	end
-	return nil
-end
-
-function UI.Event.remoteNames()
-	local f = UI.Event.remoteFolder()
-	local out = {}
-	if not f then
-		return out
-	end
-	pcall(function()
-		for _, ch in ipairs(f:GetChildren()) do
-			out[#out + 1] = ch.ClassName .. ":" .. ch.Name
-		end
-	end)
-	return out
-end
-
-function UI.Event.scanCounts()
-	local counts = {}
-	for _, f in ipairs(UI.Event.folders()) do
-		local n = 0
-		pcall(function()
-			n = #f.inst:GetChildren()
-		end)
-		counts[f.name] = n
-	end
-	UI.Event.counts = counts
-	return counts
-end
-
-function UI.Event.scan(force)
-	local now = os.clock()
-	if not force and now - UI.Event.lastScan < 3 and #UI.Event.list > 0 then
-		return UI.Event.list
-	end
-	UI.Event.lastScan = now
-	UI.Event.scanCounts()
-	local list = {}
-	local function push(inst, kind, container)
-		if not inst or not inst.Parent then
-			return
-		end
-		if not (inst:IsA("Model") or inst:IsA("BasePart")) then
-			return
-		end
-		local p = UI.FarmX.posOf(inst)
-		if not p then
-			return
-		end
-		list[#list + 1] = {
-			inst = inst,
-			kind = kind,
-			container = container,
-			name = UI.Farm.labelOf(inst),
-			pos = p,
-		}
-	end
-	for _, f in ipairs(UI.Event.folders()) do
-		pcall(function()
-			for _, ch in ipairs(f.inst:GetChildren()) do
-				if f.kind == "orb" then
-					local okID, id = pcall(function()
-						return ch:GetAttribute("BreakableID")
-					end)
-					if okID and id ~= nil then
-						push(ch, "orb", f.name)
-					end
-				else
-					push(ch, f.kind, f.name)
-				end
-			end
-		end)
-	end
-	UI.Event.list = list
-	return list
-end
-
-function UI.Event.filtered()
-	local out = {}
-	local k = UI.Event.kind
-	for _, t in ipairs(UI.Event.list) do
-		if k == "all" or t.kind == k then
-			out[#out + 1] = t
-		end
-	end
-	return out
-end
-
-function UI.Event.nearest()
-	local root = getRoot()
-	if not root then
-		return nil, nil
-	end
-	local origin = root.Position
-	local best, bestD
-	for _, t in ipairs(UI.Event.filtered()) do
-		local d = (t.pos - origin).Magnitude
-		if d <= UI.Event.radius and (not bestD or d < bestD) then
-			best, bestD = t, d
-		end
-	end
-	return best, bestD
-end
-
-function UI.Event.countInRange()
-	local root = getRoot()
-	if not root then
-		return 0
-	end
-	local origin = root.Position
-	local n = 0
-	for _, t in ipairs(UI.Event.filtered()) do
-		if (t.pos - origin).Magnitude <= UI.Event.radius then
-			n = n + 1
-		end
-	end
-	return n
-end
-
-function UI.Event.claim(t)
-	if not t or not t.inst or not t.inst.Parent then
-		return false
-	end
-	local ok, hit, mech = pcall(UI.Farm.tapOnce, t.inst, "auto")
-	if ok and hit then
-		UI.Event.claims = UI.Event.claims + 1
-		UI.Event.status = "Claimed " .. tostring(t.name) .. " via " .. tostring(mech)
-		return true
-	end
-	local ok2 = pcall(function()
-		for _, d in ipairs(t.inst:GetDescendants()) do
-			if d:IsA("ProximityPrompt") then
-				if fireproximityprompt then
-					fireproximityprompt(d)
-					return true
-				end
-			elseif d:IsA("ClickDetector") then
-				if fireclickdetector then
-					fireclickdetector(d)
-					return true
-				end
-			end
-		end
-		return false
-	end)
-	if ok2 then
-		UI.Event.claims = UI.Event.claims + 1
-		UI.Event.status = "Claimed " .. tostring(t.name) .. " (descendant detector)"
-		return true
-	end
-	UI.Event.status = "No claim mechanism on " .. tostring(t.name)
-	return false
-end
-
-function UI.Event.moveTo(pos)
-	local root = getRoot()
-	if not root or not pos then
-		return
-	end
-	if UI.Event.teleport then
-		pcall(function()
-			root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0))
-		end)
-	else
-		pcall(UI.FarmX.moveNear, pos)
-	end
-end
-
-function UI.Event.update()
-	if not UI.Event.on then
-		UI.Event.status = "OFF"
-		return
-	end
-	local now = os.clock()
-	UI.Event.scan()
-	local t, d = UI.Event.nearest()
-	if not t then
-		UI.Event.cur = nil
-		UI.Event.status = string.format("No %s target within %d studs", UI.Event.kind, UI.Event.radius)
-		return
-	end
-	if UI.Event.cur ~= t.inst then
-		UI.Event.cur = t.inst
-		UI.Event.curSince = now
-		UI.Event.stuck = 0
-	end
-	if d > 12 then
-		if now - UI.Event.lastMove > 0.4 then
-			UI.Event.lastMove = now
-			UI.Event.moveTo(t.pos)
-		end
-		UI.Event.status = string.format("Moving to %s (%s, %.0f studs)", tostring(t.name), tostring(t.container), d)
-		return
-	end
-	if now - UI.Event.lastClaim >= UI.Event.claimDelay then
-		UI.Event.lastClaim = now
-		UI.Event.claim(t)
-		if not t.inst.Parent then
-			UI.Event.collected = UI.Event.collected + 1
-		end
-	end
-	if now - UI.Event.curSince > 10 and t.inst.Parent then
-		UI.Event.stuck = UI.Event.stuck + 1
-		UI.Event.curSince = now
-		if UI.Event.stuck >= 2 then
-			UI.Event.stuck = 0
-			UI.Event.cur = nil
-			UI.Event.status = "Target not collectable - switching"
-		end
-	end
-end
-
-function UI.Event.ensureLoop()
-	if UI.Event.loopOn then
-		return
-	end
-	UI.Event.loopOn = true
-	task.spawn(function()
-		while UI.Event.loopOn do
-			pcall(UI.Event.update)
-			task.wait(0.25)
-		end
-	end)
-end
-
-function UI.Event.start()
-	UI.Event.on = true
-	UI.Event.ensureLoop()
-	UI.Event.scan(true)
-	UI.Event.status = "Scanning event objects..."
-end
-
-function UI.Event.stop()
-	UI.Event.on = false
-	UI.Event.cur = nil
-	UI.Event.status = "OFF"
-end
-
-function UI.Event.summary()
-	local parts = {}
-	for _, f in ipairs(UI.Event.folders()) do
-		local n = UI.Event.counts[f.name]
-		if n == nil then
-			n = 0
-			pcall(function()
-				n = #f.inst:GetChildren()
-			end)
-		end
-		parts[#parts + 1] = f.name .. "=" .. tostring(n)
-	end
-	if #parts == 0 then
-		return "No event containers found in this server."
-	end
-	return table.concat(parts, "  ")
-end
 
 function UI.Event.build()
 	local page = pages[9]
 	if not page then
 		return
 	end
-
-	local cMain = newCard(page, "EVENT ENGINE (REAL PS99 EVENT DATA)")
-	UI.evSwitch = addSwitch(cMain, "MASTER - Auto Event Engine", false, function(on)
-		if on then
-			UI.Event.start()
-		else
-			UI.Event.stop()
-		end
-	end)
-
-	local giftSw, ornSw, evSw
-	giftSw = addSwitch(cMain, "Collect Gifts (BalloonGifts / Presents / Lootbags)", true, function(on)
-		UI.Event.kind = on and "gift" or "all"
-		if on then
-			if ornSw then ornSw.set(false, true) end
-			if evSw then evSw.set(false, true) end
-		end
-	end)
-	ornSw = addSwitch(cMain, "Collect Ornaments (350 in dump)", false, function(on)
-		UI.Event.kind = on and "ornament" or "all"
-		if on then
-			if giftSw then giftSw.set(false, true) end
-			if evSw then evSw.set(false, true) end
-		end
-	end)
-	evSw = addSwitch(cMain, "Collect Event Objects (RandomEvents / Hunt / MagicOrbs)", false, function(on)
-		UI.Event.kind = on and "event" or "all"
-		if on then
-			if giftSw then giftSw.set(false, true) end
-			if ornSw then ornSw.set(false, true) end
-		end
-	end)
-	addSwitch(cMain, "Teleport To Target (off = walk)", true, function(on)
-		UI.Event.teleport = on and true or false
-	end)
-	addStepper(cMain, "Event Radius (studs)", UI.Event.radius, 10, function(v)
-		UI.Event.radius = math.clamp(v, 20, 2000)
-	end)
-	addStepper(cMain, "Claim Delay (ms)", 350, 50, function(v)
-		UI.Event.claimDelay = math.clamp(v, 50, 5000) / 1000
-	end)
-
-	local scanBtn = addButton(cMain, "Scan Events Now", C.ice2, C.dark)
-	connect(scanBtn.Activated, function()
-		pcall(function()
-			UI.Event.scan(true)
-			if UI.evList then
-				UI.evList.Text = UI.Event.summary()
-			end
-			if UI.evStatus then
-				UI.evStatus.Text = string.format("Scanned %d objects (%d in range)", #UI.Event.list, UI.Event.countInRange())
-			end
-		end)
-	end)
-	local goBtn = addButton(cMain, "Go To Nearest Event Object", C.ice, C.dark)
-	connect(goBtn.Activated, function()
-		pcall(function()
-			UI.Event.scan(true)
-			local t, d = UI.Event.nearest()
-			if t then
-				UI.Event.moveTo(t.pos)
-				if UI.evStatus then
-					UI.evStatus.Text = string.format("Went to %s (%.0f studs)", tostring(t.name), d or 0)
-				end
-			elseif UI.evStatus then
-				UI.evStatus.Text = "Nothing in range - increase Event Radius"
-			end
-		end)
-	end)
-
-	UI.evStatus = addInfoRow(cMain, "Status", 30, true)
-	UI.evNear = addInfoRow(cMain, "Nearest")
-	UI.evRange = addInfoRow(cMain, "Targets In Range")
-	UI.evTotal = addInfoRow(cMain, "Objects Scanned")
-	UI.evCollected = addInfoRow(cMain, "Collected")
-	UI.evClaims = addInfoRow(cMain, "Claim Attempts")
-	UI.evRemotes = addInfoRow(cMain, "Remotes In __REMOTES", 30, true)
-
-	local cList = newCard(page, "EVENT CONTAINERS (LIVE COUNTS FROM GAME)")
-	UI.evList = addText(cList, "Press Scan Events Now to read the server.", C.text)
-	local refresh = addButton(cList, "Refresh Counts", C.ice2, C.dark)
-	connect(refresh.Activated, function()
-		pcall(function()
-			UI.Event.scanCounts()
-			UI.evList.Text = UI.Event.summary()
-		end)
-	end)
-
-	local cRem = newCard(page, "EVENT REMOTES (__THINGS.__REMOTES)")
-	UI.evRemoteList = addText(cRem, "Not read yet.", C.muted)
-	local remBtn = addButton(cRem, "List Event Remotes", C.ice2, C.dark)
-	connect(remBtn.Activated, function()
-		local names = UI.Event.remoteNames()
-		if #names == 0 then
-			UI.evRemoteList.Text = "__THINGS.__REMOTES not found or empty."
-		else
-			UI.evRemoteList.Text = table.concat(names, "   ")
-		end
-	end)
-
-	local cNote = newCard(page, "EVENT NOTES")
-	addText(cNote, "Containers come from a live structure dump: BalloonGifts, HiddenPresents, Lootbags, Lootboxes, Chests, Lootables, Ornaments, RandomEvents, Hunt, MagicOrbs, ShinyRelics, EventFishingSpots, EventFishingPOIs, XMASPILLARS, Orbs.", C.muted)
-	addText(cNote, "Claiming uses the same real mechanisms as the farm: ProximityPrompt, then ClickDetector, then a matching RemoteEvent. If an object has none of them the status says so - nothing is faked.", C.muted)
-	addText(cNote, "If a container shows 0 it means the server currently has none spawned. That is live data, not a script error.", C.muted)
+	local card = newCard(page, "EVENT")
+	local holder = make("Frame", {
+		Size = UDim2.new(1, 0, 0, 170),
+		BackgroundTransparency = 1,
+		LayoutOrder = ord(card),
+	}, card)
+	make("TextLabel", {
+		Size = UDim2.new(1, 0, 1, -20),
+		BackgroundTransparency = 1,
+		Text = "Next Upd",
+		TextColor3 = C.ice2,
+		Font = FONT_BLACK,
+		TextSize = 34,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextYAlignment = Enum.TextYAlignment.Center,
+	}, holder)
+	make("TextLabel", {
+		Size = UDim2.new(1, 0, 0, 18),
+		Position = UDim2.new(0, 0, 1, -18),
+		BackgroundTransparency = 1,
+		Text = "Event features are being rebuilt. Check back soon.",
+		TextColor3 = C.muted,
+		Font = FONT_REG,
+		TextSize = 11,
+		TextXAlignment = Enum.TextXAlignment.Center,
+	}, holder)
 end
 
 ------------------------------------------------------------------
@@ -8498,6 +8232,7 @@ function UI.Farm.build()
 		pcall(function()
 			UI.Farm.multiTapOn = true
 			UI.Farm.scanTapRemotes()
+			UI.Farm.ensureMultiLoop()
 			if UI.farmMultiSw then
 				UI.farmMultiSw.set(true, true)
 			end
@@ -8736,16 +8471,22 @@ function UI.Farm.build()
 		UI.Farm.multiTapOn = on and true or false
 		if on then
 			UI.Farm.scanTapRemotes()
+			UI.Farm.ensureMultiLoop()
 			if not UI.FarmX.on then
 				UI.FarmX.start()
 				if UI.farmXSwitch then
 					UI.farmXSwitch.set(true, true)
 				end
 			end
+		else
+			UI.Farm.multiLoop = false
 		end
 	end)
 	addStepper(cMulti, "Taps Per Tick", UI.Farm.multiTapCount, 1, function(v)
 		UI.Farm.multiTapCount = math.clamp(v, 1, 40)
+	end)
+	addStepper(cMulti, "Multi Tap Rate (ticks/sec)", UI.Farm.multiTapRate, 1, function(v)
+		UI.Farm.multiTapRate = math.clamp(v, 2, 30)
 	end)
 	UI.farmTapMode = addInfoRow(cMulti, "Working Mechanism")
 	UI.farmTapHitsRow = addInfoRow(cMulti, "Total Tap Hits")
@@ -8959,7 +8700,6 @@ end
 
 UI.Farm.build()
 UI.Event.build()
-UI.Squishy.build()
 
 selectTab(1)
 
@@ -9182,30 +8922,6 @@ local function tickSecond()
 		else
 			UI.farmZone.Text = zoneName
 		end
-	end
-	-- Event tab live rows (real counts, refreshed every second).
-	if UI.evStatus then
-		UI.evStatus.Text = UI.Event.status
-	end
-	if UI.evNear then
-		local t, d = UI.Event.nearest()
-		UI.evNear.Text = t and (tostring(t.name) .. "  (" .. tostring(t.container) .. ", " .. string.format("%.0f", d or 0) .. " studs)") or "None in range"
-	end
-	if UI.evRange then
-		UI.evRange.Text = tostring(UI.Event.countInRange())
-	end
-	if UI.evTotal then
-		UI.evTotal.Text = tostring(#UI.Event.list)
-	end
-	if UI.evCollected then
-		UI.evCollected.Text = tostring(UI.Event.collected)
-	end
-	if UI.evClaims then
-		UI.evClaims.Text = tostring(UI.Event.claims)
-	end
-	if UI.evRemotes then
-		local rn = UI.Event.remoteNames()
-		UI.evRemotes.Text = (#rn > 0) and table.concat(rn, "  ") or "none"
 	end
 	-- Squishy Trading live rows.
 	if UI.sqStatus then
