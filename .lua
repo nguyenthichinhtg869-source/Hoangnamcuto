@@ -1,8 +1,8 @@
 --[[
-    HoangNamCuToHub v13.2 CHILLING  -  HN FIX LAG (pet grid + reader v4)
+    HoangNamCuToHub v13.4 FIX CHILLING  -  HN FIX LAG (anti-afk/rank/pet/farm)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
-    Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook
+    Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
@@ -304,7 +304,8 @@ connect(player.CharacterAdded, function(char)
 		bindHumanoid(hum)
 	end
 end)
-connect(RunService.Stepped, applySpeed)
+-- Single re-apply hook (onFrame already calls applySpeed each render step;
+-- this Heartbeat fallback keeps the lock alive even when 3D rendering is off).
 connect(RunService.Heartbeat, applySpeed)
 
 local flyPos
@@ -393,18 +394,10 @@ local function pulseAntiAfk(reason)
 		VirtualUser:ClickButton2(Vector2.new(0, 0), camCf)
 	end)
 
-	-- Gentle camera micro-yaw nudge when not in Fly or Scriptable camera to register view activity
-	if not State.Fly and cam and cam.CameraType ~= Enum.CameraType.Scriptable then
-		pcall(function()
-			local origCf = cam.CFrame
-			cam.CFrame = origCf * CFrame.Angles(0, 0.0015, 0)
-			task.delay(0.08, function()
-				if afkActive and State.Alive and not State.Fly and workspace.CurrentCamera == cam and cam.CameraType ~= Enum.CameraType.Scriptable then
-					cam.CFrame = origCf
-				end
-			end)
-		end)
-	end
+	-- Anti-AFK is intentionally SELF-CONTAINED and independent from the Screen
+	-- Saver. It never touches the camera or 3D-rendering state, so toggling the
+	-- white/black screen can never break it. VirtualUser is a legitimate client
+	-- service and the simulated click is counted by the engine as real input.
 end
 
 local function setAntiAfk(on)
@@ -1055,11 +1048,38 @@ do
 		return nil
 	end
 
-	-- Pet models in the world are named by uid: keep the ones that exist in YOUR inventory
-	local function equippedFromWorkspace(invPets)
-		if not invPets then
-			return nil
+	-- Verifies that a world pet model is actually owned/equipped by the local
+	-- player. Only an explicit owner marker that matches us counts; anything
+	-- else is ignored so we never show other players' pets or unrelated objects.
+	local function ownedByMe(item)
+		for _, key in ipairs({ "Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName", "OwnerName" }) do
+			local okA, a = pcall(function()
+				return item:GetAttribute(key)
+			end)
+			if okA and a ~= nil then
+				local s = tostring(a)
+				if s == tostring(player.UserId) or string.lower(s) == string.lower(player.Name) then
+					return true
+				end
+			end
+			local child = item:FindFirstChild(key)
+			if child and child:IsA("ValueBase") then
+				local v = child.Value
+				if v == player
+					or tostring(v) == tostring(player.UserId)
+					or string.lower(tostring(v)) == string.lower(player.Name)
+				then
+					return true
+				end
+			end
 		end
+		return false
+	end
+
+	-- Fallback ONLY: world pet models that carry an owner marker matching us.
+	-- This never reads the inventory, backpack or arbitrary workspace objects,
+	-- so an unequipped pet can never be shown by mistake.
+	local function equippedFromWorkspace()
 		local things = workspace:FindFirstChild("__THINGS")
 		local wsPets = things and things:FindFirstChild("Pets")
 		if not wsPets then
@@ -1067,47 +1087,11 @@ do
 		end
 		local list = {}
 		for _, item in ipairs(wsPets:GetChildren()) do
-			local d = invPets[item.Name]
-			if type(d) == "table" then
-				list[#list + 1] = d
-			end
-		end
-		return list
-	end
-
-	-- Last resort: pet models that carry an owner attribute / value
-	local function ownedByMe(item)
-		for _, key in ipairs({ "Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName" }) do
-			local okA, a = pcall(function()
-				return item:GetAttribute(key)
-			end)
-			if okA and a ~= nil then
-				local s = tostring(a)
-				return s == tostring(player.UserId) or string.lower(s) == string.lower(player.Name)
-			end
-			local child = item:FindFirstChild(key)
-			if child and child:IsA("ValueBase") then
-				local v = child.Value
-				return v == player
-					or tostring(v) == tostring(player.UserId)
-					or string.lower(tostring(v)) == string.lower(player.Name)
-			end
-		end
-		return false
-	end
-
-	local function equippedFromAttributes()
-		local list = {}
-		local things = workspace:FindFirstChild("__THINGS")
-		local wsPets = things and things:FindFirstChild("Pets")
-		if wsPets then
-			for _, item in ipairs(wsPets:GetChildren()) do
-				if (item:IsA("Model") or item:IsA("Folder")) and ownedByMe(item) then
-					local okN, n = pcall(function()
-						return item:GetAttribute("PetName") or item:GetAttribute("DisplayName")
-					end)
-					list[#list + 1] = { id = (okN and n) or item.Name }
-				end
+			if (item:IsA("Model") or item:IsA("Folder")) and ownedByMe(item) then
+				local okN, n = pcall(function()
+					return item:GetAttribute("PetName") or item:GetAttribute("DisplayName")
+				end)
+				list[#list + 1] = { id = (okN and n) or item.Name }
 			end
 		end
 		return list
@@ -1153,15 +1137,10 @@ do
 			end
 		end
 		if not list then
-			local l4 = equippedFromWorkspace(invPets)
+			-- Last resort: pets physically in the world that are explicitly owned by us.
+			local l4 = equippedFromWorkspace()
 			if l4 and #l4 > 0 then
-				list, source = l4, "Workspace.__THINGS.Pets + Save"
-			end
-		end
-		if not list then
-			local l5 = equippedFromAttributes()
-			if #l5 > 0 then
-				list, source = l5, "Workspace attributes"
+				list, source = l4, "Workspace owned pets"
 			end
 		end
 
@@ -1207,9 +1186,9 @@ do
 
 		if total == 0 then
 			if not data and not list then
-				return "Cannot read pet data: the game's save is not accessible here.", 0, {}
+				return "No Data: the game's pet save is not readable on this client.", 0, {}
 			end
-			return "No equipped pets found. Equip pets in game, then tap Refresh.", 0, {}
+			return "No equipped pets found (No Data). Equip pets in game, then tap Refresh.", 0, {}
 		end
 
 		local parts = {}
@@ -1520,13 +1499,21 @@ end
 -- Parses structured leaderboard rows inside a SurfaceGui / BillboardGui / ScreenGui container.
 -- Requires verified player name + numeric score or explicit rank badge; NEVER guesses from arbitrary GUI order.
 local function evaluateLeaderboardGui(board, targetNames, requireScore)
-	local rows = {}
+	-- Collect the containers that actually lay out leaderboard rows.
 	local containers = { board }
 	for _, d in ipairs(board:GetDescendants()) do
-		if d:IsA("ScrollingFrame") or d:IsA("Frame") then
-			if d:FindFirstChildOfClass("UIListLayout") or d:FindFirstChildOfClass("UIGridLayout") then
-				containers[#containers + 1] = d
-			end
+		if (d:IsA("ScrollingFrame") or d:IsA("Frame"))
+			and (d:FindFirstChildOfClass("UIListLayout") or d:FindFirstChildOfClass("UIGridLayout"))
+		then
+			containers[#containers + 1] = d
+		end
+	end
+
+	-- Normalised set of names we are looking for (player name + display name / clan).
+	local targets = {}
+	for _, t in ipairs(targetNames) do
+		if type(t) == "string" and t ~= "" then
+			targets[string.lower(t)] = true
 		end
 	end
 
@@ -1545,24 +1532,19 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 				end
 
 				if #texts >= 2 then
-					local explicitRank = nil
-					local bestScore = nil
-					local matchedTarget = false
-					local hasNonTargetName = false
+					local explicitRank, bestScore, matched, hasName = nil, nil, false, false
 
 					for _, raw in ipairs(texts) do
 						local low = string.lower(raw)
-						-- Check explicit rank badge e.g. "#1", "#12"
+						-- Explicit rank badge the game itself renders, e.g. "#1", "#12".
 						local rMatch = low:match("^#%s*(%d+)$")
 						if rMatch then
 							local rn = tonumber(rMatch)
 							if rn and rn >= 1 and rn <= 500 then
 								explicitRank = rn
 							end
-						end
-
-						-- Check score value (numbers with commas or K/M/B/T suffixes, excluding #rank)
-						if not rMatch then
+						else
+							-- Real numeric score (commas / K,M,B,T suffixes).
 							local sc = parseFormattedNumber(raw)
 							if sc and sc >= 0 then
 								if not bestScore or sc > bestScore then
@@ -1571,24 +1553,21 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 							end
 						end
 
-						-- Check exact player/clan match
-						for _, tName in ipairs(targetNames) do
-							if tName ~= "" then
-								local tLow = string.lower(tName)
-								if low == tLow or low == ("@" .. tLow) or string.find(low, tLow, 1, true) then
-									matchedTarget = true
-								end
-							end
+						-- Exact name match only (never substring) to avoid
+						-- "Bob" matching "Bobby". Accepts an optional leading "@".
+						local clean = low:gsub("^@%s*", "")
+						if targets[clean] then
+							matched = true
 						end
 
-						if raw:match("[a-zA-Z]") and not parseFormattedNumber(raw) then
-							hasNonTargetName = true
+						if raw:match("[a-zA-Z]") and not parseFormattedNumber(raw) and not rMatch then
+							hasName = true
 						end
 					end
 
-					if hasNonTargetName and (bestScore ~= nil or explicitRank ~= nil) then
+					if hasName and (bestScore ~= nil or explicitRank ~= nil) then
 						entries[#entries + 1] = {
-							matched = matchedTarget,
+							matched = matched,
 							score = bestScore,
 							explicitRank = explicitRank,
 						}
@@ -1597,39 +1576,36 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 			end
 		end
 
-		-- Require at least 2 valid leaderboard rows so single labels/buttons are never mistaken for a leaderboard
+		-- Need at least two real rows so a lone label/button is never treated as a board.
 		if #entries >= 2 then
-			local anyMatched = false
+			local matchedEntry = nil
 			for _, e in ipairs(entries) do
 				if e.matched then
-					anyMatched = true
+					matchedEntry = e
 					break
 				end
 			end
 
-			if anyMatched then
-				-- Check if scores are available across entries
-				local scoredCount = 0
-				for _, e in ipairs(entries) do
-					if e.score ~= nil then
-						scoredCount = scoredCount + 1
-					end
+			if matchedEntry then
+				-- 1) A rank badge rendered by the game is authoritative.
+				if matchedEntry.explicitRank then
+					return matchedEntry.explicitRank, matchedEntry.score
 				end
-
-				if scoredCount >= 2 then
-					table.sort(entries, function(a, b)
-						return (a.score or -1) > (b.score or -1)
-					end)
-					for idx, e in ipairs(entries) do
-						if e.matched then
-							return e.explicitRank or idx, e.score
+				-- 2) Otherwise derive the rank from REAL scores only:
+				--    rank = 1 + number of players with a strictly higher score.
+				--    The GUI row position is NEVER used as the rank.
+				if matchedEntry.score ~= nil then
+					local higher, scoredCount = 0, 0
+					for _, e in ipairs(entries) do
+						if e.score ~= nil then
+							scoredCount = scoredCount + 1
+							if e.score > matchedEntry.score then
+								higher = higher + 1
+							end
 						end
 					end
-				elseif not requireScore then
-					for _, e in ipairs(entries) do
-						if e.matched and e.explicitRank then
-							return e.explicitRank, nil
-						end
+					if scoredCount >= 2 then
+						return higher + 1, matchedEntry.score
 					end
 				end
 			end
@@ -1677,18 +1653,40 @@ local function scanRanks()
 				end
 			end
 
-			local n = 0
-			for _, d in ipairs(workspace:GetDescendants()) do
-				consider(d)
-				n = n + 1
-				if n % 400 == 0 then
-					task.wait()
+			-- PS99-native, ZONE-SCOPED scan: read only the live event-zone model
+			-- the player is currently standing in (plus the player's own event
+			-- HUD). This keeps the board tied to the zone you are actually in.
+			local zoneModel = UI.Farm and UI.Farm.getZoneModel and UI.Farm.getZoneModel()
+			local scoped = false
+			if zoneModel and zoneModel.Parent then
+				local n = 0
+				for _, d in ipairs(zoneModel:GetDescendants()) do
+					consider(d)
+					n = n + 1
+					if n % 400 == 0 then
+						task.wait()
+					end
 				end
+				scoped = true
 			end
+
+			-- Always include the local player's event UI (event HUD / board).
 			local pg = player:FindFirstChild("PlayerGui")
 			if pg then
 				for _, d in ipairs(pg:GetDescendants()) do
 					consider(d)
+				end
+			end
+
+			-- Fallback only when the zone model is not identifiable.
+			if not scoped then
+				local n = 0
+				for _, d in ipairs(workspace:GetDescendants()) do
+					consider(d)
+					n = n + 1
+					if n % 400 == 0 then
+						task.wait()
+					end
 				end
 			end
 
@@ -1719,13 +1717,16 @@ local function scanRanks()
 			Rank.clan = clanRank
 			Rank.boards = found
 			Rank.updated = os.time()
+			Rank.zone = UI.Farm and UI.Farm.zone or "Unknown"
+			local where = scoped and ("zone: " .. tostring(zoneModel.Name)) or "workspace"
 			if found == 0 then
-				Rank.note = "No Event/Clan leaderboard GUI replicated in current zone."
+				Rank.note = "No event/clan leaderboard replicated in " .. where .. "."
 			elseif not eventRank then
-				Rank.note = "Boards scanned (" .. tostring(found) .. "): player not in top ranked rows -> Unranked."
+				Rank.note = "Boards in " .. where .. " (" .. tostring(found) .. "): player not in ranked rows -> Unranked."
 			else
-				Rank.note = "Verified Event Rank #" .. tostring(eventRank)
+				Rank.note = "Live Event Rank #" .. tostring(eventRank)
 					.. (eventScore and (" (" .. abbr(eventScore) .. " pts)") or "")
+					.. " | " .. where
 			end
 		end)
 		Rank.busy = false
@@ -1734,6 +1735,24 @@ local function scanRanks()
 			Rank.note = "Scan error; showing Unranked."
 		end
 		refreshRankUI()
+	end)
+end
+
+-- Debounced, event-driven rank refresh. Leaderboard GUIs that appear later
+-- (zone change, event start) trigger a scan, but bursts are coalesced so we do
+-- not hammer the workspace or spam scans. State lives on the Rank table to keep
+-- the main chunk under Lua's 200-local limit.
+Rank.scanScheduled = false
+function Rank.scheduleScan(delaySeconds)
+	if Rank.scanScheduled or not State.Alive then
+		return
+	end
+	Rank.scanScheduled = true
+	task.delay(delaySeconds or 3, function()
+		Rank.scanScheduled = false
+		if State.Alive then
+			scanRanks()
+		end
 	end)
 end
 
@@ -2076,12 +2095,14 @@ local ovFps = addOvRow("FPS")
 local ovPoints = addOvRow("Points / Hour")
 local ovEvent = addOvRow("Event Rank")
 local ovClan = addOvRow("Clan Rank")
+UI.ovZone = addOvRow("Zone")
+UI.ovCoin = addOvRow("Coins / Hour")
 
 local ovPetsHeader = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 20),
 	BackgroundTransparency = 1,
-	Text = "Equipped Pets (reader v4)",
+	Text = "Equipped Pets (verified)",
 	Font = FONT_BLACK,
 	TextSize = 14,
 	TextXAlignment = LEFT,
@@ -2223,7 +2244,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 44, 13),
 	Position = UDim2.fromOffset(44, 25),
 	BackgroundTransparency = 1,
-	Text = "CHILLING v13",
+	Text = "CHILLING v13.4F",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 9,
@@ -2348,7 +2369,7 @@ makeDraggable(header, main, nil)
 makeDraggable(sidebar, main, nil)
 
 -- Sidebar Navigation
-local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook" }
+local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook", "Farm" }
 local pages, navButtons = {}, {}
 local navTop = 60
 local navBottom = HEIGHT - chipH - 12
@@ -2815,6 +2836,8 @@ do
 	UI.infoPing = addInfoRow(cServer, "Ping")
 	UI.infoFps = addInfoRow(cServer, "FPS")
 	UI.infoUptime = addInfoRow(cServer, "Script Uptime")
+	UI.infoZone = addInfoRow(cServer, "Current Zone")
+	UI.infoCoinRate = addInfoRow(cServer, "Coins / Hour")
 
 	local cPets = newCard(pInfo, "Equipped Pets (Local Player Only)")
 	UI.petsLabel = addText(cPets, "Scanning equipped pets...", C.text)
@@ -3223,7 +3246,7 @@ do
 				title = title,
 				description = body,
 				color = embedColor or 5693636,
-				footer = { text = "HoangNamCuToHub v13.0 | Pet Simulator 99" },
+				footer = { text = "HoangNamCuToHub v13.4 FIX | Pet Simulator 99" },
 				timestamp = DateTime.now():ToIsoDate(),
 			} },
 		})
@@ -3335,6 +3358,637 @@ do
 		end)
 	end)
 end
+
+------------------------------------------------------------------
+-- 7b. Farm Module (Zone / Coins-per-hour / Breakable Tapping)
+--     Reads live data from the game. Never fabricates remotes.
+------------------------------------------------------------------
+UI.Farm = {
+	tapping = false,
+	bursting = false,
+	tapRate = 8,
+	range = 60,
+	lastTapCount = 0,
+	lastBreakCount = 0,
+	coinsStat = nil,
+	coinBase = 0,
+	coinT0 = os.time(),
+	zone = "Unknown",
+	zoneSource = "none",
+	zoneCache = { t = -100, name = "Unknown", src = "none" },
+	-- Pet speed (client-side boost, base speed read from the game itself)
+	petSpeedOn = false,
+	petSpeedInf = false,
+	petSpeedMult = 2,
+	petSpeedSaved = {},
+	petSpeedCount = 0,
+	petSpeedBase = nil,
+	petSpeedApplied = nil,
+	petSpeedSource = "none",
+}
+
+-- Picks the currency stat the game exposes (Coins / Cash / Diamonds / Gems).
+function UI.Farm.pickCoinStat()
+	local ls = player:FindFirstChild("leaderstats")
+	if not ls then
+		return nil
+	end
+	for _, v in ipairs(ls:GetChildren()) do
+		if v:IsA("NumberValue") or v:IsA("IntValue") then
+			local low = string.lower(v.Name)
+			if string.find(low, "coin", 1, true)
+				or string.find(low, "cash", 1, true)
+				or string.find(low, "money", 1, true)
+				or string.find(low, "diamond", 1, true)
+				or string.find(low, "gem", 1, true)
+			then
+				return v
+			end
+		end
+	end
+	return nil
+end
+
+-- Detects the zone the player is currently in. Sources, in order:
+--   1) a Zone/Area attribute on the player or character
+--   2) a zone model in __THINGS / __WORLD / workspace whose bounding box
+--      contains the player's root position
+-- If nothing reliable exists it returns "Unknown" (never guesses).
+function UI.Farm.detectZone()
+	local cache = UI.Farm.zoneCache
+	if os.clock() - cache.t < 2 then
+		return cache.name, cache.src
+	end
+	cache.t = os.clock()
+
+	local keys = { "Zone", "CurrentZone", "Area", "CurrentArea", "Map", "World", "Biome" }
+	local function attrOf(inst)
+		for _, k in ipairs(keys) do
+			local ok, a = pcall(function()
+				return inst:GetAttribute(k)
+			end)
+			if ok and type(a) == "string" and a ~= "" then
+				return a, k
+			end
+		end
+		return nil, nil
+	end
+
+	local z, k = attrOf(player)
+	if z then
+		cache.name, cache.src = z, "player." .. tostring(k)
+		return cache.name, cache.src
+	end
+	local char = player.Character
+	if char then
+		z, k = attrOf(char)
+		if z then
+			cache.name, cache.src = z, "character." .. tostring(k)
+			return cache.name, cache.src
+		end
+	end
+
+	local root = getRoot()
+	local pos = root and root.Position
+	if pos then
+		local parents = {}
+		local things = workspace:FindFirstChild("__THINGS")
+		local world = workspace:FindFirstChild("__WORLD")
+		if things then
+			parents[#parents + 1] = things
+		end
+		if world then
+			parents[#parents + 1] = world
+		end
+		parents[#parents + 1] = workspace
+		local names = { "Zones", "Areas", "Zone", "AreasFolder", "Regions", "Worlds", "Maps", "EventZones", "Event" }
+		for _, parent in ipairs(parents) do
+			for _, nm in ipairs(names) do
+				local f = parent:FindFirstChild(nm)
+				if f then
+					for _, zone in ipairs(f:GetChildren()) do
+						if zone:IsA("Model") then
+							local ok, cf, size = pcall(function()
+								local c, sz = zone:GetBoundingBox()
+								return c, sz
+							end)
+							if ok and cf and size then
+								local lp = cf:PointToObjectSpace(pos)
+								if math.abs(lp.X) <= size.X / 2
+									and math.abs(lp.Y) <= size.Y / 2
+									and math.abs(lp.Z) <= size.Z / 2
+								then
+									cache.name, cache.src = zone.Name, "zone box"
+									UI.Farm.zoneModel = zone
+									return cache.name, cache.src
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	cache.name, cache.src = "Unknown", "none"
+	return cache.name, cache.src
+end
+
+-- Returns the zone Model the player is currently inside (PS99 world), or nil.
+-- Used to scope the event leaderboard scan to the live event zone.
+function UI.Farm.getZoneModel()
+	local m = UI.Farm.zoneModel
+	if m and m.Parent then
+		return m
+	end
+	return nil
+end
+
+-- The game's breakable container, if it exists.
+function UI.Farm.getBreakableFolder()
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		for _, nm in ipairs({ "Breakables", "Breakable", "BreakableObjects", "BreakableFolder" }) do
+			local f = things:FindFirstChild(nm)
+			if f then
+				return f
+			end
+		end
+	end
+	return nil
+end
+
+-- Breakables within the farm radius. Uses the game folder when present;
+-- otherwise a bounded scan of __THINGS for models flagged/ named breakable.
+function UI.Farm.collectBreakables()
+	local list = {}
+	local root = getRoot()
+	if not root then
+		return list
+	end
+	local origin = root.Position
+	local range = UI.Farm.range
+	local function consider(inst)
+		if not inst or not inst.Parent then
+			return
+		end
+		if not (inst:IsA("Model") or inst:IsA("BasePart")) then
+			return
+		end
+		local p
+		if inst:IsA("BasePart") then
+			p = inst.Position
+		else
+			local ok, cf = pcall(function()
+				return inst:GetPivot()
+			end)
+			if ok and cf then
+				p = cf.Position
+			end
+		end
+		if p and (p - origin).Magnitude <= range then
+			list[#list + 1] = inst
+		end
+	end
+
+	local folder = UI.Farm.getBreakableFolder()
+	if folder then
+		for _, inst in ipairs(folder:GetChildren()) do
+			consider(inst)
+		end
+	else
+		local things = workspace:FindFirstChild("__THINGS")
+		if things then
+			for _, inst in ipairs(things:GetDescendants()) do
+				if inst:IsA("Model") then
+					local ok, b = pcall(function()
+						return inst:GetAttribute("Breakable")
+					end)
+					local nm = string.lower(inst.Name)
+					if (ok and b) or string.find(nm, "breakable", 1, true) then
+						consider(inst)
+					end
+				end
+			end
+		end
+	end
+	return list
+end
+
+-- Taps one breakable using only legitimate client-accessible mechanisms:
+--   ProximityPrompt -> ClickDetector (executor) -> simulated client click.
+-- No remote events are created or faked.
+-- === Pet Speed (base read from the game, boost applied client-side) ========
+-- The BASE speed is never invented: it is read from the pet model the game
+-- itself spawns (Humanoid.WalkSpeed, or the Speed/WalkSpeed/BaseSpeed
+-- attribute PS99 sets on the pet, or the AlignPosition that moves it).
+-- If nothing readable exists the UI shows "No Data" and nothing is changed.
+function UI.Farm.getPetFolder()
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		for _, nm in ipairs({ "Pets", "Pet", "PetsFolder", "PetFolder" }) do
+			local f = things:FindFirstChild(nm)
+			if f then
+				return f
+			end
+		end
+	end
+	return nil
+end
+
+-- true = owned by us, false = owned by someone else, nil = no owner marker.
+function UI.Farm.petOwnerIsMe(model)
+	local keys = { "Owner", "OwnerUserId", "OwnerId", "UserId", "PlayerUserId", "Player", "PlayerName", "OwnerName" }
+	local found = false
+	for _, k in ipairs(keys) do
+		local okA, a = pcall(function()
+			return model:GetAttribute(k)
+		end)
+		if okA and a ~= nil then
+			found = true
+			local v = tostring(a)
+			if v == tostring(player.UserId) or string.lower(v) == string.lower(player.Name) then
+				return true
+			end
+		end
+		local ch = model:FindFirstChild(k)
+		if ch and ch:IsA("ValueBase") then
+			found = true
+			local v = ch.Value
+			if v == player
+				or tostring(v) == tostring(player.UserId)
+				or string.lower(tostring(v)) == string.lower(player.Name)
+			then
+				return true
+			end
+		end
+	end
+	if found then
+		return false
+	end
+	return nil
+end
+
+-- Pets that belong to us. Owner attributes are authoritative; only when the
+-- game exposes no owner marker at all do we fall back to "pets following us"
+-- and we label that as a heuristic so the source is never hidden.
+function UI.Farm.collectMyPets()
+	local list = {}
+	local folder = UI.Farm.getPetFolder()
+	if not folder then
+		return list, "no pet folder"
+	end
+	local root = getRoot()
+	local origin = root and root.Position
+	local ownerData, heuristic = false, false
+	for _, m in ipairs(folder:GetChildren()) do
+		if m:IsA("Model") then
+			local own = UI.Farm.petOwnerIsMe(m)
+			if own == true then
+				list[#list + 1] = m
+				ownerData = true
+			elseif own == nil and origin then
+				local okP, p = pcall(function()
+					return m:GetPivot().Position
+				end)
+				if okP and p and (p - origin).Magnitude <= 30 then
+					list[#list + 1] = m
+					heuristic = true
+				end
+			end
+		end
+	end
+	local src = ownerData and "owner attribute" or (heuristic and "proximity (heuristic)" or "none")
+	return list, src
+end
+
+-- Reads the real base speed of one pet from the game.
+function UI.Farm.readPetSpeed(model)
+	local hum = model:FindFirstChildWhichIsA("Humanoid", true)
+	if hum and type(hum.WalkSpeed) == "number" and hum.WalkSpeed > 0 then
+		return hum.WalkSpeed, "Humanoid.WalkSpeed"
+	end
+	for _, k in ipairs({ "Speed", "WalkSpeed", "BaseSpeed", "MoveSpeed" }) do
+		local okA, a = pcall(function()
+			return model:GetAttribute(k)
+		end)
+		if okA and type(a) == "number" and a > 0 then
+			return a, "attribute " .. k
+		end
+	end
+	local okD, desc = pcall(function()
+		return model:GetDescendants()
+	end)
+	if okD and desc then
+		for _, d in ipairs(desc) do
+			if d:IsA("AlignPosition") then
+				local okM, mv = pcall(function()
+					return d.MaxVelocity
+				end)
+				if okM and typeof(mv) == "Vector3" and mv.Magnitude > 0 then
+					return mv.Magnitude, "AlignPosition.MaxVelocity"
+				end
+			end
+		end
+	end
+	return nil, "none"
+end
+
+function UI.Farm.applyPetSpeed()
+	if not UI.Farm.petSpeedOn then
+		return
+	end
+	UI.Farm.petSpeedTick = (UI.Farm.petSpeedTick or 0) + 1
+	local list, src = UI.Farm.collectMyPets()
+	UI.Farm.petSpeedCount = #list
+	UI.Farm.petSpeedSource = src
+	local baseShown, appliedShown
+	for _, m in ipairs(list) do
+		local saved = UI.Farm.petSpeedSaved[m]
+		if not saved then
+			local base, how = UI.Farm.readPetSpeed(m)
+			if base then
+				saved = { base = base, how = how, align = {} }
+				UI.Farm.petSpeedSaved[m] = saved
+			end
+		end
+		if saved then
+			baseShown = baseShown or saved.base
+			local mult = UI.Farm.petSpeedMult
+			local targetSpeed = UI.Farm.petSpeedInf and 1e6 or (saved.base * mult)
+			local hum = m:FindFirstChildWhichIsA("Humanoid", true)
+			if hum then
+				pcall(function()
+					hum.WalkSpeed = targetSpeed
+				end)
+			end
+			for _, k in ipairs({ "Speed", "WalkSpeed", "BaseSpeed", "MoveSpeed" }) do
+				local okA, a = pcall(function()
+					return m:GetAttribute(k)
+				end)
+				if okA and a ~= nil then
+					pcall(function()
+						m:SetAttribute(k, targetSpeed)
+					end)
+				end
+			end
+			-- Pets moved by AlignPosition (no Humanoid): raise its limits instead.
+			-- Only re-walk the descendants every 3rd pass to keep this cheap.
+			if not hum and (UI.Farm.petSpeedTick % 3 == 0 or next(saved.align) == nil) then
+				for _, d in ipairs(m:GetDescendants()) do
+					if d:IsA("AlignPosition") then
+						local al = saved.align[d]
+						if not al then
+							local okMv, mv = pcall(function()
+								return d.MaxVelocity
+							end)
+							local okRs, rs = pcall(function()
+								return d.Responsiveness
+							end)
+							al = { mv = (okMv and mv) or Vector3.new(50, 50, 50), rs = (okRs and rs) or 10 }
+							saved.align[d] = al
+						end
+						pcall(function()
+							d.MaxVelocity = UI.Farm.petSpeedInf and Vector3.new(1e6, 1e6, 1e6) or (al.mv * mult)
+							d.Responsiveness = UI.Farm.petSpeedInf and 200 or math.max(al.rs, 10 * mult)
+						end)
+					end
+				end
+			end
+			appliedShown = targetSpeed
+		end
+	end
+	-- Purge entries for pets that no longer exist so the table cannot grow.
+	if UI.Farm.petSpeedTick % 10 == 0 then
+		for m in pairs(UI.Farm.petSpeedSaved) do
+			if not m.Parent then
+				UI.Farm.petSpeedSaved[m] = nil
+			end
+		end
+	end
+	UI.Farm.petSpeedBase = baseShown
+	UI.Farm.petSpeedApplied = appliedShown
+end
+
+-- Puts every touched pet back to the exact values read from the game.
+function UI.Farm.restorePetSpeed()
+	for m, saved in pairs(UI.Farm.petSpeedSaved) do
+		if m and m.Parent then
+			local hum = m:FindFirstChildWhichIsA("Humanoid", true)
+			if hum then
+				pcall(function()
+					hum.WalkSpeed = saved.base
+				end)
+			end
+			for _, k in ipairs({ "Speed", "WalkSpeed", "BaseSpeed", "MoveSpeed" }) do
+				local okA, a = pcall(function()
+					return m:GetAttribute(k)
+				end)
+				if okA and a ~= nil then
+					pcall(function()
+						m:SetAttribute(k, saved.base)
+					end)
+				end
+			end
+			for d, al in pairs(saved.align or {}) do
+				if d and d.Parent then
+					pcall(function()
+						d.MaxVelocity = al.mv
+						d.Responsiveness = al.rs
+					end)
+				end
+			end
+		end
+	end
+	UI.Farm.petSpeedSaved = {}
+	UI.Farm.petSpeedCount = 0
+	UI.Farm.petSpeedBase = nil
+	UI.Farm.petSpeedApplied = nil
+	UI.Farm.petSpeedSource = "none"
+end
+
+function UI.Farm.setPetSpeed(on)
+	UI.Farm.petSpeedOn = on and true or false
+	if UI.Farm.petSpeedOn then
+		UI.Farm.applyPetSpeed()
+	else
+		UI.Farm.restorePetSpeed()
+	end
+end
+
+function UI.Farm.tapObject(inst)
+	local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+	if prompt then
+		local ok = pcall(function()
+			prompt:InputHoldBegin()
+			task.wait(0.03)
+			prompt:InputHoldEnd()
+		end)
+		if ok then
+			return true, "prompt"
+		end
+	end
+
+	local cd = inst:FindFirstChildWhichIsA("ClickDetector", true)
+	if cd and type(fireclickdetector) == "function" then
+		local ok = pcall(fireclickdetector, cd)
+		if ok then
+			return true, "clickdetector"
+		end
+	end
+
+	local part = inst:IsA("BasePart") and inst or inst:FindFirstChildWhichIsA("BasePart", true)
+	local cam = workspace.CurrentCamera
+	if part and cam then
+		local ok, sp = pcall(function()
+			return cam:WorldToViewportPoint(part.Position)
+		end)
+		if ok and sp and sp.Z > 0 then
+			local ok2 = pcall(function()
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton1(Vector2.new(sp.X, sp.Y))
+			end)
+			if ok2 then
+				return true, "virtualuser"
+			end
+		end
+	end
+	return false, "none"
+end
+
+function UI.Farm.start()
+	if UI.Farm.tapping then
+		return
+	end
+	UI.Farm.tapping = true
+	task.spawn(function()
+		while UI.Farm.tapping and State.Alive do
+			local list = UI.Farm.collectBreakables()
+			UI.Farm.lastBreakCount = #list
+			if #list == 0 then
+				task.wait(0.5)
+			else
+				local interval = 1 / math.clamp(UI.Farm.tapRate, 1, 30)
+				for _, inst in ipairs(list) do
+					if not UI.Farm.tapping or not State.Alive then
+						break
+					end
+					if inst.Parent then
+						UI.Farm.tapObject(inst)
+						UI.Farm.lastTapCount = UI.Farm.lastTapCount + 1
+					end
+					task.wait(interval)
+				end
+			end
+		end
+	end)
+end
+
+function UI.Farm.stop()
+	UI.Farm.tapping = false
+end
+
+-- One-shot burst: keep tapping everything in range until it clears (max 30s).
+function UI.Farm.burst()
+	if UI.Farm.bursting then
+		return
+	end
+	UI.Farm.bursting = true
+	task.spawn(function()
+		local deadline = os.clock() + 30
+		local interval = 1 / math.clamp(UI.Farm.tapRate, 1, 30)
+		while UI.Farm.bursting and State.Alive and os.clock() < deadline do
+			local list = UI.Farm.collectBreakables()
+			UI.Farm.lastBreakCount = #list
+			if #list == 0 then
+				break
+			end
+			for _, inst in ipairs(list) do
+				if not UI.Farm.bursting or not State.Alive or os.clock() >= deadline then
+					break
+				end
+				if inst.Parent then
+					UI.Farm.tapObject(inst)
+					UI.Farm.lastTapCount = UI.Farm.lastTapCount + 1
+				end
+				task.wait(interval)
+			end
+			task.wait(0.1)
+		end
+		UI.Farm.bursting = false
+	end)
+end
+
+function UI.Farm.build()
+	local page = pages[8]
+	if not page then
+		return
+	end
+
+	local cZone = newCard(page, "Farm Zone (Read From Game)")
+	UI.farmZone = addInfoRow(cZone, "Current Zone")
+	UI.farmCount = addInfoRow(cZone, "Breakables In Range")
+	UI.farmCoinRate = addInfoRow(cZone, "Coins / Hour")
+	UI.farmCoinTotal = addInfoRow(cZone, "Coins (Session)")
+	addText(cZone, "Zone is read from game attributes / zone folders. If the game does not expose it, it shows Unknown.")
+
+	local cTap = newCard(page, "Breakable Tapping")
+	UI.farmTapSwitch = addSwitch(cTap, "Auto Tap Breakables (Farm)", false, function(on)
+		if on then
+			UI.Farm.start()
+		else
+			UI.Farm.stop()
+		end
+	end)
+	addStepper(cTap, "Tap Speed (taps/sec)", UI.Farm.tapRate, 1, function(v)
+		UI.Farm.tapRate = math.clamp(v, 1, 30)
+	end)
+	addStepper(cTap, "Farm Radius (studs)", UI.Farm.range, 10, function(v)
+		UI.Farm.range = math.clamp(v, 10, 300)
+	end)
+	local burstBtn = addButton(cTap, "Break All In Range (Burst)", C.ice2, C.dark)
+	UI.farmStatus = addText(cTap, "Status: idle", C.text)
+	connect(burstBtn.Activated, function()
+		UI.Farm.burst()
+	end)
+	addText(cTap, "Tapping uses the game's own ProximityPrompt / ClickDetector or a simulated client click. It never creates fake remotes.")
+
+	local cPet = newCard(page, "Pet Speed (Read From Game)")
+	UI.farmPetCount = addInfoRow(cPet, "Pets Detected")
+	UI.farmPetBase = addInfoRow(cPet, "Base Speed (game)")
+	UI.farmPetApplied = addInfoRow(cPet, "Applied Speed")
+	UI.farmPetSource = addInfoRow(cPet, "Data Source")
+	UI.farmPetSwitch = addSwitch(cPet, "Pet Speed Boost (Client)", false, function(on)
+		UI.Farm.setPetSpeed(on)
+	end)
+	addSwitch(cPet, "Infinity Mode (max speed)", false, function(on)
+		UI.Farm.petSpeedInf = on and true or false
+		if UI.Farm.petSpeedOn then
+			UI.Farm.applyPetSpeed()
+		end
+	end)
+	addStepper(cPet, "Speed Multiplier", UI.Farm.petSpeedMult, 1, function(v)
+		UI.Farm.petSpeedMult = math.clamp(v, 1, 1000)
+		if UI.Farm.petSpeedOn then
+			UI.Farm.applyPetSpeed()
+		end
+	end)
+	local petRestore = addButton(cPet, "Restore Pet Speed", C.ice2, C.dark)
+	connect(petRestore.Activated, function()
+		UI.Farm.petSpeedOn = false
+		if UI.farmPetSwitch then
+			UI.farmPetSwitch.set(false, true)
+		end
+		UI.Farm.restorePetSpeed()
+	end)
+	UI.farmPetStatus = addText(cPet, "Status: OFF", C.text)
+	addText(cPet, "Base speed is read from the pet the game spawns (Humanoid.WalkSpeed / Speed attribute / AlignPosition). If the game exposes nothing, it shows No Data and nothing is changed. This is a client-side change only: the server may ignore it and it can look like teleporting. No remotes are created.")
+
+	local cNote = newCard(page, "Farm Notes")
+	addText(cNote, "Breakables are read from workspace.__THINGS.Breakables (or detected by attribute/name). Only objects inside the farm radius are touched. Map and important gameplay objects are never hidden.")
+end
+
+UI.Farm.build()
 
 selectTab(1)
 
@@ -3469,9 +4123,95 @@ local function tickSecond()
 		UI.refreshPets()
 	end
 
+	-- Farm: live zone + coins/hour read from the game. Resolve the zone FIRST so
+	-- the rank scan interval below can depend on it (no forward reference).
+	local zoneName = UI.Farm.detectZone()
+	UI.Farm.zone = zoneName
+
 	local now = os.time()
-	if now - Rank.lastScan >= 25 and (Rank.lastScan > 0 or up >= 3) then
+	-- Refresh faster inside an identified zone (live event board), slower otherwise.
+	local scanInterval = (zoneName ~= "Unknown") and 15 or 60
+	if now - Rank.lastScan >= scanInterval and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
+	end
+
+	-- Zone change -> the event leaderboard belongs to the new zone. Drop the
+	-- previous rank so it is never shown as if it were current, then rescan.
+	if UI.Farm.lastZone ~= zoneName then
+		UI.Farm.lastZone = zoneName
+		Rank.event = nil
+		Rank.eventScore = nil
+		Rank.clan = nil
+		Rank.zone = zoneName
+		Rank.note = "Zone: " .. zoneName .. " - reading live event leaderboard..."
+		refreshRankUI()
+		Rank.scheduleScan(1)
+	end
+	if not UI.Farm.coinsStat or not UI.Farm.coinsStat.Parent then
+		UI.Farm.coinsStat = UI.Farm.pickCoinStat()
+		if UI.Farm.coinsStat then
+			UI.Farm.coinBase = UI.Farm.coinsStat.Value
+			UI.Farm.coinT0 = os.time()
+		end
+	end
+	local coinRate, coinGain = nil, nil
+	if UI.Farm.coinsStat and UI.Farm.coinsStat.Parent then
+		local el = os.time() - UI.Farm.coinT0
+		coinGain = UI.Farm.coinsStat.Value - UI.Farm.coinBase
+		if el >= 1 then
+			coinRate = coinGain / el * 3600
+		end
+	end
+	if UI.infoZone then
+		UI.infoZone.Text = zoneName
+	end
+	if UI.infoCoinRate then
+		UI.infoCoinRate.Text = coinRate and (abbr(coinRate) .. " /h") or "No Data"
+	end
+	if UI.farmZone then
+		UI.farmZone.Text = zoneName
+	end
+	if UI.farmCount then
+		UI.farmCount.Text = tostring(UI.Farm.lastBreakCount)
+	end
+	if UI.farmCoinRate then
+		UI.farmCoinRate.Text = coinRate and (abbr(coinRate) .. " /h") or "No Data"
+	end
+	if UI.farmCoinTotal then
+		UI.farmCoinTotal.Text = coinGain and abbr(coinGain) or "No Data"
+	end
+	if UI.farmStatus then
+		UI.farmStatus.Text = "Status: " .. (UI.Farm.tapping and "tapping" or (UI.Farm.bursting and "burst" or "idle"))
+			.. " | Taps: " .. tostring(UI.Farm.lastTapCount)
+			.. " | In range: " .. tostring(UI.Farm.lastBreakCount)
+			.. " | Zone: " .. zoneName
+	end
+
+	-- Pet speed: re-apply every tick so newly spawned / re-equipped pets are
+	-- covered, then show exactly what was read from the game.
+	if UI.Farm.petSpeedOn then
+		pcall(UI.Farm.applyPetSpeed)
+	end
+	if UI.farmPetCount then
+		UI.farmPetCount.Text = tostring(UI.Farm.petSpeedCount)
+	end
+	if UI.farmPetBase then
+		UI.farmPetBase.Text = UI.Farm.petSpeedBase
+			and (abbr(UI.Farm.petSpeedBase) .. " studs/s")
+			or "No Data"
+	end
+	if UI.farmPetApplied then
+		UI.farmPetApplied.Text = UI.Farm.petSpeedApplied
+			and (UI.Farm.petSpeedInf and "Infinity (max)" or (abbr(UI.Farm.petSpeedApplied) .. " studs/s"))
+			or "No Data"
+	end
+	if UI.farmPetSource then
+		UI.farmPetSource.Text = UI.Farm.petSpeedOn and UI.Farm.petSpeedSource or "OFF"
+	end
+	if UI.farmPetStatus then
+		UI.farmPetStatus.Text = UI.Farm.petSpeedOn
+			and ("Status: ON (" .. (UI.Farm.petSpeedInf and "Infinity" or ("x" .. tostring(UI.Farm.petSpeedMult))) .. ") | " .. tostring(UI.Farm.petSpeedCount) .. " pets")
+			or "Status: OFF"
 	end
 
 	if overlay.Visible and ShowStats then
@@ -3483,9 +4223,16 @@ local function tickSecond()
 		ovPoints.Text = (Points.inst and Points.inst.Parent)
 			and (abbr(rate) .. " /h (" .. Points.name .. ")")
 			or "--"
+		if UI.ovZone then
+			UI.ovZone.Text = zoneName
+		end
+		if UI.ovCoin then
+			UI.ovCoin.Text = coinRate and (abbr(coinRate) .. " /h") or "No Data"
+		end
 	end
 end
 
+-- FPS / ping pills are driven by the render step (cheap, twice a second).
 connect(RunService.RenderStepped, function(dt)
 	if not State.Alive then
 		return
@@ -3499,11 +4246,36 @@ connect(RunService.RenderStepped, function(dt)
 		pingPill.Text = ping and (tostring(ping) .. " ms") or "-- ms"
 		fpsAcc, fpsN = 0, 0
 	end
-	secAcc = secAcc + dt
-	if secAcc >= 1 then
-		secAcc = 0
-		pcall(tickSecond)
+end)
+
+-- The 1 Hz data tick runs on its own thread so player / server / pet / rank data
+-- keeps refreshing even while the Screen Saver has 3D rendering disabled.
+task.spawn(function()
+	while State.Alive do
+		task.wait(1)
+		if State.Alive then
+			pcall(tickSecond)
+		end
 	end
+end)
+
+-- Event-driven rank refresh: only react to new leaderboard-style GUIs.
+task.spawn(function()
+	local pg = player:WaitForChild("PlayerGui", 15)
+	if pg then
+		connect(pg.DescendantAdded, function(inst)
+			if inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") or inst:IsA("ScreenGui")
+				or inst:IsA("TextLabel")
+			then
+				Rank.scheduleScan(3)
+			end
+		end)
+	end
+	connect(workspace.DescendantAdded, function(inst)
+		if inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") then
+			Rank.scheduleScan(3)
+		end
+	end)
 end)
 
 -- Initial background scans
@@ -3537,6 +4309,7 @@ function cleanup()
 		RunService:UnbindFromRenderStep("HoangNamCuToHubLoop")
 	end)
 
+	OptOn = false
 	for _, F in ipairs(Features) do
 		pcall(F.disable)
 	end
@@ -3552,6 +4325,13 @@ function cleanup()
 	end)
 
 	setAntiAfk(false)
+	if UI.Farm then
+		UI.Farm.stop()
+		UI.Farm.bursting = false
+		-- Put every pet back to the speed read from the game before we go.
+		UI.Farm.petSpeedOn = false
+		UI.Farm.restorePetSpeed()
+	end
 
 	if speedConn then
 		speedConn:Disconnect()
@@ -3587,7 +4367,7 @@ env.HoangNamCuToHubCleanup = cleanup
 ------------------------------------------------------------------
 -- 11. Startup Toast Notification
 ------------------------------------------------------------------
-local NOTICE = "HN FIX LAG v13.0 (CHILLING) loaded!"
+local NOTICE = "HN FIX LAG v13.4 FIX (CHILLING) loaded!"
 
 local toast = make("Frame", {
 	Name = "Toast",
