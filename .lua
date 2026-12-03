@@ -4990,6 +4990,12 @@ UI.FarmX = {
 	targetSince = 0,
 	stuckTicks = 0,
 	-- Zone awareness (from the live dump: every breakable carries AreaID).
+	-- SAVED FARM ZONE: press "Save This Farm Zone" and every auto-farm feature
+	-- is pinned to this AreaID + centre, no matter where the player wanders.
+	savedZone = nil,      -- AreaID string, e.g. "MysteryStoreZone_170"
+	savedZonePos = nil,   -- Vector3 centre of that zone
+	savedZoneN = 0,       -- breakable count when saved
+	useSavedZone = false, -- true = hard-pin to savedZone
 	zoneLock = true,      -- only farm breakables inside MY current zone
 	zoneHop = false,      -- jump to another zone when this one is empty
 	hopAfter = 20,        -- seconds of nothing to farm before hopping
@@ -5169,6 +5175,12 @@ end
 -- carry AreaID), then from the player/character attributes, then from the
 -- zone-model box test. This is what makes "farm in MY zone" real.
 function UI.FarmX.myZone()
+	-- A saved zone overrides proximity: the whole point of saving is that the
+	-- zone must not change when the player moves.
+	if UI.FarmX.useSavedZone and UI.FarmX.savedZone then
+		UI.FarmX.currentZone = UI.FarmX.savedZone
+		return UI.FarmX.savedZone
+	end
 	local origin = getRoot() and getRoot().Position
 	if origin then
 		local best, bestD
@@ -5236,6 +5248,11 @@ end
 
 -- Jump to the next zone in the rotation (round-robin over the real zone list).
 function UI.FarmX.hopNext()
+	-- Never hop out of a saved zone: hopping would silently break the pin.
+	if UI.FarmX.useSavedZone and UI.FarmX.savedZone then
+		UI.FarmX.status = "Zone hop blocked - pinned to saved zone " .. tostring(UI.FarmX.savedZone)
+		return false
+	end
 	local list = UI.FarmX.zones(true)
 	if #list == 0 then
 		UI.FarmX.status = "Zone hop: no farm zones found"
@@ -5258,6 +5275,76 @@ function UI.FarmX.hopNext()
 	return true
 end
 
+-- Save the zone the player is standing in as THE farm zone. Everything that
+-- farms (target picking, hopping, egg hatching, drop collecting) then uses it.
+function UI.FarmX.saveZone()
+	local mine = UI.FarmX.myZone()
+	if not mine then
+		UI.FarmX.status = "Cannot save zone - no AreaID found near you"
+		return false
+	end
+	local origin = getRoot() and getRoot().Position
+	local sum, cnt = nil, 0
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == mine then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				sum = sum and (sum + p) or p
+				cnt = cnt + 1
+			end
+		end
+	end
+	local centre = (sum and cnt > 0) and (sum / cnt) or origin
+	UI.FarmX.savedZone = mine
+	UI.FarmX.savedZonePos = centre
+	UI.FarmX.savedZoneN = cnt
+	UI.FarmX.useSavedZone = true
+	UI.FarmX.zoneLock = true
+	UI.FarmX.zoneHop = false
+	UI.FarmX.curTarget = nil
+	UI.FarmX.currentZone = mine
+	UI.FarmX.status = string.format("Saved farm zone %s (%d breakables)", mine, cnt)
+	return true
+end
+
+function UI.FarmX.clearSavedZone()
+	UI.FarmX.savedZone = nil
+	UI.FarmX.savedZonePos = nil
+	UI.FarmX.savedZoneN = 0
+	UI.FarmX.useSavedZone = false
+	UI.FarmX.curTarget = nil
+	UI.FarmX.status = "Saved farm zone cleared"
+	return true
+end
+
+-- Teleport back to the saved zone centre.
+function UI.FarmX.goToSavedZone()
+	if not UI.FarmX.savedZonePos then
+		UI.FarmX.status = "No saved farm zone - press Save This Farm Zone first"
+		return false
+	end
+	local root = getRoot()
+	if not root then
+		return false
+	end
+	local p = UI.FarmX.savedZonePos
+	pcall(function()
+		root.CFrame = CFrame.new(p + Vector3.new(0, 5, 0))
+	end)
+	UI.FarmX.currentZone = UI.FarmX.savedZone
+	UI.FarmX.status = string.format("Went to saved zone %s", tostring(UI.FarmX.savedZone))
+	return true
+end
+
+-- The zone every farm decision must respect: the saved one if pinned, else the
+-- zone the player is physically standing in.
+function UI.FarmX.activeZone()
+	if UI.FarmX.useSavedZone and UI.FarmX.savedZone then
+		return UI.FarmX.savedZone
+	end
+	return UI.FarmX.myZone()
+end
+
 function UI.FarmX.pickTarget()
 	local origin = getRoot() and getRoot().Position
 	if not origin then
@@ -5267,9 +5354,11 @@ function UI.FarmX.pickTarget()
 	if #list == 0 then
 		return nil
 	end
-	-- ZONE LOCK: only consider breakables that belong to the zone I am in.
-	if UI.FarmX.zoneLock then
-		local mine = UI.FarmX.myZone()
+	-- ZONE LOCK: only consider breakables that belong to the active zone. When a
+	-- zone has been SAVED, that zone wins even if the player stands elsewhere, so
+	-- all auto-farm stays in the saved area.
+	if UI.FarmX.zoneLock or UI.FarmX.useSavedZone then
+		local mine = UI.FarmX.activeZone()
 		if mine then
 			local scoped = {}
 			for _, inst in ipairs(list) do
@@ -8468,6 +8557,40 @@ function UI.Farm.build()
 	addSwitch(cCmd, "Stand & Farm (safest, no teleport)", false, function(on)
 		UI.FarmX.standFarm = on
 	end)
+	local cSaved = newCard(page, "SAVED FARM ZONE (pin all auto-farm here)")
+	UI.farmSavedZone = addInfoRow(cSaved, "Saved Zone", 30, true)
+	addText(cSaved, "Stand in the zone you want, press Save. Every auto-farm feature then stays in that zone - target picking, drops, eggs, chests - even if you walk away. Press Go To Saved Zone to teleport back.", C.muted)
+	local bSaveZone = addButton(cSaved, "Save This Farm Zone", C.ice2, C.dark, 30)
+	connect(bSaveZone.Activated, function()
+		pcall(UI.FarmX.saveZone)
+		if UI.farmSavedZone then
+			UI.farmSavedZone.Text = UI.FarmX.status
+		end
+	end)
+	local bGoZone = addButton(cSaved, "Go To Saved Zone", C.ice, C.dark)
+	connect(bGoZone.Activated, function()
+		pcall(UI.FarmX.goToSavedZone)
+		if UI.farmSavedZone then
+			UI.farmSavedZone.Text = UI.FarmX.status
+		end
+	end)
+	local bClearZone = addButton(cSaved, "Clear Saved Zone (back to auto)", C.track, C.text)
+	connect(bClearZone.Activated, function()
+		pcall(UI.FarmX.clearSavedZone)
+		if UI.farmSavedZone then
+			UI.farmSavedZone.Text = "none - following my position"
+		end
+	end)
+	addSwitch(cSaved, "Pin To Saved Zone", false, function(on)
+		UI.FarmX.useSavedZone = on
+		UI.FarmX.curTarget = nil
+		if on and not UI.FarmX.savedZone then
+			pcall(UI.FarmX.saveZone)
+		end
+		UI.FarmX.status = on
+			and ("Pinned to saved zone " .. tostring(UI.FarmX.savedZone))
+			or "Unpinned - following my position"
+	end)
 	addSwitch(cCmd, "Farm Only In MY Zone (AreaID lock)", true, function(on)
 		UI.FarmX.zoneLock = on
 		UI.FarmX.curTarget = nil
@@ -9028,13 +9151,25 @@ local function tickSecond()
 	if UI.infoCoinRate then
 		UI.infoCoinRate.Text = rateText(coinRate)
 	end
+	if UI.farmSavedZone then
+		local fx = UI.FarmX
+		if fx and fx.useSavedZone and fx.savedZone then
+			UI.farmSavedZone.Text = string.format("%s  (PINNED, %d breakables)", tostring(fx.savedZone), fx.savedZoneN or 0)
+		elseif fx and fx.savedZone then
+			UI.farmSavedZone.Text = string.format("%s  (saved, not pinned)", tostring(fx.savedZone))
+		else
+			UI.farmSavedZone.Text = "none - following my position"
+		end
+	end
 	if UI.refreshMainZone then
 		pcall(UI.refreshMainZone)
 	end
 	if UI.mainZoneInfo then
 		local fx = UI.FarmX
 		local z = fx and fx.currentZone
-		if z and z ~= "--" then
+		if fx and fx.useSavedZone and fx.savedZone then
+			UI.mainZoneInfo.Text = tostring(fx.savedZone) .. "  (SAVED/PINNED)"
+		elseif z and z ~= "--" then
 			UI.mainZoneInfo.Text = tostring(z) .. (fx.zoneLock and "  (locked)" or "  (any zone)")
 		else
 			UI.mainZoneInfo.Text = "detecting..."
