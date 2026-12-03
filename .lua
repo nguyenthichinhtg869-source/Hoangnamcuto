@@ -370,74 +370,87 @@ RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Va
 
 local afkActive = false
 local afkConn
+local afkInputConn
 local afkHeartbeatConn
 local afkLastPulse = 0
 local afkPulseCount = 0
+local afkLastReason = "Ready"
+local afkLastRealInput = os.clock()
 
-local function pulseAntiAfk()
+local function pulseAntiAfk(reason)
 	if not afkActive or not State.Alive then
 		return
 	end
 	afkPulseCount = afkPulseCount + 1
 	afkLastPulse = os.time()
+	afkLastReason = reason or "Keepalive"
+
+	local cam = workspace.CurrentCamera
+	local camCf = (cam and cam.CFrame) or CFrame.new()
 
 	pcall(function()
 		VirtualUser:CaptureController()
-		VirtualUser:ClickButton2(Vector2.new(0, 0))
+		VirtualUser:ClickButton2(Vector2.new(0, 0), camCf)
 	end)
-	pcall(function()
-		VirtualUser:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera and workspace.CurrentCamera.CFrame or CFrame.new())
-		task.delay(0.05, function()
-			pcall(function()
-				VirtualUser:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera and workspace.CurrentCamera.CFrame or CFrame.new())
-			end)
-		end)
-	end)
-	pcall(function()
-		local cam = workspace.CurrentCamera
-		if cam and cam.CameraType ~= Enum.CameraType.Scriptable then
-			local cf = cam.CFrame
-			cam.CFrame = cf * CFrame.Angles(0, 0.0005, 0)
-			task.delay(0.05, function()
-				if afkActive and State.Alive and workspace.CurrentCamera == cam and cam.CameraType ~= Enum.CameraType.Scriptable then
-					cam.CFrame = cf
+
+	-- Gentle camera micro-yaw nudge when not in Fly or Scriptable camera to register view activity
+	if not State.Fly and cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+		pcall(function()
+			local origCf = cam.CFrame
+			cam.CFrame = origCf * CFrame.Angles(0, 0.0015, 0)
+			task.delay(0.08, function()
+				if afkActive and State.Alive and not State.Fly and workspace.CurrentCamera == cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+					cam.CFrame = origCf
 				end
 			end)
-		end
-	end)
+		end)
+	end
 end
 
 local function setAntiAfk(on)
 	afkActive = on and true or false
 	if afkActive then
+		afkLastRealInput = os.clock()
 		if not afkConn and player and player.Idled then
-			afkConn = player.Idled:Connect(function()
-				pulseAntiAfk()
+			afkConn = player.Idled:Connect(function(idleTime)
+				pulseAntiAfk("Idled(" .. tostring(math.floor(tonumber(idleTime) or 0)) .. "s)")
+			end)
+		end
+		if not afkInputConn then
+			afkInputConn = UserInputService.InputBegan:Connect(function()
+				afkLastRealInput = os.clock()
 			end)
 		end
 		if not afkHeartbeatConn then
-			local nextPulseAt = os.clock() + 45
+			-- Trigger every 600s (10m) of no real input, or every 300s (5m) safety pulse so 20m idle kick is prevented
+			local nextPulseAt = os.clock() + 300
 			afkHeartbeatConn = RunService.Heartbeat:Connect(function()
 				if not afkActive or not State.Alive then
 					return
 				end
 				local now = os.clock()
-				if now >= nextPulseAt then
-					nextPulseAt = now + 45
-					pulseAntiAfk()
+				if now >= nextPulseAt or (now - afkLastRealInput) >= 600 then
+					nextPulseAt = now + 300
+					afkLastRealInput = now
+					pulseAntiAfk("Timer")
 				end
 			end)
 		end
-		pulseAntiAfk()
+		pulseAntiAfk("Init")
 	else
 		if afkConn then
 			afkConn:Disconnect()
 			afkConn = nil
 		end
+		if afkInputConn then
+			afkInputConn:Disconnect()
+			afkInputConn = nil
+		end
 		if afkHeartbeatConn then
 			afkHeartbeatConn:Disconnect()
 			afkHeartbeatConn = nil
 		end
+		afkLastReason = "OFF"
 	end
 end
 
@@ -2811,7 +2824,7 @@ local function tickSecond()
 
 	if UI.afkStatus then
 		UI.afkStatus.Text = afkActive
-			and ("Anti AFK: ON | Pulses: " .. tostring(afkPulseCount) .. (afkLastPulse > 0 and (" | Last: " .. fmtTime(os.time() - afkLastPulse) .. " ago") or ""))
+			and ("Anti AFK: ON (" .. tostring(afkLastReason) .. ") | Pulses: " .. tostring(afkPulseCount) .. (afkLastPulse > 0 and (" | Last: " .. fmtTime(os.time() - afkLastPulse) .. " ago") or ""))
 			or "Anti AFK: OFF"
 	end
 	UI.optStatus.Text = OptOn
