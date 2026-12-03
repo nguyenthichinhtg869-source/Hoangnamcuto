@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v13.0 CHILLING  -  HN FIX LAG
+    HoangNamCuToHub v13.1 CHILLING  -  HN FIX LAG (pet reader fixed)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook
@@ -834,147 +834,317 @@ local function refreshOptimizer()
 end
 
 ------------------------------------------------------------------
--- 4. Equipped Pets Reader (Strict Owner + Equipped Verification)
+-- 4. Equipped Pets Reader
+--    Reads the game's own client-side save data (read-only, nothing is sent to
+--    the server). Falls back to the old workspace / attribute detection.
 ------------------------------------------------------------------
-local function getValueAttrOrChild(inst, keys)
-	for _, key in ipairs(keys) do
-		local okA, attr = pcall(function()
-			return inst:GetAttribute(key)
-		end)
-		if okA and attr ~= nil and (type(attr) == "string" or type(attr) == "number") then
-			return attr
-		end
-		local child = inst:FindFirstChild(key)
-		if child and child:IsA("ValueBase") then
-			local v = child.Value
-			if type(v) == "string" or type(v) == "number" then
-				return v
-			end
-		end
-	end
-	return nil
-end
+local PetDiag = { text = "" }
+local getEquippedPets, getPetInventorySummary
 
-local function isOwnedByLocalPlayer(inst)
-	-- Check direct attributes/children on the pet model or its immediate wrapper
-	local target = inst
-	for _ = 1, 3 do
-		if not target or target == workspace then
-			break
+do
+	local function safeRequire(inst)
+		if typeof(inst) ~= "Instance" or not inst:IsA("ModuleScript") then
+			return nil
 		end
-		local owner = getValueAttrOrChild(target, { "Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName" })
-		if owner ~= nil then
-			local s = tostring(owner)
-			return owner == player.UserId
-				or s == tostring(player.UserId)
-				or string.lower(s) == string.lower(player.Name)
+		local ok, mod = pcall(require, inst)
+		if ok then
+			return mod
 		end
-		-- Check ObjectValue pointing to LocalPlayer
-		for _, ch in ipairs(target:GetChildren()) do
-			if ch:IsA("ObjectValue") and (ch.Name == "Owner" or ch.Name == "Player") then
-				return ch.Value == player
-			end
-		end
-		target = target.Parent
-	end
-	return false
-end
-
-local function resolvePetDisplayName(inst)
-	local rawName = getValueAttrOrChild(inst, { "PetName", "DisplayName", "PetId", "Id" }) or inst.Name
-	rawName = tostring(rawName or ""):gsub("^%s+", ""):gsub("%s+$", "")
-	-- Ignore generic container/part names
-	if rawName == "" or rawName == "Model" or rawName == "Pet" or rawName == "Root" or rawName == "HumanoidRootPart" then
 		return nil
 	end
-	local prefix = ""
-	local golden = inst:GetAttribute("Golden") or inst:GetAttribute("Gold")
-	local rainbow = inst:GetAttribute("Rainbow")
-	local shiny = inst:GetAttribute("Shiny")
-	if shiny then
-		prefix = prefix .. "Shiny "
-	end
-	if rainbow then
-		prefix = prefix .. "Rainbow "
-	elseif golden then
-		prefix = prefix .. "Golden "
-	end
-	return prefix .. rawName
-end
 
--- Returns: displayString, totalEquippedCount, countsMap
-local function getEquippedPets()
-	local counts, order = {}, {}
-	local total = 0
-	local visited = {}
-
-	local function recordPet(inst, sourceTag)
-		if visited[inst] then
-			return
-		end
-		visited[inst] = true
-		local name = resolvePetDisplayName(inst)
-		if not name or #name > 80 then
-			return
-		end
-		-- Strip trailing numeric instance suffixes like "_1" if present
-		name = name:gsub("_%d+$", "")
-		if not counts[name] then
-			counts[name] = 0
-			order[#order + 1] = name
-		end
-		counts[name] = counts[name] + 1
-		total = total + 1
+	local function libraryClientModule(name)
+		local lib = game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+		local client = lib and lib:FindFirstChild("Client")
+		return client and client:FindFirstChild(name)
 	end
 
-	-- Source A: PS99 Workspace.__THINGS.Pets (active following pets owned by LocalPlayer)
-	local things = workspace:FindFirstChild("__THINGS")
-	local wsPets = things and things:FindFirstChild("Pets")
-	if wsPets then
-		for _, item in ipairs(wsPets:GetChildren()) do
-			if (item:IsA("Model") or item:IsA("Folder")) and isOwnedByLocalPlayer(item) then
-				recordPet(item, "Workspace.__THINGS.Pets")
+	-- Save.Get() returns the local player's save table
+	local function callGet(mod)
+		if type(mod) ~= "table" or mod.Get == nil then
+			return nil
+		end
+		local ok, data = pcall(function()
+			return mod.Get()
+		end)
+		if ok and type(data) == "table" then
+			return data
+		end
+		ok, data = pcall(function()
+			return mod.Get(player)
+		end)
+		if ok and type(data) == "table" then
+			return data
+		end
+		return nil
+	end
+
+	local function getSaveData()
+		local data = callGet(safeRequire(libraryClientModule("Save")))
+		if data then
+			return data, "Library.Client.Save"
+		end
+		-- Fallback: the whole Library as one module (Library.Save / Library.Client.Save)
+		local lib = game:GetService("ReplicatedStorage"):FindFirstChild("Library")
+		local libMod = safeRequire(lib)
+		if type(libMod) == "table" then
+			local s = libMod.Save
+			if s == nil and type(libMod.Client) == "table" then
+				s = libMod.Client.Save
+			end
+			data = callGet(s)
+			if data then
+				return data, "Library module"
 			end
 		end
+		return nil, nil
 	end
 
-	-- Source B: Explicit Player.EquippedPets folder (if replicated by client)
-	local eqFolder = player:FindFirstChild("EquippedPets")
-	if eqFolder then
-		for _, item in ipairs(eqFolder:GetChildren()) do
-			recordPet(item, "Player.EquippedPets")
+	-- Pet data: { id = "Huge Cat", pt = 1 (Golden) / 2 (Rainbow), sh = true (Shiny), _am = amount }
+	local function petName(d)
+		local id = d.id or d.Id or d.name or d.Name
+		if id == nil then
+			return nil
 		end
+		local prefix = ""
+		if d.sh then
+			prefix = "Shiny "
+		end
+		if d.pt == 1 then
+			prefix = prefix .. "Golden "
+		elseif d.pt == 2 then
+			prefix = prefix .. "Rainbow "
+		end
+		return prefix .. tostring(id)
 	end
 
-	-- Source C: Pet models attached directly to LocalPlayer.Character (excluding character accessories/parts)
-	if player.Character then
-		for _, item in ipairs(player.Character:GetChildren()) do
-			if item:IsA("Model") and not item:FindFirstChildOfClass("Humanoid") then
-				local hasPetTag = item:GetAttribute("PetName") ~= nil
-					or item:GetAttribute("PetId") ~= nil
-					or string.find(string.lower(item.Name), "pet", 1, true) ~= nil
-				if hasPetTag then
-					recordPet(item, "Character")
+	-- An equipped entry can be full pet data, a uid string, or a table with a uid
+	local function resolveEntry(k, v, invPets)
+		if type(v) == "table" then
+			if v.id ~= nil or v.Id ~= nil then
+				return v
+			end
+			local uid = v.uid or v.Uid or v.UID
+			if uid ~= nil and invPets and type(invPets[uid]) == "table" then
+				return invPets[uid]
+			end
+		elseif type(v) == "string" and invPets and type(invPets[v]) == "table" then
+			return invPets[v]
+		end
+		if type(k) == "string" and invPets and type(invPets[k]) == "table" then
+			return invPets[k]
+		end
+		return nil
+	end
+
+	local function equippedFromCmds(invPets)
+		local mod = safeRequire(libraryClientModule("PetCmds"))
+		if type(mod) ~= "table" or mod.GetEquipped == nil then
+			return nil
+		end
+		local ok, res = pcall(function()
+			return mod.GetEquipped()
+		end)
+		if not ok or type(res) ~= "table" then
+			return nil
+		end
+		local list = {}
+		for k, v in pairs(res) do
+			local d = resolveEntry(k, v, invPets)
+			if d then
+				list[#list + 1] = d
+			end
+		end
+		return list
+	end
+
+	local function equippedFromSave(data, invPets)
+		for _, key in ipairs({ "EquippedPets", "PetsEquipped", "Equipped" }) do
+			local t = data[key]
+			if type(t) == "table" then
+				local list = {}
+				for k, v in pairs(t) do
+					local d = resolveEntry(k, v, invPets)
+					if d then
+						list[#list + 1] = d
+					end
+				end
+				if #list > 0 then
+					return list, key
 				end
 			end
 		end
+		return nil
 	end
 
-	if total == 0 then
-		return "No equipped pets detected in client data (equip a pet or client replication is unavailable).", 0, {}
-	end
-
-	table.sort(order)
-	local parts = {}
-	for i, name in ipairs(order) do
-		if i > 25 then
-			parts[#parts + 1] = "..."
-			break
+	-- Pet models in the world are named by uid: keep the ones that exist in YOUR inventory
+	local function equippedFromWorkspace(invPets)
+		if not invPets then
+			return nil
 		end
-		parts[#parts + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
+		local things = workspace:FindFirstChild("__THINGS")
+		local wsPets = things and things:FindFirstChild("Pets")
+		if not wsPets then
+			return nil
+		end
+		local list = {}
+		for _, item in ipairs(wsPets:GetChildren()) do
+			local d = invPets[item.Name]
+			if type(d) == "table" then
+				list[#list + 1] = d
+			end
+		end
+		return list
 	end
 
-	return table.concat(parts, ", ") .. "  (" .. tostring(total) .. " equipped)", total, counts
+	-- Last resort: pet models that carry an owner attribute / value
+	local function ownedByMe(item)
+		for _, key in ipairs({ "Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName" }) do
+			local okA, a = pcall(function()
+				return item:GetAttribute(key)
+			end)
+			if okA and a ~= nil then
+				local s = tostring(a)
+				return s == tostring(player.UserId) or string.lower(s) == string.lower(player.Name)
+			end
+			local child = item:FindFirstChild(key)
+			if child and child:IsA("ValueBase") then
+				local v = child.Value
+				return v == player
+					or tostring(v) == tostring(player.UserId)
+					or string.lower(tostring(v)) == string.lower(player.Name)
+			end
+		end
+		return false
+	end
+
+	local function equippedFromAttributes()
+		local list = {}
+		local things = workspace:FindFirstChild("__THINGS")
+		local wsPets = things and things:FindFirstChild("Pets")
+		if wsPets then
+			for _, item in ipairs(wsPets:GetChildren()) do
+				if (item:IsA("Model") or item:IsA("Folder")) and ownedByMe(item) then
+					local okN, n = pcall(function()
+						return item:GetAttribute("PetName") or item:GetAttribute("DisplayName")
+					end)
+					list[#list + 1] = { id = (okN and n) or item.Name }
+				end
+			end
+		end
+		return list
+	end
+
+	-- Returns: displayString, totalEquippedCount, countsMap
+	function getEquippedPets()
+		local data, via = getSaveData()
+		local invPets = nil
+		if data and type(data.Inventory) == "table" and type(data.Inventory.Pet) == "table" then
+			invPets = data.Inventory.Pet
+		end
+
+		local list, source
+		local l1 = equippedFromCmds(invPets)
+		if l1 and #l1 > 0 then
+			list, source = l1, "PetCmds.GetEquipped"
+		end
+		if not list and data then
+			local l2, key = equippedFromSave(data, invPets)
+			if l2 then
+				list, source = l2, "Save." .. key
+			end
+		end
+		if not list then
+			local l3 = equippedFromWorkspace(invPets)
+			if l3 and #l3 > 0 then
+				list, source = l3, "Workspace.__THINGS.Pets + Save"
+			end
+		end
+		if not list then
+			local l4 = equippedFromAttributes()
+			if #l4 > 0 then
+				list, source = l4, "Workspace attributes"
+			end
+		end
+
+		local saveTxt
+		if data then
+			saveTxt = "Save: OK (" .. tostring(via) .. (invPets and ", pet inventory found)" or ", no Inventory.Pet)")
+		else
+			saveTxt = "Save: not readable"
+		end
+		PetDiag.text = saveTxt .. " | Source: " .. (source or "none")
+
+		local counts, order, total = {}, {}, 0
+		if list then
+			for _, d in ipairs(list) do
+				local name = petName(d)
+				if name then
+					if not counts[name] then
+						counts[name] = 0
+						order[#order + 1] = name
+					end
+					counts[name] = counts[name] + 1
+					total = total + 1
+				end
+			end
+		end
+
+		if total == 0 then
+			if not data and not list then
+				return "Cannot read pet data: the game's save module is not accessible here.", 0, {}
+			end
+			return "No equipped pets found. Equip pets in game, then tap Refresh.", 0, {}
+		end
+
+		table.sort(order)
+		local parts = {}
+		for i, name in ipairs(order) do
+			if i > 25 then
+				parts[#parts + 1] = "..."
+				break
+			end
+			parts[#parts + 1] = counts[name] > 1 and (name .. " x" .. counts[name]) or name
+		end
+		return table.concat(parts, ", ") .. "  (" .. tostring(total) .. " equipped)", total, counts
+	end
+
+	-- One-line summary of the whole pet inventory (cached for 20 seconds)
+	local invCache = { t = 0, text = nil }
+	function getPetInventorySummary()
+		if os.time() - invCache.t < 20 then
+			return invCache.text
+		end
+		invCache.t = os.time()
+		invCache.text = nil
+		local data = getSaveData()
+		local inv = data and type(data.Inventory) == "table" and data.Inventory.Pet
+		if type(inv) ~= "table" then
+			return nil
+		end
+		local total, huge, titanic, garg, shiny = 0, 0, 0, 0, 0
+		for _, d in pairs(inv) do
+			if type(d) == "table" then
+				local amt = tonumber(d._am) or 1
+				total = total + amt
+				local id = tostring(d.id or "")
+				if string.find(id, "^Huge ") then
+					huge = huge + amt
+				elseif string.find(id, "^Titanic ") then
+					titanic = titanic + amt
+				elseif string.find(id, "^Gargantuan ") then
+					garg = garg + amt
+				end
+				if d.sh then
+					shiny = shiny + amt
+				end
+			end
+		end
+		invCache.text = "Pet inventory: " .. tostring(total) .. " pets | Huge " .. tostring(huge)
+			.. " | Titanic " .. tostring(titanic) .. " | Gargantuan " .. tostring(garg)
+			.. " | Shiny " .. tostring(shiny)
+		return invCache.text
+	end
 end
 
 ------------------------------------------------------------------
@@ -2314,6 +2484,7 @@ do
 
 	local cPets = newCard(pInfo, "Equipped Pets (Local Player Only)")
 	UI.petsLabel = addText(cPets, "Scanning equipped pets...", C.text)
+	UI.petsDiag = addText(cPets, "", C.muted)
 	local petsBtn = addButton(cPets, "Refresh Equipped Pets", C.ice2, C.dark)
 
 	local cRoster = newCard(pInfo, "Server Player List")
@@ -2338,14 +2509,25 @@ do
 	function UI.refreshPets()
 		local ok, text = pcall(getEquippedPets)
 		if not ok then
-			text = "Unable to read equipped pets from client data."
+			text = "Unable to read equipped pets: " .. tostring(text)
 		end
-		UI.lastPets = text
+		local okInv, inv = pcall(getPetInventorySummary)
+		if not okInv then
+			inv = nil
+		end
+		local full = text
+		if inv and inv ~= "" then
+			full = full .. "\n" .. inv
+		end
+		UI.lastPets = full
 		if UI.petsLabel then
-			UI.petsLabel.Text = text
+			UI.petsLabel.Text = full
+		end
+		if UI.petsDiag then
+			UI.petsDiag.Text = PetDiag.text
 		end
 		if ovPets then
-			ovPets.Text = "Equipped Pets: " .. text
+			ovPets.Text = "Equipped Pets: " .. text .. ((inv and inv ~= "") and ("\n" .. inv) or "")
 		end
 	end
 
