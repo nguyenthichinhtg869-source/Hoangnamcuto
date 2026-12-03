@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v13.2 CHILLING  -  HN FIX LAG (pet grid + reader v4)
+    HoangNamCuToHub v13.2 FIX (CHILLING)  -  HN FIX LAG (pet grid + reader v4)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook
@@ -24,7 +24,7 @@ local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
 local startTime = os.time()
 
--- Clean up previous instance cleanly before starting v13.0
+-- Clean up previous instance cleanly before starting v13.2 FIX
 if env.HoangNamCuToHubCleanup then
 	pcall(env.HoangNamCuToHubCleanup)
 end
@@ -196,7 +196,7 @@ local function getPing()
 end
 
 ------------------------------------------------------------------
--- 2. Movement: Fly, WalkSpeed Lock, CFrame Speed, Anti-AFK
+-- 2. Movement: Fly, WalkSpeed Lock, CFrame Speed, Independent Anti-AFK
 ------------------------------------------------------------------
 local controls
 local controlsTried = false
@@ -368,6 +368,7 @@ end
 
 RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
+-- Anti-AFK is intentionally decoupled from Screen Saver / 3D rendering state
 local afkActive = false
 local afkConn
 local afkInputConn
@@ -376,11 +377,14 @@ local afkLastPulse = 0
 local afkPulseCount = 0
 local afkLastReason = "Ready"
 local afkLastRealInput = os.clock()
+local afkPulseToken = 0
 
 local function pulseAntiAfk(reason)
 	if not afkActive or not State.Alive then
 		return
 	end
+	afkPulseToken = afkPulseToken + 1
+	local token = afkPulseToken
 	afkPulseCount = afkPulseCount + 1
 	afkLastPulse = os.time()
 	afkLastReason = reason or "Keepalive"
@@ -393,14 +397,22 @@ local function pulseAntiAfk(reason)
 		VirtualUser:ClickButton2(Vector2.new(0, 0), camCf)
 	end)
 
-	-- Gentle camera micro-yaw nudge when not in Fly or Scriptable camera to register view activity
-	if not State.Fly and cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+	-- Only nudge camera when not in Fly, camera is not Scriptable, and 3D rendering is active
+	local rendering3D = true
+	pcall(function()
+		rendering3D = RunService:Is3dRenderingEnabled()
+	end)
+	if rendering3D and not State.Fly and cam and cam.CameraType ~= Enum.CameraType.Scriptable then
 		pcall(function()
 			local origCf = cam.CFrame
 			cam.CFrame = origCf * CFrame.Angles(0, 0.0015, 0)
 			task.delay(0.08, function()
-				if afkActive and State.Alive and not State.Fly and workspace.CurrentCamera == cam and cam.CameraType ~= Enum.CameraType.Scriptable then
-					cam.CFrame = origCf
+				if afkActive and State.Alive and token == afkPulseToken and not State.Fly and workspace.CurrentCamera == cam and cam.CameraType ~= Enum.CameraType.Scriptable then
+					pcall(function()
+						if RunService:Is3dRenderingEnabled() then
+							cam.CFrame = origCf
+						end
+					end)
 				end
 			end)
 		end)
@@ -409,11 +421,14 @@ end
 
 local function setAntiAfk(on)
 	afkActive = on and true or false
+	afkPulseToken = afkPulseToken + 1
 	if afkActive then
 		afkLastRealInput = os.clock()
 		if not afkConn and player and player.Idled then
 			afkConn = player.Idled:Connect(function(idleTime)
-				pulseAntiAfk("Idled(" .. tostring(math.floor(tonumber(idleTime) or 0)) .. "s)")
+				if afkActive and State.Alive then
+					pulseAntiAfk("Idled(" .. tostring(math.floor(tonumber(idleTime) or 0)) .. "s)")
+				end
 			end)
 		end
 		if not afkInputConn then
@@ -422,7 +437,6 @@ local function setAntiAfk(on)
 			end)
 		end
 		if not afkHeartbeatConn then
-			-- Trigger every 600s (10m) of no real input, or every 300s (5m) safety pulse so 20m idle kick is prevented
 			local nextPulseAt = os.clock() + 300
 			afkHeartbeatConn = RunService.Heartbeat:Connect(function()
 				if not afkActive or not State.Alive then
@@ -834,11 +848,9 @@ local function refreshOptimizer()
 end
 
 ------------------------------------------------------------------
--- 4. Equipped Pets Reader (v4)
---    Reads the game's own client-side save data (read-only, nothing is sent to
---    the server). Several fallbacks, plus a debug dump for the Info tab.
+-- 4. Equipped Pets Reader (v4 - Strictly Verified Equipped Only)
 ------------------------------------------------------------------
-local PetDiag = { text = "", list = {}, total = 0 }
+local PetDiag = { text = "", list = {}, total = 0, statusCode = "No Data" }
 local getEquippedPets, getPetInventorySummary
 
 do
@@ -863,7 +875,6 @@ do
 		return client and client:FindFirstChild(name)
 	end
 
-	-- Save.Get() returns the local player's save table
 	local function callGet(mod)
 		if type(mod) ~= "table" or mod.Get == nil then
 			return nil
@@ -883,7 +894,6 @@ do
 		return nil
 	end
 
-	-- Fallback when require is blocked: look for the save table in memory (getgc)
 	local gcCache = { t = -100, data = nil }
 	local function findSaveViaGC()
 		if type(getgc) ~= "function" then
@@ -941,10 +951,12 @@ do
 		return nil, nil
 	end
 
-	-- Pet data: { id = "Huge Cat", pt = 1 (Golden) / 2 (Rainbow), sh = true (Shiny), _am = amount }
 	local function petName(d)
+		if type(d) ~= "table" then
+			return nil
+		end
 		local id = d.id or d.Id or d.name or d.Name
-		if id == nil then
+		if id == nil or tostring(id) == "" then
 			return nil
 		end
 		local prefix = ""
@@ -959,7 +971,6 @@ do
 		return prefix .. tostring(id)
 	end
 
-	-- An equipped entry can be full pet data, a uid string, or a table with a uid
 	local function resolveEntry(k, v, invPets)
 		if type(v) == "table" then
 			if v.id ~= nil or v.Id ~= nil then
@@ -1013,7 +1024,6 @@ do
 				end
 			end
 		end
-		-- any top-level table whose name mentions "equip"
 		for k, v in pairs(data) do
 			if type(k) == "string" and type(v) == "table" and string.find(string.lower(k), "equip", 1, true) then
 				local list = resolveList(v, invPets)
@@ -1025,7 +1035,6 @@ do
 		return nil
 	end
 
-	-- Pet teams: a table of teams plus the index of the active team
 	local function equippedFromTeams(data, invPets)
 		local teams, idx
 		for k, v in pairs(data) do
@@ -1055,27 +1064,6 @@ do
 		return nil
 	end
 
-	-- Pet models in the world are named by uid: keep the ones that exist in YOUR inventory
-	local function equippedFromWorkspace(invPets)
-		if not invPets then
-			return nil
-		end
-		local things = workspace:FindFirstChild("__THINGS")
-		local wsPets = things and things:FindFirstChild("Pets")
-		if not wsPets then
-			return nil
-		end
-		local list = {}
-		for _, item in ipairs(wsPets:GetChildren()) do
-			local d = invPets[item.Name]
-			if type(d) == "table" then
-				list[#list + 1] = d
-			end
-		end
-		return list
-	end
-
-	-- Last resort: pet models that carry an owner attribute / value
 	local function ownedByMe(item)
 		for _, key in ipairs({ "Owner", "OwnerId", "OwnerUserId", "UserId", "Player", "PlayerName" }) do
 			local okA, a = pcall(function()
@@ -1096,6 +1084,25 @@ do
 		return false
 	end
 
+	local function equippedFromWorkspace(invPets)
+		if not invPets then
+			return nil
+		end
+		local things = workspace:FindFirstChild("__THINGS")
+		local wsPets = things and things:FindFirstChild("Pets")
+		if not wsPets then
+			return nil
+		end
+		local list = {}
+		for _, item in ipairs(wsPets:GetChildren()) do
+			local d = invPets[item.Name]
+			if type(d) == "table" then
+				list[#list + 1] = d
+			end
+		end
+		return list
+	end
+
 	local function equippedFromAttributes()
 		local list = {}
 		local things = workspace:FindFirstChild("__THINGS")
@@ -1106,7 +1113,10 @@ do
 					local okN, n = pcall(function()
 						return item:GetAttribute("PetName") or item:GetAttribute("DisplayName")
 					end)
-					list[#list + 1] = { id = (okN and n) or item.Name }
+					local petId = (okN and type(n) == "string" and n ~= "") and n or nil
+					if petId then
+						list[#list + 1] = { id = petId }
+					end
 				end
 			end
 		end
@@ -1127,7 +1137,6 @@ do
 		return 4
 	end
 
-	-- Returns: displayString, totalEquippedCount, countsMap  (also fills PetDiag.list)
 	function getEquippedPets()
 		local data, via = getSaveData()
 		local invPets = nil
@@ -1152,7 +1161,7 @@ do
 				list, source = l3, "Save team"
 			end
 		end
-		if not list then
+		if not list and invPets then
 			local l4 = equippedFromWorkspace(invPets)
 			if l4 and #l4 > 0 then
 				list, source = l4, "Workspace.__THINGS.Pets + Save"
@@ -1207,11 +1216,14 @@ do
 
 		if total == 0 then
 			if not data and not list then
-				return "Cannot read pet data: the game's save is not accessible here.", 0, {}
+				PetDiag.statusCode = "No Data"
+				return "No Data (Cannot read equipped pet data)", 0, {}
 			end
-			return "No equipped pets found. Equip pets in game, then tap Refresh.", 0, {}
+			PetDiag.statusCode = "None"
+			return "No Data (0 equipped pets)", 0, {}
 		end
 
+		PetDiag.statusCode = "OK"
 		local parts = {}
 		for i, name in ipairs(order) do
 			if i > 25 then
@@ -1223,7 +1235,6 @@ do
 		return table.concat(parts, ", ") .. "  (" .. tostring(total) .. " equipped)", total, counts
 	end
 
-	-- One-line summary of the whole pet inventory (cached for 20 seconds)
 	local invCache = { t = 0, text = nil }
 	function getPetInventorySummary()
 		if os.time() - invCache.t < 20 then
@@ -1260,7 +1271,6 @@ do
 		return invCache.text
 	end
 
-	-- Pet icons (best effort, looked up in the game's pet directory)
 	local iconIndex, iconCache = nil, {}
 	local function buildIconIndex()
 		iconIndex = {}
@@ -1306,7 +1316,6 @@ do
 		return nil
 	end
 
-	-- Text dump of everything that matters for debugging pet reading
 	function PetDiag.dump()
 		local lines = {}
 		local function add(s)
@@ -1319,7 +1328,7 @@ do
 			end
 			return s
 		end
-		add("== HN pet debug ==")
+		add("== HN pet debug (v13.2 FIX) ==")
 		add("require: " .. type(require) .. " | getgc: " .. tostring(type(getgc) == "function") .. " | setclipboard: " .. tostring(type(setclipboard) == "function"))
 		local data, via = getSaveData()
 		add("Save: " .. (data and ("OK via " .. tostring(via)) or "NOT readable"))
@@ -1429,6 +1438,7 @@ end
 ------------------------------------------------------------------
 local UI = {}
 local refreshRankUI = function() end
+local scanGen = 0
 
 local Points = { inst = nil, name = "none", base = 0, t0 = os.time() }
 
@@ -1449,7 +1459,6 @@ local function pickPreferredStat(list)
 	if #list == 0 then
 		return nil
 	end
-	-- Prefer event/point stats if clearly named, otherwise first numeric stat
 	for _, v in ipairs(list) do
 		local low = string.lower(v.Name)
 		if string.find(low, "event", 1, true) or string.find(low, "point", 1, true) or string.find(low, "score", 1, true) then
@@ -1518,9 +1527,8 @@ local function isTextObj(d)
 end
 
 -- Parses structured leaderboard rows inside a SurfaceGui / BillboardGui / ScreenGui container.
--- Requires verified player name + numeric score or explicit rank badge; NEVER guesses from arbitrary GUI order.
+-- Sorts by verified numeric score descending when scores exist; never uses GUI child index as rank.
 local function evaluateLeaderboardGui(board, targetNames, requireScore)
-	local rows = {}
 	local containers = { board }
 	for _, d in ipairs(board:GetDescendants()) do
 		if d:IsA("ScrollingFrame") or d:IsA("Frame") then
@@ -1548,11 +1556,10 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 					local explicitRank = nil
 					local bestScore = nil
 					local matchedTarget = false
-					local hasNonTargetName = false
+					local hasName = false
 
 					for _, raw in ipairs(texts) do
 						local low = string.lower(raw)
-						-- Check explicit rank badge e.g. "#1", "#12"
 						local rMatch = low:match("^#%s*(%d+)$")
 						if rMatch then
 							local rn = tonumber(rMatch)
@@ -1561,7 +1568,6 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 							end
 						end
 
-						-- Check score value (numbers with commas or K/M/B/T suffixes, excluding #rank)
 						if not rMatch then
 							local sc = parseFormattedNumber(raw)
 							if sc and sc >= 0 then
@@ -1571,7 +1577,6 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 							end
 						end
 
-						-- Check exact player/clan match
 						for _, tName in ipairs(targetNames) do
 							if tName ~= "" then
 								local tLow = string.lower(tName)
@@ -1582,11 +1587,11 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 						end
 
 						if raw:match("[a-zA-Z]") and not parseFormattedNumber(raw) then
-							hasNonTargetName = true
+							hasName = true
 						end
 					end
 
-					if hasNonTargetName and (bestScore ~= nil or explicitRank ~= nil) then
+					if hasName and (bestScore ~= nil or explicitRank ~= nil) then
 						entries[#entries + 1] = {
 							matched = matchedTarget,
 							score = bestScore,
@@ -1597,39 +1602,29 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 			end
 		end
 
-		-- Require at least 2 valid leaderboard rows so single labels/buttons are never mistaken for a leaderboard
 		if #entries >= 2 then
-			local anyMatched = false
+			local scoredEntries = {}
 			for _, e in ipairs(entries) do
-				if e.matched then
-					anyMatched = true
-					break
+				if e.score ~= nil then
+					scoredEntries[#scoredEntries + 1] = e
 				end
 			end
 
-			if anyMatched then
-				-- Check if scores are available across entries
-				local scoredCount = 0
-				for _, e in ipairs(entries) do
-					if e.score ~= nil then
-						scoredCount = scoredCount + 1
+			if #scoredEntries >= 2 then
+				table.sort(scoredEntries, function(a, b)
+					return (a.score or -1) > (b.score or -1)
+				end)
+				for idx, e in ipairs(scoredEntries) do
+					if e.matched and e.score ~= nil then
+						return e.explicitRank or idx, e.score
 					end
 				end
+			end
 
-				if scoredCount >= 2 then
-					table.sort(entries, function(a, b)
-						return (a.score or -1) > (b.score or -1)
-					end)
-					for idx, e in ipairs(entries) do
-						if e.matched then
-							return e.explicitRank or idx, e.score
-						end
-					end
-				elseif not requireScore then
-					for _, e in ipairs(entries) do
-						if e.matched and e.explicitRank then
-							return e.explicitRank, nil
-						end
+			if not requireScore then
+				for _, e in ipairs(entries) do
+					if e.matched and e.explicitRank then
+						return e.explicitRank, e.score
 					end
 				end
 			end
@@ -1662,6 +1657,9 @@ local function scanRanks()
 	end
 	Rank.busy = true
 	Rank.lastScan = os.time()
+	scanGen = scanGen + 1
+	local myGen = scanGen
+
 	task.spawn(function()
 		local ok = pcall(function()
 			local candidates, seen = {}, {}
@@ -1679,6 +1677,9 @@ local function scanRanks()
 
 			local n = 0
 			for _, d in ipairs(workspace:GetDescendants()) do
+				if not State.Alive or myGen ~= scanGen then
+					return
+				end
 				consider(d)
 				n = n + 1
 				if n % 400 == 0 then
@@ -1688,8 +1689,15 @@ local function scanRanks()
 			local pg = player:FindFirstChild("PlayerGui")
 			if pg then
 				for _, d in ipairs(pg:GetDescendants()) do
+					if not State.Alive or myGen ~= scanGen then
+						return
+					end
 					consider(d)
 				end
+			end
+
+			if not State.Alive or myGen ~= scanGen then
+				return
 			end
 
 			local clanName = Rank.clanName ~= "" and Rank.clanName or detectClanName()
@@ -1700,14 +1708,14 @@ local function scanRanks()
 				if ancestorMatches(board, CLAN_KEYS) then
 					if clanName ~= "" then
 						local r = evaluateLeaderboardGui(board, { clanName }, false)
-						if r and (not clanRank or r < clanRank) then
+						if type(r) == "number" and r >= 1 and (not clanRank or r < clanRank) then
 							clanRank = r
 						end
 					end
 				end
 				if ancestorMatches(board, EVENT_KEYS) then
 					local r, sc = evaluateLeaderboardGui(board, { player.Name, player.DisplayName }, true)
-					if r and (not eventRank or r < eventRank) then
+					if type(r) == "number" and r >= 1 and (not eventRank or r < eventRank) then
 						eventRank = r
 						eventScore = sc
 					end
@@ -1720,25 +1728,30 @@ local function scanRanks()
 			Rank.boards = found
 			Rank.updated = os.time()
 			if found == 0 then
-				Rank.note = "No Event/Clan leaderboard GUI replicated in current zone."
+				Rank.note = "No Event/Clan leaderboard GUI replicated -> Unranked."
 			elseif not eventRank then
-				Rank.note = "Boards scanned (" .. tostring(found) .. "): player not in top ranked rows -> Unranked."
+				Rank.note = "Boards scanned (" .. tostring(found) .. "): no verified score/rank -> Unranked."
 			else
 				Rank.note = "Verified Event Rank #" .. tostring(eventRank)
 					.. (eventScore and (" (" .. abbr(eventScore) .. " pts)") or "")
 			end
 		end)
-		Rank.busy = false
-		if not ok then
-			Rank.updated = os.time()
-			Rank.note = "Scan error; showing Unranked."
+		if myGen == scanGen then
+			Rank.busy = false
+			if not ok then
+				Rank.updated = os.time()
+				Rank.note = "Scan error -> Unranked."
+			end
+			refreshRankUI()
 		end
-		refreshRankUI()
 	end)
 end
 
 local function rankText(r)
-	return r and ("#" .. tostring(r)) or "Unranked"
+	if type(r) == "number" and r >= 1 then
+		return "#" .. tostring(math.floor(r))
+	end
+	return "Unranked"
 end
 
 ------------------------------------------------------------------
@@ -1919,7 +1932,9 @@ local function makeDraggable(handle, target, onTap)
 			ch = input.Changed:Connect(function()
 				if input.UserInputState == Enum.UserInputState.End then
 					dragging = false
-					ch:Disconnect()
+					if ch then
+						ch:Disconnect()
+					end
 					if onTap and not moved then
 						onTap()
 					end
@@ -1946,7 +1961,9 @@ local function bindHold(btn, key)
 			ch = input.Changed:Connect(function()
 				if input.UserInputState == Enum.UserInputState.End then
 					State[key] = false
-					ch:Disconnect()
+					if ch then
+						ch:Disconnect()
+					end
 				end
 			end)
 		end
@@ -2002,7 +2019,7 @@ local ovTitle = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 34),
 	BackgroundTransparency = 1,
-	Text = "HN FIX LAG  |  CHILLING",
+	Text = "HN FIX LAG  |  CHILLING V13 FIX",
 	Font = FONT_BLACK,
 	TextSize = 22,
 	LayoutOrder = ord(ovPanel),
@@ -2073,6 +2090,7 @@ end
 local ovPlayer = addOvRow("Player")
 local ovUptime = addOvRow("Uptime")
 local ovFps = addOvRow("FPS")
+local ovPing = addOvRow("Ping")
 local ovPoints = addOvRow("Points / Hour")
 local ovEvent = addOvRow("Event Rank")
 local ovClan = addOvRow("Clan Rank")
@@ -2088,7 +2106,6 @@ local ovPetsHeader = make("TextLabel", {
 	LayoutOrder = ord(ovPetsCol),
 }, ovPetsCol)
 
--- Status line under the header (count, inventory summary, or the reason pets cannot be read)
 local ovPets = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 16),
@@ -2103,7 +2120,6 @@ local ovPets = make("TextLabel", {
 	LayoutOrder = ord(ovPetsCol),
 }, ovPetsCol)
 
--- Grid of pet cards (like the game's pet window)
 local ovPetGrid = make("Frame", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 0),
@@ -2146,11 +2162,11 @@ local function applyScreenMode()
 		RunService:Set3dRenderingEnabled(not on)
 	end)
 	if float then
-		float.Visible = on or not main.Visible
+		float.Visible = on or (main and not main.Visible)
 	end
 end
 
--- Responsive Main Window sizing (fits both PC and narrow mobile screens without overflow)
+-- Responsive Main Window sizing
 local vpSize = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(800, 600)
 local isSmallScreen = vpSize.X < 620 or vpSize.Y < 420
 local WIDTH = isSmallScreen and math.clamp(math.floor(vpSize.X * 0.92), 340, 520) or 560
@@ -2223,7 +2239,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 44, 13),
 	Position = UDim2.fromOffset(44, 25),
 	BackgroundTransparency = 1,
-	Text = "CHILLING v13",
+	Text = "CHILLING V13 FIX",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 9,
@@ -2848,7 +2864,7 @@ do
 			sig[#sig + 1] = p.name .. "x" .. tostring(p.count)
 		end
 		local sigText = table.concat(sig, "|")
-		if sigText == lastPetSig then
+		if sigText == lastPetSig and #list > 0 then
 			return
 		end
 		lastPetSig = sigText
@@ -2927,9 +2943,14 @@ do
 
 	UI.lastPets = ""
 	function UI.refreshPets()
+		if not State.Alive then
+			return
+		end
 		local ok, text = pcall(getEquippedPets)
 		if not ok then
-			text = "Unable to read equipped pets: " .. tostring(text)
+			text = "No Data (" .. tostring(text) .. ")"
+			PetDiag.list = {}
+			PetDiag.total = 0
 		end
 		local okInv, inv = pcall(getPetInventorySummary)
 		if not okInv then
@@ -2946,12 +2967,11 @@ do
 		if UI.petsDiag and not UI.petsDumpShown then
 			UI.petsDiag.Text = PetDiag.text
 		end
-		-- White / black screen: status line + grid of pet cards
 		local status
 		if PetDiag.total > 0 then
 			status = tostring(PetDiag.total) .. " equipped"
 		else
-			status = text .. "\n(Info tab > Copy Pet Debug Info)"
+			status = text
 		end
 		if inv and inv ~= "" then
 			status = status .. "\n" .. inv
@@ -2983,26 +3003,43 @@ do
 		end
 	end)
 
-	-- Auto-refresh when equipped pets change in Workspace.__THINGS.Pets or Player.EquippedPets
-	task.spawn(function()
-		local things = workspace:WaitForChild("__THINGS", 15)
+	local function bindPetEvents()
+		local things = workspace:FindFirstChild("__THINGS")
 		local wsPets = things and things:FindFirstChild("Pets")
 		if wsPets then
 			connect(wsPets.ChildAdded, function()
-				task.delay(0.4, UI.refreshPets)
+				if State.Alive then
+					task.delay(0.35, UI.refreshPets)
+				end
 			end)
 			connect(wsPets.ChildRemoved, function()
-				task.delay(0.4, UI.refreshPets)
+				if State.Alive then
+					task.delay(0.35, UI.refreshPets)
+				end
 			end)
 		end
 		local eqFolder = player:FindFirstChild("EquippedPets")
 		if eqFolder then
 			connect(eqFolder.ChildAdded, function()
-				task.delay(0.4, UI.refreshPets)
+				if State.Alive then
+					task.delay(0.35, UI.refreshPets)
+				end
 			end)
 			connect(eqFolder.ChildRemoved, function()
-				task.delay(0.4, UI.refreshPets)
+				if State.Alive then
+					task.delay(0.35, UI.refreshPets)
+				end
 			end)
+		end
+	end
+
+	task.spawn(function()
+		bindPetEvents()
+		if not workspace:FindFirstChild("__THINGS") then
+			local things = workspace:WaitForChild("__THINGS", 15)
+			if things and State.Alive then
+				bindPetEvents()
+			end
 		end
 	end)
 end
@@ -3074,6 +3111,45 @@ do
 	connect(resetPtsBtn.Activated, function()
 		setTrackedStat(Points.inst)
 	end)
+
+	-- React promptly when leaderstats values change
+	local function hookLeaderstats(ls)
+		if not ls then
+			return
+		end
+		for _, child in ipairs(ls:GetChildren()) do
+			if child:IsA("NumberValue") or child:IsA("IntValue") then
+				connect(child.Changed, function()
+					if not Points.inst and State.Alive then
+						setTrackedStat(child)
+					end
+				end)
+			end
+		end
+		connect(ls.ChildAdded, function(child)
+			if State.Alive and (child:IsA("NumberValue") or child:IsA("IntValue")) then
+				if not Points.inst then
+					setTrackedStat(child)
+				end
+				connect(child.Changed, function()
+					if not Points.inst and State.Alive then
+						setTrackedStat(child)
+					end
+				end)
+			end
+		end)
+	end
+
+	local initLs = player:FindFirstChild("leaderstats")
+	if initLs then
+		hookLeaderstats(initLs)
+	else
+		connect(player.ChildAdded, function(child)
+			if child.Name == "leaderstats" then
+				hookLeaderstats(child)
+			end
+		end)
+	end
 end
 
 ------------------------------------------------------------------
@@ -3129,7 +3205,9 @@ do
 	whiteSw = addSwitch(cScreen, "White Screen", false, function(on)
 		if on then
 			ScreenMode = "white"
-			blackSw.set(false, true)
+			if blackSw then
+				blackSw.set(false, true)
+			end
 		elseif ScreenMode == "white" then
 			ScreenMode = nil
 		end
@@ -3138,7 +3216,9 @@ do
 	blackSw = addSwitch(cScreen, "Black Screen", false, function(on)
 		if on then
 			ScreenMode = "black"
-			whiteSw.set(false, true)
+			if whiteSw then
+				whiteSw.set(false, true)
+			end
 		elseif ScreenMode == "black" then
 			ScreenMode = nil
 		end
@@ -3148,7 +3228,7 @@ do
 		ShowStats = on
 		applyScreenMode()
 	end)
-	addText(cScreen, "Disables 3D rendering while active. Tap the floating HN button to exit and re-enable 3D rendering.")
+	addText(cScreen, "Disables 3D rendering while active without affecting Anti AFK. Tap floating HN button to exit.")
 end
 
 ------------------------------------------------------------------
@@ -3223,7 +3303,7 @@ do
 				title = title,
 				description = body,
 				color = embedColor or 5693636,
-				footer = { text = "HoangNamCuToHub v13.0 | Pet Simulator 99" },
+				footer = { text = "HoangNamCuToHub v13.2 FIX | Pet Simulator 99" },
 				timestamp = DateTime.now():ToIsoDate(),
 			} },
 		})
@@ -3263,8 +3343,6 @@ do
 		)
 	end)
 
-	-- Only listens to verified hatch/drop announcement messages attributed to LocalPlayer
-	-- Never treats equipping/unequipping existing pets as a newly hatched pet.
 	local function handleVerifiedAnnouncement(rawMsg)
 		if not webhookEnabled or not State.Alive then
 			return
@@ -3277,7 +3355,6 @@ do
 		local pName = string.lower(player.Name)
 		local dName = string.lower(player.DisplayName)
 
-		-- Must explicitly reference LocalPlayer AND a hatch/obtain action
 		local isLocalPlayer = string.find(low, pName, 1, true) ~= nil
 			or (dName ~= "" and string.find(low, dName, 1, true) ~= nil)
 		local isHatchAction = string.find(low, "hatched", 1, true) ~= nil
@@ -3297,7 +3374,6 @@ do
 			return
 		end
 
-		-- Deduplicate within 120 seconds so duplicate GUI copies never double-send
 		local bucket = math.floor(os.time() / 120)
 		local hash = kind .. "|" .. cleanMsg .. "|" .. tostring(bucket)
 		if sentEventHashes[hash] then
@@ -3315,19 +3391,18 @@ do
 		)
 	end
 
-	-- Watch PlayerGui notifications / announcement banners created AFTER script startup
 	task.spawn(function()
 		local pg = player:WaitForChild("PlayerGui", 15)
-		if not pg then
+		if not pg or not State.Alive then
 			return
 		end
 		connect(pg.DescendantAdded, function(inst)
-			if not webhookEnabled then
+			if not webhookEnabled or not State.Alive then
 				return
 			end
 			if isTextObj(inst) then
 				task.defer(function()
-					if inst and inst.Parent then
+					if inst and inst.Parent and State.Alive then
 						handleVerifiedAnnouncement(inst.Text)
 					end
 				end)
@@ -3470,7 +3545,7 @@ local function tickSecond()
 	end
 
 	local now = os.time()
-	if now - Rank.lastScan >= 25 and (Rank.lastScan > 0 or up >= 3) then
+	if not Rank.busy and now - Rank.lastScan >= 25 and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
 	end
 
@@ -3480,6 +3555,7 @@ local function tickSecond()
 			or ("@" .. player.Name)
 		ovUptime.Text = upText
 		ovFps.Text = tostring(curFps)
+		ovPing.Text = pingText
 		ovPoints.Text = (Points.inst and Points.inst.Parent)
 			and (abbr(rate) .. " /h (" .. Points.name .. ")")
 			or "--"
@@ -3509,8 +3585,10 @@ end)
 -- Initial background scans
 task.spawn(function()
 	task.wait(2)
-	UI.refreshPets()
-	scanRanks()
+	if State.Alive then
+		UI.refreshPets()
+		scanRanks()
+	end
 end)
 
 -- Smooth open animation
@@ -3531,6 +3609,8 @@ function cleanup()
 	State.CSpeed = false
 	State.Up = false
 	State.Down = false
+	scanGen = scanGen + 1
+	afkPulseToken = afkPulseToken + 1
 	stopFly()
 
 	pcall(function()
@@ -3587,7 +3667,7 @@ env.HoangNamCuToHubCleanup = cleanup
 ------------------------------------------------------------------
 -- 11. Startup Toast Notification
 ------------------------------------------------------------------
-local NOTICE = "HN FIX LAG v13.0 (CHILLING) loaded!"
+local NOTICE = "HN FIX LAG v13.2 FIX (CHILLING) loaded!"
 
 local toast = make("Frame", {
 	Name = "Toast",
@@ -3613,7 +3693,7 @@ TweenService:Create(toast, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.Easin
 	Position = UDim2.new(0.5, -math.min(WIDTH, 320) / 2, 0, 12),
 }):Play()
 task.delay(3.5, function()
-	if toast and toast.Parent then
+	if toast and toast.Parent and State.Alive then
 		TweenService:Create(toast, TweenInfo.new(0.35), {
 			Position = UDim2.new(0.5, -math.min(WIDTH, 320) / 2, 0, -56),
 		}):Play()
