@@ -6745,17 +6745,23 @@ SQ.toggles = {
 -- Keyword groups. Every entry is a plain lowercase substring of an instance
 -- name; the engine never assumes a fixed path.
 SQ.GROUPS = {
-	stock = { "stockpad", "stock pad", "stocking", "stock" },
-	combine = { "combine" },
-	level = { "levelpad", "level pad", "nextlevel", "next level", "levelup", "level up" },
-	upgrade = { "upgrade" },
-	decor = { "decormerchant", "decor merchant", "decor", "merchant" },
+	-- LOCKED FROM THE REAL HN SQUISHY DUMP (PlaceId 8737899170).
+	stock = { "stockpad", "stock pad", "stockbutton", "stockedboothsign", "stock" },
+	combine = { "mysterystorecombinemachine", "combine", "combiner" },
+	-- The dump shows booth models named Level1, Level2, ... so a plain "level"
+	-- keyword is the only way to catch the level pads that live inside them.
+	level = { "mysterystorelevelpad", "levelpad", "level pad", "nextlevel", "levelup", "level" },
+	upgrade = { "mysterystoreupgrademachine", "ps99_upgrade_register", "upgrade" },
+	decor = { "mysterystoredecormerchant", "decor merchant", "decor", "merchant" },
 	pedestal = { "pedestal" },
 	booth = { "booth", "shelf", "shelves" },
-	collector = { "collector", "celebrity", "customer", "shopper", "bargain", "spender" },
-	gift = { "squishygift", "squishy gift", "gift" },
-	box = { "blindbox", "blind box", "squishybox", "squishy box" },
+	collector = { "collector", "celebrity", "customer", "shopper", "bargain", "spender",
+		"npc", "guest", "visitor", "buyer", "trade" },
+	gift = { "squishygift", "squishy gift", "gift", "present", "reward", "prize" },
+	box = { "blindbox", "blind box", "squishybox", "squishy box", "crate", "package", "mysterybox" },
 	locked = { "locked", "unlock" },
+	machine = { "mysterystoremachine", "machines" },
+	stockbutton = { "stockbutton" },
 }
 
 function SQ.matches(name, group)
@@ -6766,6 +6772,64 @@ function SQ.matches(name, group)
 		end
 	end
 	return false
+end
+
+-- Real Squishy machines have prompt=false and click=false in the dump, so the
+-- only server-side path left is a RemoteEvent. These helpers find and fire the
+-- remote whose name matches a group (e.g. "Combine", "Stock", "Upgrade").
+function SQ.remoteFolder()
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		local r = things:FindFirstChild("__REMOTES")
+		if r then
+			return r
+		end
+	end
+	return workspace:FindFirstChild("__REMOTES") or workspace:FindFirstChild("Remotes")
+end
+
+function SQ.remotes()
+	local out = {}
+	local folder = SQ.remoteFolder()
+	if not folder then
+		return out
+	end
+	local ok = pcall(function()
+		for _, d in ipairs(folder:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction") then
+				out[#out + 1] = d
+			end
+		end
+	end)
+	if not ok then
+		-- folder changed mid-scan
+	end
+	return out
+end
+
+function SQ.fireRemote(group, extra)
+	local lowKeys = {}
+	for _, kw in ipairs(SQ.GROUPS[group] or {}) do
+		lowKeys[#lowKeys + 1] = kw
+	end
+	for _, r in ipairs(SQ.remotes()) do
+		local nm = string.lower(r.Name)
+		for _, kw in ipairs(lowKeys) do
+			if string.find(nm, kw, 1, true) then
+				local ok = pcall(function()
+					if r:IsA("RemoteFunction") then
+						r:InvokeServer(extra)
+					else
+						r:FireServer(extra)
+					end
+				end)
+				if ok then
+					return true, r.Name
+				end
+			end
+		end
+	end
+	return false, nil
 end
 
 -- Bounded scan of the live game tree. Cached, and only runs while the engine
@@ -6791,14 +6855,31 @@ function SQ.scan(force)
 		if not okName or type(nm) ~= "string" then
 			return
 		end
+		-- Match on Name AND on the real DisplayName attribute (the dump shows
+		-- e.g. "Combine Boxes" / "Upgrade Register" only in DisplayName).
 		local low = string.lower(nm)
+		local okDisp, disp = pcall(function()
+			return inst:GetAttribute("DisplayName")
+		end)
+		local dispLow = ""
+		if okDisp and type(disp) == "string" then
+			dispLow = string.lower(disp)
+		end
+		local okPid, pid = pcall(function()
+			return inst:GetAttribute("ParentID")
+		end)
+		local isStore = (okPid and pid == "MysteryStore")
 		for g in pairs(SQ.GROUPS) do
 			local hit = false
 			for _, kw in ipairs(SQ.GROUPS[g]) do
-				if string.find(low, kw, 1, true) then
+				if string.find(low, kw, 1, true) or string.find(dispLow, kw, 1, true) then
 					hit = true
 					break
 				end
+			end
+			-- Anything tagged ParentID="MysteryStore" is a real Squishy machine.
+			if not hit and isStore and g == "machine" then
+				hit = true
 			end
 			if hit then
 				found[g][#found[g] + 1] = inst
@@ -6896,7 +6977,7 @@ function SQ.tap(inst, label)
 		return true
 	end
 	-- Fall back to a direct descendant detector, same as the event engine.
-	local ok2 = pcall(function()
+	local ok2, hit2 = pcall(function()
 		for _, d in ipairs(inst:GetDescendants()) do
 			if d:IsA("ProximityPrompt") and fireproximityprompt then
 				fireproximityprompt(d)
@@ -6908,9 +6989,20 @@ function SQ.tap(inst, label)
 		end
 		return false
 	end)
-	if ok2 then
+	if ok2 and hit2 then
 		SQ.status = "Tapped " .. tostring(label or inst.Name) .. " (descendant)"
 		return true
+	end
+	-- Machines in the Squishy dump have no prompt and no ClickDetector, so the
+	-- last real mechanism is the matching RemoteEvent.
+	for g in pairs(SQ.GROUPS) do
+		if SQ.matches(inst.Name, g) then
+			local okR, rname = SQ.fireRemote(g)
+			if okR then
+				SQ.status = "Fired remote " .. tostring(rname) .. " for " .. tostring(label or inst.Name)
+				return true
+			end
+		end
 	end
 	SQ.status = "No tap mechanism on " .. tostring(label or inst.Name)
 	return false
@@ -7007,6 +7099,9 @@ function SQ.doCombine(now)
 end
 
 -- Priority 4: step on the next shop level pad.
+-- If no explicit *Pad exists, the dump shows booth models named Level1..N, so
+-- we walk to the nearest Level model and stand on it (that is how the shop
+-- level advances in game).
 function SQ.doLevel(now)
 	if not SQ.toggles.level then
 		return false
@@ -7014,6 +7109,23 @@ function SQ.doLevel(now)
 	local pad, d = SQ.nearest("level")
 	if not pad then
 		return false
+	end
+	-- Prefer something that really is a pad over a booth shell.
+	local bestPad
+	for _, inst in ipairs(SQ.list("level")) do
+		local nm = string.lower(inst.Name)
+		if string.find(nm, "pad", 1, true) then
+			bestPad = inst
+			break
+		end
+	end
+	if bestPad then
+		pad = bestPad
+		local p = UI.FarmX.posOf(pad)
+		local root = getRoot()
+		if p and root then
+			d = (p - root.Position).Magnitude
+		end
 	end
 	if d and d > 8 then
 		if now - SQ.lastMove > 0.5 then
@@ -7063,7 +7175,9 @@ end
 
 -- Priority 6: buy decor / upgrades when standing at the register.
 function SQ.doBuy(now, group, statKey, label)
-	if not SQ.toggles[statKey == "decor" and "decor" or "upgrade"] then
+	local toggleKey = (statKey == "decor") and "decor" or "upgrade"
+	local statName = (statKey == "decor") and "decor" or "upgrades"
+	if not SQ.toggles[toggleKey] then
 		return false
 	end
 	local inst, d = SQ.nearest(group)
@@ -7081,20 +7195,52 @@ function SQ.doBuy(now, group, statKey, label)
 	if now - SQ.lastAct >= 1.5 then
 		SQ.lastAct = now
 		if SQ.tap(inst, label) then
-			SQ.stats[statKey] = (SQ.stats[statKey] or 0) + 1
+			SQ.stats[statName] = (SQ.stats[statName] or 0) + 1
 		end
 	end
 	return true
 end
 
 -- Priority 7: stand on the Stock Pad so the booth keeps selling.
+-- The dump shows StockPad has attribute CanStock; when it is false the booth
+-- has nothing to stock, so we report that instead of pretending to work.
 function SQ.doStock(now)
 	if not SQ.toggles.stock then
 		return false
 	end
-	local pad = SQ.list("stock")[1]
+	local pad
+	for _, inst in ipairs(SQ.list("stock")) do
+		if string.find(string.lower(inst.Name), "stockpad", 1, true) then
+			pad = inst
+			break
+		end
+	end
+	pad = pad or SQ.list("stock")[1]
 	if not pad then
 		return false
+	end
+	local okC, canStock = pcall(function()
+		return pad:GetAttribute("CanStock")
+	end)
+	if okC and canStock == false then
+		-- Try the StockButton models under Base1..Base5 first.
+		local btn = SQ.list("stockbutton")[1]
+		if btn then
+			if now - SQ.lastAct >= SQ.actDelay then
+				SQ.lastAct = now
+				if SQ.tap(btn, "StockButton") then
+					SQ.stats.stocks = (SQ.stats.stocks or 0) + 1
+				end
+			end
+			SQ.status = "StockPad CanStock=false - pressing StockButton for boxes"
+			return true
+		end
+		-- Nothing to stock: keep the farm running so Blind Boxes drop.
+		if UI.FarmX and not UI.FarmX.on then
+			pcall(UI.FarmX.start)
+		end
+		SQ.status = "StockPad CanStock=false (no boxes) - farming for Blind Boxes"
+		return true
 	end
 	local p = UI.FarmX.posOf(pad)
 	local root = getRoot()
@@ -7110,7 +7256,7 @@ function SQ.doStock(now)
 		SQ.status = string.format("Going to Stock Pad (%.0f studs)", d)
 		return true
 	end
-	SQ.status = "Stocking booth (standing on Stock Pad)"
+	SQ.status = "Stocking booth (standing on StockPad, CanStock=true)"
 	return true
 end
 
@@ -7155,6 +7301,12 @@ function SQ.update()
 	if SQ.doGift(now) then
 		return
 	end
+	if SQ.doBuy(now, "decor", "decor", "Decor Merchant") then
+		return
+	end
+	if SQ.doBuy(now, "upgrade", "upgrade", "Upgrade Register") then
+		return
+	end
 	if SQ.phase == "stock" then
 		if SQ.doStock(now) then
 			return
@@ -7196,7 +7348,7 @@ end
 
 function SQ.summary()
 	local parts = {}
-	for _, g in ipairs({ "stock", "combine", "level", "upgrade", "decor", "booth", "collector", "gift", "box", "locked" }) do
+	for _, g in ipairs({ "stock", "combine", "level", "upgrade", "decor", "booth", "collector", "gift", "box", "locked", "machine", "stockbutton" }) do
 		parts[#parts + 1] = g .. "=" .. tostring(#SQ.list(g))
 	end
 	return table.concat(parts, "  ")
@@ -7207,40 +7359,55 @@ function SQ.dump()
 	local function add(l)
 		out[#out + 1] = l
 	end
-	add("=== HN SQUISHY EVENT DUMP ===")
+	add("=== HN SQUISHY EVENT DUMP v2 ===")
 	add("Game: " .. tostring(game.Name) .. " | PlaceId: " .. tostring(game.PlaceId))
 	add("Player: " .. player.Name)
 	add("")
 	SQ.scan(true)
-	for _, g in ipairs({ "stock", "combine", "level", "upgrade", "decor", "pedestal", "booth", "collector", "gift", "box", "locked" }) do
-		local list = SQ.list(g)
-		add("--- group " .. g .. " (" .. tostring(#list) .. ") ---")
-		local shown = 0
-		for _, inst in ipairs(list) do
-			shown = shown + 1
-			if shown <= 12 then
-				local attrs = {}
-				pcall(function()
-					for k, v in pairs(inst:GetAttributes()) do
-						attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
-					end
-				end)
-				local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
-				local click = inst:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
-				local p = UI.FarmX.posOf(inst)
-				add("  " .. inst.ClassName .. " : " .. inst.Name
-					.. " | parent=" .. tostring(inst.Parent and inst.Parent.Name)
-					.. " | prompt=" .. tostring(prompt)
-					.. " | click=" .. tostring(click)
-					.. " | pos=" .. (p and string.format("%.0f,%.0f,%.0f", p.X, p.Y, p.Z) or "?")
-					.. " | attrs=" .. table.concat(attrs, ","))
+	-- Missing groups first, so even a truncated paste still carries the data
+	-- that actually matters (level / collector / gift / box / locked).
+	local order = { "level", "collector", "gift", "box", "locked",
+		"stock", "combine", "upgrade", "decor", "pedestal", "booth", "machine", "stockbutton" }
+	local MAX_LINES = 260
+	local function short(inst)
+		local attrs = {}
+		pcall(function()
+			for k, v in pairs(inst:GetAttributes()) do
+				attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
 			end
-		end
-		add("")
+		end)
+		local prompt = inst:FindFirstChildWhichIsA("ProximityPrompt", true) ~= nil
+		local click = inst:FindFirstChildWhichIsA("ClickDetector", true) ~= nil
+		local p = UI.FarmX.posOf(inst)
+		return string.format("%s:%s | parent=%s | pr=%d ck=%d | %s,%s,%s | %s",
+			inst.ClassName, inst.Name,
+			tostring(inst.Parent and inst.Parent.Name),
+			prompt and 1 or 0, click and 1 or 0,
+			p and string.format("%.0f", p.X) or "?",
+			p and string.format("%.0f", p.Y) or "?",
+			p and string.format("%.0f", p.Z) or "?",
+			table.concat(attrs, ","))
 	end
-	add("--- workspace children ---")
-	for _, ch in ipairs(workspace:GetChildren()) do
-		add("  " .. ch.ClassName .. " : " .. ch.Name)
+	for _, g in ipairs(order) do
+		local list = SQ.list(g)
+		add("--- " .. g .. " (" .. tostring(#list) .. ") ---")
+		for _, inst in ipairs(list) do
+			if #out >= MAX_LINES then
+				add("... TRUNCATED at " .. tostring(MAX_LINES) .. " lines")
+				break
+			end
+			add("  " .. short(inst))
+		end
+		if #out >= MAX_LINES then
+			break
+		end
+	end
+	add("")
+	add("--- remotes (" .. tostring(#SQ.remotes()) .. ") ---")
+	for _, r in ipairs(SQ.remotes()) do
+		if #out < MAX_LINES + 40 then
+			add("  " .. r.ClassName .. ":" .. r.Name)
+		end
 	end
 	return table.concat(out, "\n")
 end
