@@ -1,8 +1,8 @@
 --[[
-    HoangNamCuToHub v13.2 FIX (CHILLING)  -  HN FIX LAG (pet grid + reader v4)
+    HoangNamCuToHub v13.3 FIX (CHILLING)  -  HN FIX LAG (Zone Reader + Fast Pet + Multi-Tap Farm)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
-    Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook
+    Tabs     : Main | Farm | Info | Server | Rank | Optimize | Settings | Webhook
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
@@ -19,12 +19,13 @@ local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local VirtualUser = game:GetService("VirtualUser")
 local Stats = game:GetService("Stats")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local player = Players.LocalPlayer
 local env = (getgenv and getgenv()) or _G
 local startTime = os.time()
 
--- Clean up previous instance cleanly before starting v13.2 FIX
+-- Clean up previous instance cleanly before starting v13.3 FIX
 if env.HoangNamCuToHubCleanup then
 	pcall(env.HoangNamCuToHubCleanup)
 end
@@ -193,6 +194,33 @@ local function getPing()
 		return math.floor(p * 1000 + 0.5)
 	end
 	return nil
+end
+
+local moduleCache = {}
+local function safeRequire(inst)
+	if typeof(inst) ~= "Instance" or not inst:IsA("ModuleScript") then
+		return nil
+	end
+	if moduleCache[inst] ~= nil then
+		return moduleCache[inst] or nil
+	end
+	local ok, mod = pcall(require, inst)
+	if ok and mod ~= nil then
+		moduleCache[inst] = mod
+		return mod
+	end
+	moduleCache[inst] = false
+	return nil
+end
+
+local function libraryFolder()
+	return ReplicatedStorage:FindFirstChild("Library")
+end
+
+local function libraryClientModule(name)
+	local lib = libraryFolder()
+	local client = lib and lib:FindFirstChild("Client")
+	return client and client:FindFirstChild(name)
 end
 
 ------------------------------------------------------------------
@@ -397,7 +425,6 @@ local function pulseAntiAfk(reason)
 		VirtualUser:ClickButton2(Vector2.new(0, 0), camCf)
 	end)
 
-	-- Only nudge camera when not in Fly, camera is not Scriptable, and 3D rendering is active
 	local rendering3D = true
 	pcall(function()
 		rendering3D = RunService:Is3dRenderingEnabled()
@@ -479,7 +506,6 @@ local function rawSet(i, p, v)
 	i[p] = v
 end
 
--- Records original value once per (instance, property) to avoid duplicate entries
 local function setProp(F, inst, prop, value)
 	local tracked = F.tracked[inst]
 	if tracked and tracked[prop] then
@@ -546,7 +572,6 @@ local function ensureAddConn()
 	if addConn then
 		return
 	end
-	-- Single shared listener + throttled micro-batch worker so newly spawned objects never spike FPS
 	addConn = workspace.DescendantAdded:Connect(function(inst)
 		if not inst or pendingSet[inst] then
 			return
@@ -665,7 +690,6 @@ local function totalChanges()
 	return n
 end
 
--- ---- Optimizer feature implementations ----
 local EFFECT_SET = {
 	ParticleEmitter = true,
 	Trail = true,
@@ -772,7 +796,6 @@ local function playersInst(inst, F)
 	end
 end
 
--- PS99 Lootbag & Coin Drop visual reducer (strictly scoped to __THINGS / drop folders)
 local function isPS99DropVisual(inst, keywords)
 	local things = workspace:FindFirstChild("__THINGS")
 	local inThings = things and inst:IsDescendantOf(things)
@@ -820,7 +843,6 @@ local function coinDropInst(inst, F)
 	applyDropVisualReduction(inst, F, { "coindrop", "coindrops", "currencydrop", "orb", "orbs" })
 end
 
--- Safe by default: does NOT hide map or important gameplay geometry automatically
 local OPTIONS = {
 	{ label = "Disable Global & Part Shadows", inst = shadowsInst, glob = shadowsGlobal, default = true, ultra = true },
 	{ label = "Disable Particles, Trails & Beams", inst = effectsInst, glob = effectsGlobal, default = true, ultra = true },
@@ -848,33 +870,10 @@ local function refreshOptimizer()
 end
 
 ------------------------------------------------------------------
--- 4. Equipped Pets Reader (v4 - Strictly Verified Equipped Only)
+-- 4. Fast Save / Zone / Pet Reader (PS99 Client Data)
 ------------------------------------------------------------------
-local PetDiag = { text = "", list = {}, total = 0, statusCode = "No Data" }
-local getEquippedPets, getPetInventorySummary
-
+local getSaveData
 do
-	local function safeRequire(inst)
-		if typeof(inst) ~= "Instance" or not inst:IsA("ModuleScript") then
-			return nil
-		end
-		local ok, mod = pcall(require, inst)
-		if ok then
-			return mod
-		end
-		return nil
-	end
-
-	local function libraryFolder()
-		return game:GetService("ReplicatedStorage"):FindFirstChild("Library")
-	end
-
-	local function libraryClientModule(name)
-		local lib = libraryFolder()
-		local client = lib and lib:FindFirstChild("Client")
-		return client and client:FindFirstChild(name)
-	end
-
 	local function callGet(mod)
 		if type(mod) ~= "table" or mod.Get == nil then
 			return nil
@@ -899,11 +898,11 @@ do
 		if type(getgc) ~= "function" then
 			return nil
 		end
-		local now = os.time()
-		if gcCache.data and now - gcCache.t < 60 then
+		local now = os.clock()
+		if gcCache.data and now - gcCache.t < 45 then
 			return gcCache.data
 		end
-		if not gcCache.data and now - gcCache.t < 30 then
+		if not gcCache.data and now - gcCache.t < 15 then
 			return nil
 		end
 		gcCache.t = now
@@ -928,7 +927,7 @@ do
 		return gcCache.data
 	end
 
-	local function getSaveData()
+	function getSaveData()
 		local data = callGet(safeRequire(libraryClientModule("Save")))
 		if data then
 			return data, "Library.Client.Save"
@@ -950,7 +949,184 @@ do
 		end
 		return nil, nil
 	end
+end
 
+-- Live Zone Reader (Zone 1, Zone Event, Current Map Area)
+local ZoneInfo = {
+	display = "Detecting...",
+	rawId = nil,
+	isEvent = false,
+	source = "none",
+}
+
+local function formatZoneValue(val, isEventHint)
+	if val == nil then
+		return nil
+	end
+	if type(val) == "table" then
+		local id = val.Id or val.id or val.ZoneId or val.Name or val.name or val.DisplayName or val.Title
+		local num = val.ZoneNumber or val.Number or val.Index or val.Tier
+		if id ~= nil then
+			local s = tostring(id)
+			if num and not string.find(s, tostring(num), 1, true) then
+				return "Zone " .. tostring(num) .. " (" .. s .. ")"
+			end
+			return s
+		end
+		if num ~= nil then
+			return "Zone " .. tostring(num)
+		end
+		return nil
+	end
+	local s = tostring(val)
+	if s == "" then
+		return nil
+	end
+	local numOnly = s:match("^%d+$")
+	if numOnly then
+		return "Zone " .. numOnly
+	end
+	if isEventHint and not string.find(string.lower(s), "event", 1, true) then
+		return "Zone Event (" .. s .. ")"
+	end
+	return s
+end
+
+local function updateCurrentZone()
+	local bestZone = nil
+	local isEvent = false
+	local source = "none"
+
+	-- 1) Check EventCmds / Event modules first if player is inside an active event zone
+	for _, modName in ipairs({ "EventCmds", "EventZoneCmds", "EventMapCmds" }) do
+		local mod = safeRequire(libraryClientModule(modName))
+		if type(mod) == "table" then
+			for _, fnName in ipairs({ "GetCurrentZone", "GetZone", "GetActiveZone", "GetCurrentEvent", "InEvent" }) do
+				if type(mod[fnName]) == "function" then
+					local ok, res = pcall(mod[fnName])
+					if ok and res ~= nil and res ~= false then
+						if res == true then
+							isEvent = true
+						else
+							local fmt = formatZoneValue(res, true)
+							if fmt then
+								bestZone = fmt
+								isEvent = true
+								source = modName .. "." .. fnName
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+		if bestZone then
+			break
+		end
+	end
+
+	-- 2) Check MapCmds / ZoneCmds (standard PS99 client zone modules)
+	if not bestZone then
+		for _, modName in ipairs({ "MapCmds", "ZoneCmds", "WorldCmds", "AreaCmds" }) do
+			local mod = safeRequire(libraryClientModule(modName))
+			if type(mod) == "table" then
+				for _, fnName in ipairs({ "GetCurrentZone", "GetZone", "GetPlayerZone", "GetMaxZone" }) do
+					if type(mod[fnName]) == "function" then
+						local ok, res = pcall(mod[fnName])
+						if ok and res ~= nil then
+							local fmt = formatZoneValue(res, false)
+							if fmt then
+								bestZone = fmt
+								source = modName .. "." .. fnName
+								if string.find(string.lower(fmt), "event", 1, true) then
+									isEvent = true
+								end
+								break
+							end
+						end
+					end
+				end
+			end
+			if bestZone then
+				break
+			end
+		end
+	end
+
+	-- 3) Check Player attributes / values
+	if not bestZone then
+		for _, attr in ipairs({ "CurrentZone", "Zone", "ZoneId", "EventZone", "Area", "MapZone" }) do
+			local ok, v = pcall(function()
+				return player:GetAttribute(attr)
+			end)
+			if ok and v ~= nil and tostring(v) ~= "" then
+				local ev = string.find(string.lower(attr), "event", 1, true) ~= nil
+				bestZone = formatZoneValue(v, ev)
+				isEvent = ev or string.find(string.lower(tostring(bestZone)), "event", 1, true) ~= nil
+				source = "PlayerAttr." .. attr
+				break
+			end
+		end
+	end
+
+	-- 4) Check workspace.__THINGS.Breakables ZoneId attributes or __MAP active folder
+	if not bestZone then
+		local things = workspace:FindFirstChild("__THINGS")
+		local brkFolder = things and things:FindFirstChild("Breakables")
+		if brkFolder then
+			local kids = brkFolder:GetChildren()
+			for i = 1, math.min(#kids, 15) do
+				local item = kids[i]
+				local okZ, z = pcall(function()
+					return item:GetAttribute("ZoneId") or item:GetAttribute("Zone") or item:GetAttribute("Area")
+				end)
+				if okZ and z ~= nil and tostring(z) ~= "" then
+					bestZone = formatZoneValue(z, false)
+					isEvent = string.find(string.lower(tostring(bestZone)), "event", 1, true) ~= nil
+					source = "Breakables.ZoneId"
+					break
+				end
+			end
+		end
+	end
+
+	-- 5) Fallback to Save unlocked/current zone if present
+	if not bestZone then
+		local data = getSaveData()
+		if type(data) == "table" then
+			for _, k in ipairs({ "CurrentZone", "Zone", "MaxZone", "UnlockedZones" }) do
+				local v = data[k]
+				if type(v) == "string" or type(v) == "number" then
+					bestZone = formatZoneValue(v, false)
+					source = "Save." .. k
+					break
+				end
+			end
+		end
+	end
+
+	if bestZone then
+		if isEvent and not string.find(string.lower(bestZone), "event", 1, true) then
+			bestZone = "Zone Event | " .. bestZone
+		end
+		ZoneInfo.display = bestZone
+		ZoneInfo.rawId = bestZone
+		ZoneInfo.isEvent = isEvent
+		ZoneInfo.source = source
+	else
+		ZoneInfo.display = "Unknown"
+		ZoneInfo.rawId = nil
+		ZoneInfo.isEvent = false
+		ZoneInfo.source = "none"
+	end
+	return ZoneInfo.display
+end
+
+-- Equipped Pets Reader (v4 - Fast Cached Lookup)
+local PetDiag = { text = "", list = {}, total = 0, statusCode = "No Data" }
+local getEquippedPets, getPetInventorySummary
+
+do
 	local function petName(d)
 		if type(d) ~= "table" then
 			return nil
@@ -1237,7 +1413,7 @@ do
 
 	local invCache = { t = 0, text = nil }
 	function getPetInventorySummary()
-		if os.time() - invCache.t < 20 then
+		if os.time() - invCache.t < 15 then
 			return invCache.text
 		end
 		invCache.t = os.time()
@@ -1274,7 +1450,7 @@ do
 	local iconIndex, iconCache = nil, {}
 	local function buildIconIndex()
 		iconIndex = {}
-		local dir = game:GetService("ReplicatedStorage"):FindFirstChild("__DIRECTORY")
+		local dir = ReplicatedStorage:FindFirstChild("__DIRECTORY")
 		local pets = dir and dir:FindFirstChild("Pets")
 		if not pets then
 			return
@@ -1328,7 +1504,8 @@ do
 			end
 			return s
 		end
-		add("== HN pet debug (v13.2 FIX) ==")
+		add("== HN pet & zone debug (v13.3 FIX) ==")
+		add("Zone: " .. tostring(ZoneInfo.display) .. " (via " .. tostring(ZoneInfo.source) .. ")")
 		add("require: " .. type(require) .. " | getgc: " .. tostring(type(getgc) == "function") .. " | setclipboard: " .. tostring(type(setclipboard) == "function"))
 		local data, via = getSaveData()
 		add("Save: " .. (data and ("OK via " .. tostring(via)) or "NOT readable"))
@@ -1367,74 +1544,200 @@ do
 				add("Inventory.Pet: missing")
 			end
 		end
-		local lib = libraryFolder()
-		local client = lib and lib:FindFirstChild("Client")
-		if client then
-			local names = {}
-			for _, c in ipairs(client:GetChildren()) do
-				names[#names + 1] = c.Name
-			end
-			table.sort(names)
-			add("Library.Client modules: " .. capped(table.concat(names, ", "), 900))
-		else
-			add("Library.Client: not found")
-		end
-		local cmds = safeRequire(libraryClientModule("PetCmds"))
-		if type(cmds) == "table" then
-			local fns = {}
-			for k, v in pairs(cmds) do
-				if type(v) == "function" then
-					fns[#fns + 1] = tostring(k)
-				end
-			end
-			table.sort(fns)
-			add("PetCmds functions: " .. capped(table.concat(fns, ", "), 500))
-			if cmds.GetEquipped ~= nil then
-				local ok, res = pcall(function()
-					return cmds.GetEquipped()
-				end)
-				if ok and type(res) == "table" then
-					local c, first = 0, nil
-					for _, v in pairs(res) do
-						c = c + 1
-						first = first or v
-					end
-					add("GetEquipped entries: " .. tostring(c))
-					if type(first) == "table" then
-						local f = {}
-						for k, v in pairs(first) do
-							f[#f + 1] = tostring(k) .. "=" .. tostring(v)
-						end
-						table.sort(f)
-						add("GetEquipped sample: " .. capped(table.concat(f, ", "), 200))
-					elseif first ~= nil then
-						add("GetEquipped sample: " .. capped(first, 100))
-					end
-				else
-					add("GetEquipped failed")
-				end
-			end
-		else
-			add("PetCmds: not readable")
-		end
-		local things = workspace:FindFirstChild("__THINGS")
-		local wsPets = things and things:FindFirstChild("Pets")
-		if wsPets then
-			local kids = wsPets:GetChildren()
-			add("workspace.__THINGS.Pets children: " .. tostring(#kids))
-			if kids[1] then
-				add("first child: " .. capped(kids[1].Name, 60))
-			end
-		else
-			add("workspace.__THINGS.Pets: not found")
-		end
 		add(PetDiag.text)
 		return table.concat(lines, "\n")
 	end
 end
 
 ------------------------------------------------------------------
--- 5. Verified Event Leaderboard, Clan Rank & Points/Hour
+-- 5. Multi-Tap Breakables Farm Engine (Reads Real Game Data Only)
+------------------------------------------------------------------
+local Farm = {
+	Enabled = false,
+	MultiCount = 5,      -- How many breakables to tap per cycle (1..15)
+	TapRate = 10,        -- Taps per second (1..30)
+	MaxRange = 160,      -- Studs around character
+	NearbyCount = 0,
+	TotalTaps = 0,
+	LastTargetCount = 0,
+	MethodName = "Scanning...",
+	Note = "Idle. Reads breakables from workspace.__THINGS.Breakables.",
+}
+
+local cachedTapInvoker = nil
+local tapSearchTried = false
+
+-- Discovers existing game breakable tap remote/command without inventing fake remotes
+local function resolveBreakableTapper()
+	if cachedTapInvoker then
+		return cachedTapInvoker, Farm.MethodName
+	end
+	if tapSearchTried then
+		return nil, Farm.MethodName
+	end
+	tapSearchTried = true
+
+	-- 1) Check PS99 Client BreakableCmds module if exposed
+	local brkCmds = safeRequire(libraryClientModule("BreakableCmds"))
+	if type(brkCmds) == "table" then
+		for _, fnName in ipairs({ "Tap", "Click", "Damage", "Hit", "Attack" }) do
+			if type(brkCmds[fnName]) == "function" then
+				Farm.MethodName = "BreakableCmds." .. fnName
+				cachedTapInvoker = function(uid, inst)
+					pcall(brkCmds[fnName], uid, inst)
+				end
+				return cachedTapInvoker, Farm.MethodName
+			end
+		end
+	end
+
+	-- 2) Check PS99 Network module (Library.Client.Network)
+	local netMod = safeRequire(libraryClientModule("Network"))
+	if type(netMod) == "table" and type(netMod.Fire) == "function" then
+		local netFolder = ReplicatedStorage:FindFirstChild("Network")
+		local candidateName = nil
+		if netFolder then
+			for _, obj in ipairs(netFolder:GetChildren()) do
+				local low = string.lower(obj.Name)
+				if string.find(low, "breakable", 1, true) and (string.find(low, "tap", 1, true) or string.find(low, "click", 1, true) or string.find(low, "damage", 1, true)) then
+					candidateName = obj.Name
+					break
+				end
+			end
+		end
+		if candidateName then
+			Farm.MethodName = "Network.Fire(" .. candidateName .. ")"
+			cachedTapInvoker = function(uid)
+				pcall(netMod.Fire, candidateName, uid)
+			end
+			return cachedTapInvoker, Farm.MethodName
+		end
+	end
+
+	-- 3) Direct existing RemoteEvent / RemoteFunction inside ReplicatedStorage.Network
+	local netFolder = ReplicatedStorage:FindFirstChild("Network")
+	if netFolder then
+		for _, obj in ipairs(netFolder:GetDescendants()) do
+			if obj:IsA("RemoteEvent") or obj:IsA("UnreliableRemoteEvent") then
+				local low = string.lower(obj.Name)
+				if string.find(low, "breakable", 1, true) and (string.find(low, "tap", 1, true) or string.find(low, "click", 1, true) or string.find(low, "damage", 1, true)) then
+					Farm.MethodName = "Remote:" .. obj.Name
+					cachedTapInvoker = function(uid)
+						pcall(function()
+							obj:FireServer(uid)
+						end)
+					end
+					return cachedTapInvoker, Farm.MethodName
+				end
+			end
+		end
+	end
+
+	Farm.MethodName = "Not Found (Game Remote Unexposed)"
+	return nil, Farm.MethodName
+end
+
+local function getBreakablePosition(inst)
+	if inst:IsA("BasePart") then
+		return inst.Position
+	end
+	if inst:IsA("Model") then
+		if inst.PrimaryPart then
+			return inst.PrimaryPart.Position
+		end
+		local ok, cf = pcall(function()
+			return inst:GetBoundingBox()
+		end)
+		if ok and typeof(cf) == "CFrame" then
+			return cf.Position
+		end
+		local part = inst:FindFirstChildWhichIsA("BasePart", true)
+		if part then
+			return part.Position
+		end
+	end
+	return nil
+end
+
+local function getNearbyBreakables(limit)
+	local things = workspace:FindFirstChild("__THINGS")
+	local brkFolder = things and things:FindFirstChild("Breakables")
+	if not brkFolder then
+		Farm.NearbyCount = 0
+		return {}
+	end
+	local root = getRoot()
+	local origin = root and root.Position or nil
+	local candidates = {}
+
+	for _, item in ipairs(brkFolder:GetChildren()) do
+		if item and item.Parent then
+			local uid = tonumber(item.Name) or item.Name
+			local pos = getBreakablePosition(item)
+			local dist = (origin and pos) and (pos - origin).Magnitude or 0
+			if not origin or not pos or dist <= Farm.MaxRange then
+				candidates[#candidates + 1] = {
+					uid = uid,
+					inst = item,
+					dist = dist,
+				}
+			end
+		end
+	end
+
+	Farm.NearbyCount = #candidates
+	table.sort(candidates, function(a, b)
+		return a.dist < b.dist
+	end)
+
+	local picked = {}
+	for i = 1, math.min(#candidates, limit) do
+		picked[#picked + 1] = candidates[i]
+	end
+	return picked
+end
+
+local farmLoopToken = 0
+local function setFarmEnabled(on)
+	Farm.Enabled = on and true or false
+	farmLoopToken = farmLoopToken + 1
+	local myToken = farmLoopToken
+
+	if not Farm.Enabled then
+		Farm.Note = "OFF"
+		return
+	end
+
+	task.spawn(function()
+		while Farm.Enabled and State.Alive and myToken == farmLoopToken do
+			local tapFn, methodLabel = resolveBreakableTapper()
+			local targets = getNearbyBreakables(Farm.MultiCount)
+			Farm.LastTargetCount = #targets
+
+			if not tapFn then
+				Farm.Note = "No valid game Tap remote exposed (" .. tostring(methodLabel) .. ")."
+				task.wait(1)
+			elseif #targets == 0 then
+				Farm.Note = "Scanning breakables in " .. tostring(ZoneInfo.display) .. " (0 in range)."
+				task.wait(0.35)
+			else
+				for _, t in ipairs(targets) do
+					if not Farm.Enabled or not State.Alive or myToken ~= farmLoopToken then
+						break
+					end
+					tapFn(t.uid, t.inst)
+					Farm.TotalTaps = Farm.TotalTaps + 1
+				end
+				Farm.Note = "Active: " .. tostring(#targets) .. " breakables | " .. tostring(Farm.TapRate) .. " taps/s"
+				local interval = 1 / math.clamp(Farm.TapRate, 1, 30)
+				task.wait(interval)
+			end
+		end
+	end)
+end
+
+------------------------------------------------------------------
+-- 6. Verified Event Leaderboard, Clan Rank & Points/Hour
 ------------------------------------------------------------------
 local UI = {}
 local refreshRankUI = function() end
@@ -1526,8 +1829,6 @@ local function isTextObj(d)
 	return d:IsA("TextLabel") or d:IsA("TextButton")
 end
 
--- Parses structured leaderboard rows inside a SurfaceGui / BillboardGui / ScreenGui container.
--- Sorts by verified numeric score descending when scores exist; never uses GUI child index as rank.
 local function evaluateLeaderboardGui(board, targetNames, requireScore)
 	local containers = { board }
 	for _, d in ipairs(board:GetDescendants()) do
@@ -1755,7 +2056,7 @@ local function rankText(r)
 end
 
 ------------------------------------------------------------------
--- 6. Server Hop (Real Public API Servers Only) & Rejoin
+-- 7. Server Hop (Real Public API Servers Only) & Rejoin
 ------------------------------------------------------------------
 local function setServerStatus(t)
 	if UI.serverStatus then
@@ -1849,7 +2150,7 @@ connect(TeleportService.TeleportInitFailed, function(_, result, msg)
 end)
 
 ------------------------------------------------------------------
--- 7. GUI Construction (CHILLING: Deep Violet & Mint, Mobile-Responsive)
+-- 8. GUI Construction (CHILLING: Deep Violet & Mint, Mobile-Responsive)
 ------------------------------------------------------------------
 local WHITE = Color3.fromRGB(255, 255, 255)
 local C = {
@@ -2019,7 +2320,7 @@ local ovTitle = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 34),
 	BackgroundTransparency = 1,
-	Text = "HN FIX LAG  |  CHILLING V13 FIX",
+	Text = "HN FIX LAG  |  CHILLING V13.3 FIX",
 	Font = FONT_BLACK,
 	TextSize = 22,
 	LayoutOrder = ord(ovPanel),
@@ -2088,6 +2389,7 @@ local function addOvRow(label)
 end
 
 local ovPlayer = addOvRow("Player")
+local ovZone = addOvRow("Current Zone")
 local ovUptime = addOvRow("Uptime")
 local ovFps = addOvRow("FPS")
 local ovPing = addOvRow("Ping")
@@ -2099,7 +2401,7 @@ local ovPetsHeader = make("TextLabel", {
 	ZIndex = 52,
 	Size = UDim2.new(1, 0, 0, 20),
 	BackgroundTransparency = 1,
-	Text = "Equipped Pets (reader v4)",
+	Text = "Equipped Pets (Fast Reader)",
 	Font = FONT_BLACK,
 	TextSize = 14,
 	TextXAlignment = LEFT,
@@ -2158,6 +2460,13 @@ local function applyScreenMode()
 	ovPets.TextColor3 = valueColor
 	ovPetsHeader.TextColor3 = titleColor
 
+	if on then
+		updateCurrentZone()
+		if UI.refreshPets then
+			UI.refreshPets()
+		end
+	end
+
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not on)
 	end)
@@ -2170,7 +2479,7 @@ end
 local vpSize = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(800, 600)
 local isSmallScreen = vpSize.X < 620 or vpSize.Y < 420
 local WIDTH = isSmallScreen and math.clamp(math.floor(vpSize.X * 0.92), 340, 520) or 560
-local HEIGHT = isSmallScreen and math.clamp(math.floor(vpSize.Y * 0.80), 270, 320) or 326
+local HEIGHT = isSmallScreen and math.clamp(math.floor(vpSize.Y * 0.82), 280, 336) or 342
 local SIDEBAR_W = isSmallScreen and 112 or 136
 local CONTENT_X = SIDEBAR_W + 8
 local CONTENT_W = WIDTH - CONTENT_X - 8
@@ -2239,7 +2548,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 44, 13),
 	Position = UDim2.fromOffset(44, 25),
 	BackgroundTransparency = 1,
-	Text = "CHILLING V13 FIX",
+	Text = "CHILLING V13.3",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 9,
@@ -2259,17 +2568,17 @@ make("TextLabel", {
 }, sidebar)
 
 -- User Chip at bottom of sidebar
-local chipH = 38
+local chipH = 36
 local chip = make("Frame", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 14, chipH),
-	Position = UDim2.fromOffset(7, HEIGHT - chipH - 7),
+	Position = UDim2.fromOffset(7, HEIGHT - chipH - 6),
 	BackgroundColor3 = C.card,
 	BorderSizePixel = 0,
 }, sidebar)
 corner(chip, 9)
 stroke(chip, C.cardStroke, 1, 0.5)
 local avatar = make("Frame", {
-	Size = UDim2.fromOffset(24, 24),
+	Size = UDim2.fromOffset(22, 22),
 	Position = UDim2.fromOffset(7, 7),
 	BackgroundColor3 = WHITE,
 	BorderSizePixel = 0,
@@ -2282,11 +2591,11 @@ make("TextLabel", {
 	Text = string.upper(string.sub(player.Name, 1, 1)),
 	TextColor3 = C.dark,
 	Font = FONT_BLACK,
-	TextSize = 13,
+	TextSize = 12,
 }, avatar)
 make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 50, 14),
-	Position = UDim2.fromOffset(36, 5),
+	Size = UDim2.fromOffset(SIDEBAR_W - 48, 13),
+	Position = UDim2.fromOffset(34, 4),
 	BackgroundTransparency = 1,
 	Text = player.Name,
 	TextColor3 = C.text,
@@ -2296,8 +2605,8 @@ make("TextLabel", {
 	TextTruncate = Enum.TextTruncate.AtEnd,
 }, chip)
 make("TextLabel", {
-	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
-	Position = UDim2.fromOffset(36, 20),
+	Size = UDim2.fromOffset(SIDEBAR_W - 48, 12),
+	Position = UDim2.fromOffset(34, 18),
 	BackgroundTransparency = 1,
 	Text = "PS99 Client",
 	TextColor3 = C.ice2,
@@ -2363,13 +2672,13 @@ stroke(hideBtn, C.cardStroke, 1, 0.4)
 makeDraggable(header, main, nil)
 makeDraggable(sidebar, main, nil)
 
--- Sidebar Navigation
-local TAB_NAMES = { "Main", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook" }
+-- Sidebar Navigation (8 Tabs including Farm)
+local TAB_NAMES = { "Main", "Farm", "Info", "Server", "Rank", "Optimize", "Settings", "Webhook" }
 local pages, navButtons = {}, {}
-local navTop = 60
-local navBottom = HEIGHT - chipH - 12
+local navTop = 58
+local navBottom = HEIGHT - chipH - 10
 local navStep = math.floor((navBottom - navTop) / #TAB_NAMES)
-local navBtnH = math.max(20, navStep - 3)
+local navBtnH = math.max(18, navStep - 2)
 
 for i, name in ipairs(TAB_NAMES) do
 	local sf = make("ScrollingFrame", {
@@ -2397,19 +2706,19 @@ for i, name in ipairs(TAB_NAMES) do
 		Text = name,
 		TextColor3 = C.muted,
 		Font = FONT_BOLD,
-		TextSize = isSmallScreen and 11 or 12,
+		TextSize = isSmallScreen and 10 or 11,
 		TextXAlignment = LEFT,
 		AutoButtonColor = false,
 	}, sidebar)
 	corner(btn, 7)
-	make("UIPadding", { PaddingLeft = UDim.new(0, 22) }, btn)
+	make("UIPadding", { PaddingLeft = UDim.new(0, 21) }, btn)
 	local dot = make("Frame", {
-		Size = UDim2.fromOffset(7, 7),
-		Position = UDim2.fromOffset(14, y + math.floor((navBtnH - 7) / 2)),
+		Size = UDim2.fromOffset(6, 6),
+		Position = UDim2.fromOffset(13, y + math.floor((navBtnH - 6) / 2)),
 		BackgroundColor3 = C.ice2,
 		BorderSizePixel = 0,
 	}, sidebar)
-	corner(dot, 4)
+	corner(dot, 3)
 	navButtons[i] = { btn = btn, dot = dot }
 end
 
@@ -2659,7 +2968,7 @@ local function addButtonPair(card, textA, textB, colorA, colorB)
 	return a, b
 end
 
-local function addStepper(card, labelText, initial, step, onChange)
+local function addStepper(card, labelText, initial, step, onChange, minVal, maxVal)
 	local row = newRow(card, 26)
 	make("TextLabel", {
 		Size = UDim2.new(1, -126, 1, 0),
@@ -2703,7 +3012,7 @@ local function addStepper(card, labelText, initial, step, onChange)
 
 	local value = initial
 	local function apply(n)
-		value = sanitize(n, value, 1, 1e6)
+		value = sanitize(n, value, minVal or 1, maxVal or 1e6)
 		box.Text = tostring(value)
 		onChange(value)
 	end
@@ -2813,16 +3122,65 @@ do
 end
 
 ------------------------------------------------------------------
--- Page 2: Info
+-- Page 2: Farm (Multi-Tap Breakables from Game Data)
 ------------------------------------------------------------------
 do
-	local pInfo = pages[2]
+	local pFarm = pages[2]
 
-	local cPlayer = newCard(pInfo, "Player Details")
+	local cFarm = newCard(pFarm, "Multi-Tap Breakables (Game Data)")
+	UI.farmSwitch = addSwitch(cFarm, "Enable Multi-Tap Breakables", false, function(on)
+		setFarmEnabled(on)
+		if UI.farmStatus then
+			UI.farmStatus.Text = Farm.Note
+		end
+	end)
+	addStepper(cFarm, "Breakables / Cycle", Farm.MultiCount, 1, function(v)
+		Farm.MultiCount = v
+	end, 1, 15)
+	addStepper(cFarm, "Tap Speed (Taps/s)", Farm.TapRate, 2, function(v)
+		Farm.TapRate = v
+	end, 1, 30)
+	addStepper(cFarm, "Scan Radius (Studs)", Farm.MaxRange, 20, function(v)
+		Farm.MaxRange = v
+	end, 20, 400)
+
+	UI.farmZone = addInfoRow(cFarm, "Active Zone")
+	UI.farmNearby = addInfoRow(cFarm, "Breakables in Range")
+	UI.farmMethod = addInfoRow(cFarm, "Game Tap Hook")
+	UI.farmTaps = addInfoRow(cFarm, "Session Taps")
+	UI.farmStatus = addText(cFarm, Farm.Note, C.text)
+
+	local rescanFarmBtn = addButton(cFarm, "Re-detect Game Tap Remote & Zone", C.ice2, C.dark)
+	connect(rescanFarmBtn.Activated, function()
+		cachedTapInvoker = nil
+		tapSearchTried = false
+		resolveBreakableTapper()
+		updateCurrentZone()
+		getNearbyBreakables(Farm.MultiCount)
+		if UI.farmMethod then
+			UI.farmMethod.Text = Farm.MethodName
+		end
+		if UI.farmZone then
+			UI.farmZone.Text = ZoneInfo.display
+		end
+		if UI.farmNearby then
+			UI.farmNearby.Text = tostring(Farm.NearbyCount)
+		end
+	end)
+	addText(cFarm, "Reads breakable UIDs from workspace.__THINGS.Breakables and uses existing game tap remotes only.")
+end
+
+------------------------------------------------------------------
+-- Page 3: Info
+------------------------------------------------------------------
+do
+	local pInfo = pages[3]
+
+	local cPlayer = newCard(pInfo, "Player & Live Zone")
 	addInfoRow(cPlayer, "Username").Text = "@" .. player.Name
 	addInfoRow(cPlayer, "Display Name").Text = player.DisplayName
 	addInfoRow(cPlayer, "User ID").Text = tostring(player.UserId)
-	addInfoRow(cPlayer, "Account Age").Text = tostring(player.AccountAge) .. " days"
+	UI.infoZone = addInfoRow(cPlayer, "Current Zone")
 
 	local cServer = newCard(pInfo, "Game & Server Telemetry")
 	local infoGame = addInfoRow(cServer, "Game", 28, true)
@@ -2836,7 +3194,7 @@ do
 	UI.petsLabel = addText(cPets, "Scanning equipped pets...", C.text)
 	UI.petsDiag = addText(cPets, "", C.muted)
 	local petsBtn = addButton(cPets, "Refresh Equipped Pets", C.ice2, C.dark)
-	local dumpBtn = addButton(cPets, "Copy Pet Debug Info", C.ice, C.dark)
+	local dumpBtn = addButton(cPets, "Copy Pet & Zone Debug Info", C.ice, C.dark)
 
 	local cRoster = newCard(pInfo, "Server Player List")
 	UI.rosterLabel = addText(cRoster, "Loading players...", C.text)
@@ -3009,12 +3367,12 @@ do
 		if wsPets then
 			connect(wsPets.ChildAdded, function()
 				if State.Alive then
-					task.delay(0.35, UI.refreshPets)
+					task.delay(0.2, UI.refreshPets)
 				end
 			end)
 			connect(wsPets.ChildRemoved, function()
 				if State.Alive then
-					task.delay(0.35, UI.refreshPets)
+					task.delay(0.2, UI.refreshPets)
 				end
 			end)
 		end
@@ -3022,12 +3380,12 @@ do
 		if eqFolder then
 			connect(eqFolder.ChildAdded, function()
 				if State.Alive then
-					task.delay(0.35, UI.refreshPets)
+					task.delay(0.2, UI.refreshPets)
 				end
 			end)
 			connect(eqFolder.ChildRemoved, function()
 				if State.Alive then
-					task.delay(0.35, UI.refreshPets)
+					task.delay(0.2, UI.refreshPets)
 				end
 			end)
 		end
@@ -3045,10 +3403,10 @@ do
 end
 
 ------------------------------------------------------------------
--- Page 3: Server
+-- Page 4: Server
 ------------------------------------------------------------------
 do
-	local pServer = pages[3]
+	local pServer = pages[4]
 	local cHop = newCard(pServer, "Server Management")
 	UI.hopPlayers = addInfoRow(cHop, "Current Players")
 	local hopBtn, rejoinBtn = addButtonPair(cHop, "Hop Low Server", "Rejoin Server", C.ice, C.ice2)
@@ -3058,10 +3416,10 @@ do
 end
 
 ------------------------------------------------------------------
--- Page 4: Rank
+-- Page 5: Rank
 ------------------------------------------------------------------
 do
-	local pRank = pages[4]
+	local pRank = pages[5]
 
 	local cBoards = newCard(pRank, "Event & Clan Leaderboards")
 	local rankEvent = addInfoRow(cBoards, "Event Rank")
@@ -3112,7 +3470,6 @@ do
 		setTrackedStat(Points.inst)
 	end)
 
-	-- React promptly when leaderstats values change
 	local function hookLeaderstats(ls)
 		if not ls then
 			return
@@ -3153,10 +3510,10 @@ do
 end
 
 ------------------------------------------------------------------
--- Page 5: Optimize – SUPER FIX LAG
+-- Page 6: Optimize – SUPER FIX LAG
 ------------------------------------------------------------------
 do
-	local pOpt = pages[5]
+	local pOpt = pages[6]
 
 	local cOpt = newCard(pOpt, "SUPER FIX LAG (Client Visual Optimizer)")
 	local ultraBtn = addButton(cOpt, "SUPER FIX LAG – ULTRA MODE", C.ice2, C.dark, 34)
@@ -3224,24 +3581,24 @@ do
 		end
 		applyScreenMode()
 	end)
-	addSwitch(cScreen, "Show Stats on Screen", true, function(on)
+	addSwitch(cScreen, "Show Stats & Zone on Screen", true, function(on)
 		ShowStats = on
 		applyScreenMode()
 	end)
-	addText(cScreen, "Disables 3D rendering while active without affecting Anti AFK. Tap floating HN button to exit.")
+	addText(cScreen, "Auto-reads PS99 Zone (Zone 1, Zone Event...) and Equipped Pets while disabling 3D rendering.")
 end
 
 ------------------------------------------------------------------
--- Page 6: Settings
+-- Page 7: Settings
 ------------------------------------------------------------------
 do
-	local pSet = pages[6]
+	local pSet = pages[7]
 
 	local cMenu = newCard(pSet, "Interface Controls")
 	addText(cMenu, "PC: RightShift toggles menu | F toggles Fly.\nMobile: Tap '-' to minimize into the floating HN button.")
 
 	local cScript = newCard(pSet, "Script Lifecycle")
-	addText(cScript, "Stop Script disables Fly, Speed, Anti-AFK, Optimizer, re-enables 3D Rendering, restores properties, and removes UI cleanly.")
+	addText(cScript, "Stop Script disables Fly, Speed, Anti-AFK, Farm, Optimizer, re-enables 3D Rendering, restores properties, and removes UI cleanly.")
 	local STOP_TEXT = "Stop Script"
 	local stopBtn = addButton(cScript, STOP_TEXT, C.red, WHITE, 30)
 	local pendingStop = false
@@ -3262,10 +3619,10 @@ do
 end
 
 ------------------------------------------------------------------
--- Page 7: Webhook (Verified New Hatches / Drops Only, Zero False Positives)
+-- Page 8: Webhook (Verified New Hatches / Drops Only, Zero False Positives)
 ------------------------------------------------------------------
 do
-	local pWebhook = pages[7]
+	local pWebhook = pages[8]
 	local cHook = newCard(pWebhook, "Discord Webhook Alerts")
 	local webhookUrl = ""
 	local webhookEnabled = false
@@ -3303,7 +3660,7 @@ do
 				title = title,
 				description = body,
 				color = embedColor or 5693636,
-				footer = { text = "HoangNamCuToHub v13.2 FIX | Pet Simulator 99" },
+				footer = { text = "HoangNamCuToHub v13.3 FIX | Pet Simulator 99" },
 				timestamp = DateTime.now():ToIsoDate(),
 			} },
 		})
@@ -3338,7 +3695,7 @@ do
 	connect(testBtn.Activated, function()
 		postWebhook(
 			"HN FIX LAG – Connection Test",
-			"Player: @" .. player.Name .. " (" .. tostring(player.UserId) .. ")\nStatus: Webhook verified.",
+			"Player: @" .. player.Name .. " (" .. tostring(player.UserId) .. ")\nZone: " .. tostring(ZoneInfo.display) .. "\nStatus: Webhook verified.",
 			5693636
 		)
 	end)
@@ -3385,6 +3742,7 @@ do
 			"New " .. kind .. " Pet Verified!",
 			"Account: @" .. player.Name
 				.. "\nRarity: " .. kind
+				.. "\nZone: " .. tostring(ZoneInfo.display)
 				.. "\nVerified Event: " .. cleanMsg
 				.. "\nGame: Pet Simulator 99",
 			16766074
@@ -3414,7 +3772,7 @@ end
 selectTab(1)
 
 ------------------------------------------------------------------
--- 8. Floating HN Button & Keyboard Shortcuts
+-- 9. Floating HN Button & Keyboard Shortcuts
 ------------------------------------------------------------------
 float = make("TextButton", {
 	Name = "FloatHN",
@@ -3474,7 +3832,7 @@ connect(UserInputService.InputBegan, function(input, processed)
 end)
 
 ------------------------------------------------------------------
--- 9. Main Update Loop (Lightweight 1Hz UI Refresh)
+-- 10. Main Update Loop (Lightweight 1Hz UI Refresh)
 ------------------------------------------------------------------
 local curFps = 0
 local fpsAcc, fpsN, secAcc = 0, 0, 0
@@ -3491,11 +3849,32 @@ local function tickSecond()
 	local count = #Players:GetPlayers()
 	local playersText = tostring(count) .. " / " .. tostring(Players.MaxPlayers)
 
+	local zoneText = updateCurrentZone()
+	if UI.infoZone then
+		UI.infoZone.Text = zoneText
+	end
+	if UI.farmZone then
+		UI.farmZone.Text = zoneText
+	end
+
 	UI.infoUptime.Text = upText
 	UI.infoPing.Text = pingText
 	UI.infoFps.Text = tostring(curFps)
 	UI.infoPlayers.Text = playersText
 	UI.hopPlayers.Text = playersText
+
+	if UI.farmNearby then
+		UI.farmNearby.Text = tostring(Farm.NearbyCount)
+	end
+	if UI.farmMethod then
+		UI.farmMethod.Text = Farm.MethodName
+	end
+	if UI.farmTaps then
+		UI.farmTaps.Text = abbr(Farm.TotalTaps)
+	end
+	if UI.farmStatus then
+		UI.farmStatus.Text = Farm.Note
+	end
 
 	if UI.rosterLabel then
 		local roster = {}
@@ -3538,8 +3917,9 @@ local function tickSecond()
 		and ("Status: ACTIVE (" .. tostring(totalChanges()) .. " properties optimized)")
 		or "Status: OFF"
 
+	-- Faster 2-second pet sync + instant event hooks
 	petTimer = petTimer + 1
-	if petTimer >= 6 or UI.lastPets == "" then
+	if petTimer >= 2 or UI.lastPets == "" then
 		petTimer = 0
 		UI.refreshPets()
 	end
@@ -3553,6 +3933,7 @@ local function tickSecond()
 		ovPlayer.Text = (player.DisplayName ~= player.Name)
 			and (player.DisplayName .. " (@" .. player.Name .. ")")
 			or ("@" .. player.Name)
+		ovZone.Text = zoneText
 		ovUptime.Text = upText
 		ovFps.Text = tostring(curFps)
 		ovPing.Text = pingText
@@ -3584,8 +3965,10 @@ end)
 
 -- Initial background scans
 task.spawn(function()
-	task.wait(2)
+	task.wait(1)
 	if State.Alive then
+		updateCurrentZone()
+		resolveBreakableTapper()
 		UI.refreshPets()
 		scanRanks()
 	end
@@ -3598,7 +3981,7 @@ TweenService:Create(main, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.Easing
 }):Play()
 
 ------------------------------------------------------------------
--- 10. Full Cleanup & Restore (Stop Script)
+-- 11. Full Cleanup & Restore (Stop Script)
 ------------------------------------------------------------------
 function cleanup()
 	if not State.Alive then
@@ -3609,6 +3992,7 @@ function cleanup()
 	State.CSpeed = false
 	State.Up = false
 	State.Down = false
+	setFarmEnabled(false)
 	scanGen = scanGen + 1
 	afkPulseToken = afkPulseToken + 1
 	stopFly()
@@ -3665,9 +4049,9 @@ end
 env.HoangNamCuToHubCleanup = cleanup
 
 ------------------------------------------------------------------
--- 11. Startup Toast Notification
+-- 12. Startup Toast Notification
 ------------------------------------------------------------------
-local NOTICE = "HN FIX LAG v13.2 FIX (CHILLING) loaded!"
+local NOTICE = "HN FIX LAG v13.3 FIX (CHILLING) loaded!"
 
 local toast = make("Frame", {
 	Name = "Toast",
