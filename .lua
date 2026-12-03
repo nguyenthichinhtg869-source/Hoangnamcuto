@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.2 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.6 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.1",
+	Text = "HN SCRIPT v14.6",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -4079,7 +4079,8 @@ UI.Farm = {
 	petSpeedSource = "none",
 	petInfWarp = true,
 	petWarpRadius = 5,
-	petInfTick = 0,
+	petInfN = 0,
+	petInfLast = 0,
 	petOwned = setmetatable({}, { __mode = "k" }),
 	petInfMoved = 0,
 	petInfStatus = "off",
@@ -4089,6 +4090,8 @@ UI.Farm = {
 	multiTapAll = false,
 	petFreed = setmetatable({}, { __mode = "k" }),
 	petDamageMode = true,
+	petInfMode = "player",
+	testing = false,
 	tapConfirmed = 0,
 	tapForce = "auto",
 	tapRemote = nil,
@@ -4628,7 +4631,11 @@ function UI.Farm.petDiag()
 		local hum = m:FindFirstChildWhichIsA("Humanoid", true)
 		lines[#lines + 1] = "Has Humanoid: " .. (hum and "yes" or "no")
 		local part = m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart", true)
-		lines[#lines + 1] = "Network owner ok: " .. (UI.Farm.claimPet(m) and "yes" or "no")
+		local owned = UI.Farm.claimPet(m)
+		lines[#lines + 1] = "Network owner ok: " .. (owned and "yes" or "no")
+		if not owned and UI.Farm.claimErr then
+			lines[#lines + 1] = "Owner error: " .. tostring(UI.Farm.claimErr)
+		end
 	end
 	return table.concat(lines, "\n")
 end
@@ -4688,11 +4695,13 @@ function UI.Farm.claimPet(pet)
 			pcall(function()
 				d.CanCollide = false
 			end)
-			local ok = pcall(function()
+			local ok, err = pcall(function()
 				d:SetNetworkOwner(lp)
 			end)
 			if ok then
 				okAny = true
+			else
+				UI.Farm.claimErr = tostring(err)
 			end
 		end
 	end
@@ -4733,29 +4742,46 @@ end
 -- Infinity pet speed: every tick move each pet smoothly toward a ring around
 -- the current breakable. Lerping (instead of snapping the pivot every frame)
 -- removes the vibration and keeps the pets glued to the target.
+-- Pets on this PS99 build are a single server-owned part: the server rewrites
+-- their CFrame every frame, so writing CFrame from the client is pointless.
+-- What actually works is moving the PLAYER onto the breakable, because the pets
+-- follow the character and the server then sees them inside attack range.
+function UI.Farm.findBestBreakable()
+	local all = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
+	local origin = getRoot() and getRoot().Position
+	local bd, best
+	for _, inst in ipairs(all) do
+		if inst.Parent and not UI.FarmX.isBroken(inst) then
+			local p = UI.FarmX.posOf(inst)
+			if p and origin then
+				local d = (p - origin).Magnitude
+				if not bd or d < bd then
+					bd, best = d, inst
+				end
+			end
+		end
+	end
+	return best, bd
+end
+
 function UI.Farm.petInfTick()
 	if not UI.Farm.petSpeedOn or not UI.Farm.petSpeedInf or not UI.Farm.petInfWarp then
 		UI.Farm.petInfStatus = "off"
 		return
 	end
+	-- Called from two loops (pet loop + multi-tap loop); throttle so the
+	-- character is repositioned ~10x/sec instead of 60x/sec.
+	local now = os.clock()
+	if now - (UI.Farm.petInfLast or 0) < 0.1 then
+		return
+	end
+	UI.Farm.petInfLast = now
 	local target = UI.FarmX and UI.FarmX.curTarget
 	if not target or not target.Parent then
 		target = UI.FarmX and UI.FarmX.pickTarget and UI.FarmX.pickTarget()
 	end
 	if not target or not target.Parent then
-		-- Radius is ignored here: take the nearest live breakable anywhere, so
-		-- Inf Pet still works when the farm engine has no target in range.
-		local all = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
-		local bd, best
-		for _, inst in ipairs(all) do
-			if not UI.FarmX.isBroken(inst) then
-				local d = UI.FarmX.distTo(inst)
-				if d and (not bd or d < bd) then
-					bd, best = d, inst
-				end
-			end
-		end
-		target = best
+		target = UI.Farm.findBestBreakable()
 	end
 	if not target or not target.Parent then
 		UI.Farm.petInfStatus = "no breakable found"
@@ -4766,8 +4792,43 @@ function UI.Farm.petInfTick()
 		UI.Farm.petInfStatus = "no position"
 		return
 	end
-	UI.Farm.petInfTick = (UI.Farm.petInfTick or 0) + 1
+	UI.Farm.petInfN = (UI.Farm.petInfN or 0) + 1
 	local list = UI.Farm.collectMyPets()
+	UI.Farm.petInfCount = #list
+
+	-- MODE A (default, works on server-owned pets): teleport the character so
+	-- the pets that follow it end up inside the breakable's attack range.
+	if (UI.Farm.petInfMode or "player") == "player" then
+		local root = getRoot()
+		if root then
+			-- Stand just inside attack range instead of inside the model: the
+			-- character stays un-stuck and the pets orbit right on the breakable.
+			local reach = math.clamp((UI.FarmX and UI.FarmX.attackRange or 24) * 0.30, 3, 8)
+			local here = root.Position
+			local dir = Vector3.new(tp.X - here.X, 0, tp.Z - here.Z)
+			if dir.Magnitude < 0.1 then
+				dir = Vector3.new(1, 0, 0)
+			end
+			local spot = tp - dir.Unit * reach + Vector3.new(0, 3.2, 0)
+			local ok = pcall(function()
+				root.CFrame = CFrame.new(spot)
+				root.AssemblyLinearVelocity = Vector3.zero
+			end)
+			if ok then
+				UI.Farm.petInfMoved = #list
+				UI.Farm.petInfStatus = string.format("stand on %s (%d pets following)",
+					UI.Farm.labelOf(target), #list)
+				return
+			end
+			UI.Farm.petInfStatus = "teleport blocked"
+			return
+		end
+		UI.Farm.petInfStatus = "no character"
+		return
+	end
+
+	-- MODE B (visual only): keep writing pet CFrame. The server still owns the
+	-- pet, so this only helps on builds where pets are client-owned.
 	if #list == 0 then
 		UI.Farm.petInfStatus = "no pets"
 		return
@@ -4775,38 +4836,19 @@ function UI.Farm.petInfTick()
 	local moved = 0
 	local r = UI.Farm.petWarpRadius or 5
 	for i, m in ipairs(list) do
-		if UI.Farm.petInfTick % 15 == 1 then
+		if UI.Farm.petInfN % 15 == 1 then
 			pcall(UI.Farm.claimPet, m)
 			pcall(UI.Farm.freePet, m)
 		end
 		local ang = (i / #list) * math.pi * 2
 		local goal = tp + Vector3.new(math.cos(ang) * r, 2.5, math.sin(ang) * r)
-		local okCur, cur = pcall(function()
-			return m:GetPivot()
-		end)
-		local newPos = goal
-		if okCur and cur then
-			local delta = goal - cur.Position
-			if delta.Magnitude > 1.2 then
-				newPos = cur.Position + delta * 0.55
-			end
-		end
-		local lookAt = Vector3.new(tp.X, newPos.Y, tp.Z)
-		local ok = UI.Farm.movePetTo(m, newPos, lookAt)
-		if ok then
+		local lookAt = Vector3.new(tp.X, goal.Y, tp.Z)
+		if UI.Farm.movePetTo(m, goal, lookAt) then
 			moved = moved + 1
-			local hum = m:FindFirstChildWhichIsA("Humanoid", true)
-			if hum then
-				pcall(function()
-					hum.WalkSpeed = 1e6
-					hum.PlatformStand = false
-					hum:ChangeState(Enum.HumanoidStateType.Running)
-				end)
-			end
 		end
 	end
 	UI.Farm.petInfMoved = moved
-	UI.Farm.petInfStatus = string.format("smooth warp %d pets -> %s", moved, target.Name)
+	UI.Farm.petInfStatus = string.format("client warp %d pets -> %s", moved, UI.Farm.labelOf(target))
 end
 
 function UI.Farm.applyPetSpeed()
@@ -5014,6 +5056,66 @@ end
 -- Resolves one working mechanism for a breakable and returns a reusable
 -- function + its name. Resolving once per burst is what makes Multiple Tap
 -- smooth instead of re-scanning the whole game on every single tap.
+-- Lists EVERY remote the game replicates so we can find the one that actually
+-- applies damage. PS99 does not name its remotes "tap"/"hit", so the keyword
+-- scan finds nothing; this dump shows the real names.
+function UI.Farm.dumpRemotes()
+	local seen, out = {}, {}
+	local KEY = { "damage", "break", "hit", "attack", "pet", "tap", "click", "mine", "destroy", "collect" }
+	local function add(d)
+		if seen[d] then return end
+		seen[d] = true
+		local nm = string.lower(d.Name)
+		local mark = ""
+		for _, k in ipairs(KEY) do
+			if string.find(nm, k, 1, true) then
+				mark = "   <<< " .. k
+				break
+			end
+		end
+		out[#out + 1] = d.ClassName .. "  " .. d:GetFullName() .. mark
+	end
+	local rs = game:GetService("ReplicatedStorage")
+	for _, d in ipairs(rs:GetDescendants()) do
+		if d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+			or d:IsA("UnreliableRemoteEvent") or d:IsA("RemoteFunction") then
+			add(d)
+		end
+	end
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		for _, d in ipairs(things:GetDescendants()) do
+			if d:IsA("RemoteEvent") or d:IsA("RemoteFunction")
+				or d:IsA("UnreliableRemoteEvent") then
+				add(d)
+			end
+		end
+	end
+	table.sort(out)
+	local lines = { "=== HN ALL REMOTES (" .. #out .. ") ===" }
+	for i = 1, math.min(#out, 160) do
+		lines[#lines + 1] = i .. ". " .. out[i]
+	end
+	if #out > 160 then
+		lines[#lines + 1] = "... " .. (#out - 160) .. " more"
+	end
+	return table.concat(lines, "\n")
+end
+
+-- Counts live breakables and their total HP so a before/after test is real.
+function UI.Farm.breakSnapshot()
+	local list = UI.FarmX and UI.FarmX.allBreakables and UI.FarmX.allBreakables() or {}
+	local n, hp = 0, 0
+	for _, inst in ipairs(list) do
+		if inst.Parent and not UI.FarmX.isBroken(inst) then
+			n = n + 1
+			local h = UI.FarmX.healthOf(inst)
+			if h and h > 0 then hp = hp + h end
+		end
+	end
+	return n, hp
+end
+
 function UI.Farm.getTapFn(inst)
 	if not inst or not inst.Parent then
 		return nil, "gone"
@@ -5679,6 +5781,24 @@ function UI.FarmX.healthOf(inst)
 	end)
 	if ok2 and type(v2) == "number" then
 		return v2
+	end
+	-- PS99 keeps breakable HP on a billboard ("1.2Q / 1.2Q"). Read the current
+	-- value from there so Confirmed Kills is real, not a guess.
+	local okD, desc = pcall(function()
+		return inst:GetDescendants()
+	end)
+	if okD and desc then
+		for _, d in ipairs(desc) do
+			if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+				local cur = d.Text:match("^%s*([%d%.,]+%s*[a-zA-Z]*)%s*/")
+				if cur then
+					local n = parseFormattedNumber(cur)
+					if n then
+						return n
+					end
+				end
+			end
+		end
 	end
 	return -1
 end
@@ -8956,6 +9076,14 @@ function UI.Farm.build()
 	end)
 	addSwitch(cMulti, "PET DAMAGE MODE (glue pets to target)", true, function(on)
 		UI.Farm.petDamageMode = on and true or false
+		-- Pets are server-owned and follow the character, so the only way to keep
+		-- them on the breakable is to keep the CHARACTER on the breakable.
+		if on then
+			UI.Farm.savedFarmMode = UI.FarmX.mode
+			UI.FarmX.mode = "teleport"
+		elseif UI.Farm.savedFarmMode then
+			UI.FarmX.mode = UI.Farm.savedFarmMode
+		end
 	end)
 	UI.farmTapMode = addInfoRow(cMulti, "Working Mechanism")
 	UI.farmTapHitsRow = addInfoRow(cMulti, "Taps Fired")
@@ -8992,13 +9120,55 @@ function UI.Farm.build()
 			UI.farmTapMode.Text = UI.Farm.tapMode ~= "none" and tostring(UI.Farm.tapMode) or "--"
 		end
 	end)
+	local dumpBtn = addButton(cMulti, "Dump ALL Game Remotes (copy)", C.gold, C.dark)
+	connect(dumpBtn.Activated, function()
+		local ok, txt = pcall(UI.Farm.dumpRemotes)
+		if not ok then
+			UI.farmMultiStatus.Text = "Dump failed: " .. tostring(txt)
+			return
+		end
+		local copied = copyText(txt)
+		UI.farmMultiStatus.Text = copied
+			and ("Dumped " .. tostring(#txt) .. " chars to clipboard. Paste it into the chat.")
+			or "Clipboard unavailable: screenshot the Farm tab."
+	end)
+	local farmTestBtn = addButton(cMulti, "Farm Test 20s (real break count)", C.green, C.dark)
+	connect(farmTestBtn.Activated, function()
+		if UI.Farm.testing then
+			UI.farmMultiStatus.Text = "Status: test already running..."
+			return
+		end
+		UI.Farm.testing = true
+		local n0, hp0 = UI.Farm.breakSnapshot()
+		-- Make sure the engines that can actually deal damage are on.
+		UI.Farm.petDamageMode = true
+		UI.Farm.petSpeedInf = true
+		UI.Farm.petInfWarp = true
+		pcall(UI.Farm.setPetSpeed, true)
+		if not UI.FarmX.on then
+			pcall(UI.FarmX.start)
+			if UI.farmXSwitch then UI.farmXSwitch.set(true, true) end
+		end
+		UI.farmMultiStatus.Text = string.format("Status: testing 20s... start = %d breakables", n0)
+		task.delay(20, function()
+			local n1, hp1 = UI.Farm.breakSnapshot()
+			UI.Farm.testing = false
+			local gone = n0 - n1
+			local dmg = hp0 - hp1
+			local msg = string.format(
+				"20s RESULT: breakables %d -> %d (broke %d) | HP %s -> %s (damage %s) | mode=%s",
+				n0, n1, gone, abbr(hp0), abbr(hp1), abbr(dmg),
+				tostring(UI.Farm.petInfMode or "player"))
+			local copied = copyText(msg)
+			UI.farmMultiStatus.Text = "Status: " .. msg .. (copied and "  [COPIED]" or "")
+		end)
+	end)
 	local copyTapBtn = addButton(cMulti, "Copy Tap Report (for the developer)", C.ice, C.dark)
 	connect(copyTapBtn.Activated, function()
 		local ok, txt = pcall(function()
 			local lines = {}
 			lines[#lines + 1] = "=== HN TAP REPORT ==="
 			lines[#lines + 1] = "Mechanism forced: " .. tostring(UI.Farm.tapForce)
-			lines[#lines + 1] = "Working mechanism: " .. tostring(UI.Farm.tapMode)
 			local rem = UI.Farm.scanTapRemotes()
 			lines[#lines + 1] = "Tap remotes found: " .. tostring(#rem)
 			for i = 1, math.min(#rem, 25) do
@@ -9021,6 +9191,7 @@ function UI.Farm.build()
 				lines[#lines + 1] = "  ClickDetector: " .. tostring(best:FindFirstChildWhichIsA("ClickDetector", true) ~= nil)
 				local hits, mode = UI.Farm.multiTap(best, 6)
 				lines[#lines + 1] = "  test taps: " .. tostring(hits) .. "/6 via " .. tostring(mode)
+				lines[#lines + 1] = "Working mechanism: " .. tostring(UI.Farm.tapMode)
 				local attrs = {}
 				for k, v in pairs(best:GetAttributes()) do
 					attrs[#attrs + 1] = tostring(k) .. "=" .. tostring(v)
@@ -9031,6 +9202,8 @@ function UI.Farm.build()
 			end
 			local pdiag = UI.Farm.petDiag()
 			lines[#lines + 1] = ""
+			lines[#lines + 1] = "Inf Pet mode: " .. tostring(UI.Farm.petInfMode)
+			lines[#lines + 1] = "Inf Pet status: " .. tostring(UI.Farm.petInfStatus)
 			lines[#lines + 1] = "=== HN PET REPORT ==="
 			lines[#lines + 1] = pdiag
 			lines[#lines + 1] = ""
@@ -9159,7 +9332,7 @@ function UI.Farm.build()
 			UI.Farm.applyPetSpeed()
 		end
 	end)
-	UI.farmInfSw = addSwitch(cPet, "INF PET SPEED (warp pets to target)", false, function(on)
+	UI.farmInfSw = addSwitch(cPet, "INF PET (teleport player, pets follow)", false, function(on)
 		if on then
 			UI.Farm.petSpeedInf = true
 			UI.Farm.petInfWarp = true
@@ -9182,6 +9355,20 @@ function UI.Farm.build()
 	addStepper(cPet, "Warp Ring Radius (studs)", 5, 1, function(v)
 		UI.Farm.petWarpRadius = math.clamp(v, 2, 30)
 	end)
+	-- On this PS99 build pets are server-owned, so the client cannot drag them.
+	-- The working trick is to teleport the PLAYER: pets follow the character and
+	-- the server then applies their damage to the breakable we stand on.
+	local petModeBtn = addButton(cPet, "Inf Pet Mode: TELEPORT PLAYER", C.green, C.dark)
+	connect(petModeBtn.Activated, function()
+		if (UI.Farm.petInfMode or "player") == "player" then
+			UI.Farm.petInfMode = "visual"
+			petModeBtn.Text = "Inf Pet Mode: CLIENT WARP (visual)"
+		else
+			UI.Farm.petInfMode = "player"
+			petModeBtn.Text = "Inf Pet Mode: TELEPORT PLAYER"
+		end
+	end)
+	addText(cPet, "TELEPORT PLAYER = the character jumps onto the breakable and the pets follow it (this is the mode that actually deals damage). CLIENT WARP = only moves the pet models on your screen; the server ignores it.", C.muted)
 	UI.farmPetInfRow = addInfoRow(cPet, "Inf Engine")
 	local petScanBtn = addButton(cPet, "Scan My Pets (Diagnostics)", C.ice, C.dark)
 	UI.farmPetDiag = addText(cPet, "Press Scan My Pets to see exactly what the game exposes.", C.muted)
@@ -9640,9 +9827,12 @@ local function tickSecond()
 		end
 	end
 	if UI.farmPetInfRow then
-		UI.farmPetInfRow.Text = UI.Farm.petSpeedOn and UI.Farm.petSpeedInf
-			and (tostring(UI.Farm.petInfMoved) .. " pets | " .. tostring(UI.Farm.petInfStatus))
-			or "off"
+		if UI.Farm.petSpeedOn and UI.Farm.petSpeedInf then
+			UI.farmPetInfRow.Text = "[" .. tostring(UI.Farm.petInfMode or "player") .. "] "
+				.. tostring(UI.Farm.petInfMoved) .. " pets | " .. tostring(UI.Farm.petInfStatus)
+		else
+			UI.farmPetInfRow.Text = "off"
+		end
 	end
 
 	if overlay.Visible and ShowStats then
@@ -9897,7 +10087,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.2",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.6",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
