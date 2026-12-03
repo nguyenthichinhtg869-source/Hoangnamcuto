@@ -6910,6 +6910,17 @@ SQ.status = "OFF"
 SQ.teleport = true
 SQ.shopLevel = 1   -- DUMP v2: real pads are Level1..Level5, step on the next one
 SQ.pauseFarm = true -- FarmX yields the Humanoid while Squishy runs
+-- The booth anchor. CustomerStop is a SHARED shop anchor, not the player's own
+-- booth, so teleporting to it every tick moved people away from their stall.
+-- boothPos is captured where the player actually stands ("Set My Booth Here").
+SQ.boothPos = nil
+SQ.tradeCd = 0
+SQ.lastTradeTry = 0
+-- Real customer NPC names seen in-game (name tags above their heads).
+SQ.customerNames = {
+	"big spender", "bargain hunter", "celebrity", "spender", "bargain",
+	"shopper", "customer", "buyer", "collector", "rich", "whale",
+}
 SQ.radius = 450
 SQ.actDelay = 0.45
 SQ.stockTime = 9
@@ -7075,6 +7086,129 @@ function SQ.levelPads(force)
 	SQ.padCache = out
 	SQ.padCacheT = os.clock()
 	return out
+end
+
+-- Real customer NPCs. CUSTOMER_PATH and CustomerStop are infrastructure, not
+-- customers, so they are skipped. A customer is any Model/Part whose name
+-- matches a known buyer type and which has a real world position.
+function SQ.customers(force)
+	if not force and SQ.custCache and os.clock() - (SQ.custCacheT or 0) < 1.5 then
+		return SQ.custCache
+	end
+	SQ.custCacheT = os.clock()
+	local out = {}
+	local seen = {}
+	local function consider(inst)
+		if not inst or seen[inst] then
+			return
+		end
+		seen[inst] = true
+		local okN, nm = pcall(function()
+			return inst.Name
+		end)
+		if not okN or type(nm) ~= "string" then
+			return
+		end
+		local low = string.lower(nm)
+		-- infrastructure and GUI labels are not customers
+		if string.find(low, "customer_path", 1, true)
+			or string.find(low, "customerpath", 1, true)
+			or string.find(low, "customerstop", 1, true)
+			or string.find(low, "path", 1, true) then
+			return
+		end
+		local isGui = false
+		pcall(function()
+			isGui = inst:IsA("GuiObject") or inst:IsA("TextLabel") or inst:IsA("ImageLabel")
+		end)
+		if isGui then
+			return
+		end
+		local isWorld = false
+		pcall(function()
+			isWorld = inst:IsA("Model") or inst:IsA("BasePart")
+		end)
+		if not isWorld then
+			return
+		end
+		local hit = false
+		for _, kw in ipairs(SQ.customerNames) do
+			if string.find(low, kw, 1, true) then
+				hit = true
+				break
+			end
+		end
+		if not hit then
+			return
+		end
+		local p = UI.FarmX.posOf(inst)
+		if p then
+			out[#out + 1] = { inst = inst, pos = p, name = nm }
+		end
+	end
+	local things = workspace:FindFirstChild("__THINGS")
+	if things then
+		consider(things)
+		pcall(function()
+			for _, d in ipairs(things:GetDescendants()) do
+				consider(d)
+			end
+		end)
+	end
+	pcall(function()
+		for _, ch in ipairs(workspace:GetChildren()) do
+			if ch ~= things then
+				consider(ch)
+				for _, d in ipairs(ch:GetDescendants()) do
+					consider(d)
+				end
+			end
+		end
+	end)
+	SQ.custCache = out
+	return out
+end
+
+-- Nearest real customer, or nil. Used to decide whether trading is even
+-- possible right now.
+function SQ.nearestCustomer()
+	local root = getRoot()
+	if not root then
+		return nil, nil
+	end
+	local best, bestD
+	for _, c in ipairs(SQ.customers()) do
+		local d = (c.pos - root.Position).Magnitude
+		if d <= (SQ.radius or 450) and (not bestD or d < bestD) then
+			best, bestD = c, d
+		end
+	end
+	return best, bestD
+end
+
+-- Remember where the player is standing as "my booth". This is the only
+-- reliable way to know a personal stall: the game gives the booth no world
+-- anchor we can trust, and CustomerStop is shared between players.
+function SQ.setBoothHere()
+	local root = getRoot()
+	if not root then
+		SQ.status = "Cannot set booth - no character"
+		return false
+	end
+	SQ.boothPos = root.Position
+	SQ.status = string.format("Booth saved at %.0f,%.0f,%.0f",
+		SQ.boothPos.X, SQ.boothPos.Y, SQ.boothPos.Z)
+	return true
+end
+
+function SQ.goToBooth()
+	if not SQ.boothPos then
+		SQ.status = "No booth saved - press Set My Booth Here first"
+		return false
+	end
+	SQ.goTo(SQ.boothPos)
+	SQ.status = "Returned to my booth"
+	return true
 end
 
 -- The shop floor centre, straight from the dump: CustomerStop sits at
@@ -7575,50 +7709,46 @@ function SQ.tap(inst, label)
 end
 
 -- Priority 1: a collector is waiting at the booth -> trade the box.
+-- Trading only happens when a REAL customer NPC is standing there. The old
+-- version returned true whenever CustomerStop existed, which starved every
+-- other handler (unlock / combine / level / gift / decor / upgrade / stock) and
+-- teleported the player to the shared shop anchor on every tick.
 function SQ.doTrade(now)
 	if not SQ.toggles.trade then
 		return false
 	end
-	-- DUMP v2: the real trade anchor is Part "CustomerStop" (attr Faces=Booth)
-	-- at 16025,2000,-15580. CUSTOMER_PATH is just the walk path and the
-	-- "Celebrity" match is a GUI label, so prefer CustomerStop when it exists.
-	local c, d
-	for _, inst in ipairs(SQ.list("collector")) do
-		if string.find(string.lower(inst.Name), "customerstop", 1, true) then
-			local p = UI.FarmX.posOf(inst)
-			local root = getRoot()
-			if p and root then
-				local dd = (p - root.Position).Magnitude
-				if not d or dd < d then
-					c, d = inst, dd
-				end
-			end
-		end
-	end
-	if not c then
-		c, d = SQ.nearest("collector")
-	end
-	if not c then
+	local cust, d = SQ.nearestCustomer()
+	if not cust then
+		SQ.tradeStatus = "no customer at the booth"
 		return false
 	end
-	if d and d > 10 then
-		if now - SQ.lastMove > 0.4 then
-			SQ.lastMove = now
-			SQ.goTo(UI.FarmX.posOf(c))
+	-- Close enough: tap the customer once per cooldown, never in a tight loop.
+	if d and d <= 14 then
+		if now - SQ.lastTradeTry < 1.0 then
+			return true
 		end
-		SQ.status = string.format("Going to %s (%.0f studs)", c.Name, d)
+		SQ.lastTradeTry = now
+		if now - SQ.lastAct >= SQ.actDelay then
+			SQ.lastAct = now
+			local before = cust.inst.Parent
+			if SQ.tap(cust.inst, cust.name) then
+				SQ.stats.trades = SQ.stats.trades + 1
+				SQ.status = "Trading with " .. cust.name
+			end
+			if before and not cust.inst.Parent then
+				SQ.status = "Traded with " .. cust.name
+				SQ.custCache = nil
+			end
+		end
 		return true
 	end
-	if now - SQ.lastAct >= SQ.actDelay then
-		SQ.lastAct = now
-		local before = c.Parent
-		if SQ.tap(c, c.Name) then
-			SQ.stats.trades = SQ.stats.trades + 1
-		end
-		if not before or not c.Parent then
-			SQ.status = "Traded with " .. c.Name
-		end
+	-- Too far: walk toward the customer, but at most once every 1.2s so the
+	-- character does not teleport-spam across the map.
+	if now - SQ.lastMove > 1.2 then
+		SQ.lastMove = now
+		SQ.goTo(cust.pos)
 	end
+	SQ.status = string.format("Going to %s (%.0f studs)", cust.name, d)
 	return true
 end
 
@@ -8179,6 +8309,20 @@ function SQ.build()
 			UI.sqStatus.Text = "No Stock Pad found - press Scan Squishy Objects Now"
 		end
 	end)
+	local bBoothSet = addButton(cSq, "Set My Booth Here (stand on your stall)", C.ice2, C.dark)
+	connect(bBoothSet.Activated, function()
+		SQ.setBoothHere()
+		if UI.sqStatus then
+			UI.sqStatus.Text = SQ.status
+		end
+	end)
+	local bBoothGo = addButton(cSq, "Go Back To My Booth", C.ice, C.dark)
+	connect(bBoothGo.Activated, function()
+		SQ.goToBooth()
+		if UI.sqStatus then
+			UI.sqStatus.Text = SQ.status
+		end
+	end)
 	local bShop = addButton(cSq, "Go To Squishy Shop (CustomerStop)", C.ice, C.dark)
 	connect(bShop.Activated, function()
 		local c = SQ.shopCenter()
@@ -8230,6 +8374,7 @@ function SQ.build()
 	UI.sqLevels = addInfoRow(cSq, "Level Ups")
 	UI.sqGifts = addInfoRow(cSq, "Gifts Opened")
 	UI.sqSlots = addInfoRow(cSq, "Booth Slots")
+	UI.sqCust = addInfoRow(cSq, "Customers Waiting")
 
 	local cFound = newCard(page, "SQUISHY OBJECTS FOUND IN THIS SERVER")
 	UI.sqList = addText(cFound, "Press Scan Squishy Objects Now.", C.text)
@@ -8948,6 +9093,16 @@ local function tickSecond()
 	end
 	if UI.sqGifts then
 		UI.sqGifts.Text = tostring(UI.Squishy.stats.gifts)
+	end
+	if UI.sqCust then
+		local list = UI.Squishy.customers()
+		local c, d = UI.Squishy.nearestCustomer()
+		if c then
+			UI.sqCust.Text = string.format("%d nearby - nearest %s (%.0f studs)",
+				#list, tostring(c.name), d or 0)
+		else
+			UI.sqCust.Text = "0 - nobody at the booth right now"
+		end
 	end
 	if UI.sqSlots then
 		local s = UI.Squishy.slots()
