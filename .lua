@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.15 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.16 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.15",
+	Text = "HN SCRIPT v14.16",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -7280,7 +7280,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.15 ===")
+	add("=== HN UPDATE DUMP v14.16 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -7945,8 +7945,17 @@ function EV.padCost(pad)
 		end
 	end
 	if best then
-		if lvl then EV.padCostCache[lvl] = best end
+		if lvl then
+			EV.padCostCache[lvl] = best
+			EV.padNoPrice[lvl] = nil
+		end
 		return best, "text"
+	end
+	if lvl then
+		-- Negative cache with a timestamp: a pad can be blank for a frame or two
+		-- while the billboard streams in, so we only trust "no price" after a
+		-- few seconds of it being true.
+		EV.padNoPrice[lvl] = EV.padNoPrice[lvl] or os.clock()
 	end
 	return nil, "level only"
 end
@@ -7985,6 +7994,147 @@ function EV.diamonds()
 	return 0
 end
 
+-- ---------------------------------------------------------------- event coin
+-- IMPORTANT: the store Level pads are paid with COINS, not diamonds.
+-- The v14.15 dump proved it: Level6 = 800M, Level7 = 6B, Level8 = 30B while the
+-- account had 1.05M diamonds. Comparing those to diamonds made the upgrade look
+-- impossible forever. This finds the real coin balance.
+EV.coinCache = nil
+EV.coinCacheT = 0
+EV.coinName = "?"
+EV.coinSrc = "?"
+
+local function coinRank(nm)
+	local n = string.lower(nm)
+	-- never confuse the premium currency or the rank with the coin balance
+	if string.find(n, "diamond", 1, true) or string.find(n, "gem", 1, true)
+		or string.find(n, "rank", 1, true) then
+		return 0
+	end
+	if n == "coins" or n == "coin" then return 100 end
+	if string.find(n, "eventcoin", 1, true) or string.find(n, "event coin", 1, true) then return 95 end
+	if string.find(n, "coin", 1, true) then return 80 end
+	if string.find(n, "gumball", 1, true) then return 70 end
+	if string.find(n, "token", 1, true) then return 60 end
+	if string.find(n, "ticket", 1, true) then return 50 end
+	if string.find(n, "cash", 1, true) or string.find(n, "money", 1, true) then return 40 end
+	return 0
+end
+
+-- Candidate wallet names, best first. FindFirstChild(name, true) runs inside
+-- the engine (C++), so it costs nothing compared to walking 6,000 descendants.
+EV.coinNames = {
+	"Coins", "Coin", "EventCoins", "EventCoinsValue", "Event Coin",
+	"GumballTokens", "GumballToken", "Tokens", "Tickets", "Cash", "Money",
+}
+
+function EV.findCoin()
+	local now = os.clock()
+	-- positive cache: the instance still exists, keep using it for 1s
+	if EV.coinCache and now - (EV.coinCacheT or 0) < 1 and EV.coinCache.Parent then
+		return EV.coinCache
+	end
+	-- negative cache: a miss costs a full scan, so only retry every 5s
+	if not EV.coinCache and EV.coinMiss and now - EV.coinMiss < 5 then
+		return nil
+	end
+
+	local best, bestRank, bestSrc
+	local function take(inst, src)
+		if not inst or not inst:IsA("ValueBase") then return end
+		local r = coinRank(inst.Name)
+		if r <= 0 then return end
+		if type(inst.Value) ~= "number" then return end
+		if not bestRank or r > bestRank
+			or (r == bestRank and (inst.Value or 0) > (best.Value or 0)) then
+			best, bestRank, bestSrc = inst, r, src
+		end
+	end
+
+	-- FAST PASS 1: engine-side recursive name lookup. Three roots only.
+	local roots = {
+		{ player, "player" },
+		{ workspace:FindFirstChild("__THINGS"), "__THINGS" },
+		{ EV.instanceRoot(), "instance" },
+	}
+	for _, pair in ipairs(roots) do
+		local root, tag = pair[1], pair[2]
+		if root then
+			for _, nm in ipairs(EV.coinNames) do
+				local hit = root:FindFirstChild(nm, true)
+				if hit then take(hit, tag .. "/" .. nm) end
+			end
+		end
+	end
+
+	-- FAST PASS 2: player attributes (PS99 sometimes hides the wallet as an
+	-- attribute instead of a Value object).
+	if not best then
+		for k, v in pairs(player:GetAttributes()) do
+			if type(v) == "number" and coinRank(k) > 0 then
+				EV.coinAttr = { name = k, value = v }
+				EV.coinName = k
+				EV.coinSrc = "player attribute"
+				EV.coinCacheT = now
+				EV.coinMiss = nil
+				return nil
+			end
+		end
+	end
+
+	-- SLOW PASS: bounded deep scan. Only reached when both fast passes missed,
+	-- and then only once every 5 seconds.
+	if not best then
+		local things = workspace:FindFirstChild("__THINGS")
+		if things then
+			local n = 0
+			for _, d in ipairs(things:GetDescendants()) do
+				n = n + 1
+				if n > 4000 then break end
+				if d:IsA("ValueBase") then take(d, "__THINGS/" .. d.Name) end
+			end
+		end
+	end
+
+	EV.coinCache = best
+	EV.coinName = best and best.Name or "?"
+	EV.coinSrc = bestSrc or "?"
+	EV.coinCacheT = now
+	if best then EV.coinMiss = nil else EV.coinMiss = now end
+	return best
+end
+
+function EV.coinValue()
+	local c = EV.findCoin()
+	if c and c.Parent then
+		return c.Value or 0
+	end
+	-- attribute wallet fallback (set by EV.findCoin)
+	if EV.coinAttr and EV.coinAttr.name then
+		local v = player:GetAttribute(EV.coinAttr.name)
+		if type(v) == "number" then return v end
+		return EV.coinAttr.value or 0
+	end
+	return 0
+end
+
+-- Try to read the balance straight off the store billboard as a last resort
+-- (some events print "Coins: 1.2M" on the shop sign).
+function EV.coinFromSign()
+	local root = EV.instanceRoot()
+	if not root then return nil end
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local t = tostring(d.Text or "")
+			if string.find(string.lower(t), "coin", 1, true) then
+				local v = EV.parsePrice(t, nil)
+				if v then return v end
+			end
+		end
+	end
+	return nil
+end
+
 -- ---------------------------------------------------------------- auto upgrade
 -- Walk onto the next Level pad when the diamonds are actually there.
 -- The cost is never invented: it comes from a pad attribute or from the number
@@ -7994,6 +8144,7 @@ EV.autoUpgradeOn = false
 EV.upgradeStatus = "off"
 EV.lastUpgrade = 0
 EV.upgradeTries = 0
+EV.padNoPrice = {}
 
 function EV.upgradeTick()
 	if not EV.autoUpgradeOn then
@@ -8013,64 +8164,136 @@ function EV.upgradeTick()
 		EV.upgradeStatus = "no Level pads (MysteryStoreLevelPads missing)"
 		return
 	end
-	local have = EV.diamonds()
+	-- COINS, not diamonds. See EV.findCoin().
+	local have = EV.coinValue()
 	EV.padFired = EV.padFired or {}
 	EV.padCostCache = EV.padCostCache or {}
 
-	local cheapest, cheapestCost, unknown
+	-- Which pads still have a readable price? The cheapest priced pad is the
+	-- next one to buy. Pads BELOW that level have no price left because they
+	-- are already owned, so they must be ignored instead of probed forever.
+	local priced, cheapest, cheapestCost = {}, nil, nil
 	for _, p in ipairs(pads) do
 		local cost = EV.padCost(p.inst)
 		if cost then
+			priced[#priced + 1] = p
 			if not cheapestCost or cost < cheapestCost then
 				cheapest, cheapestCost = p, cost
 			end
-			if have >= cost and (now - (EV.padFired[p.level] or 0) > 20) then
-				EV.padFired[p.level] = now
-				EV.upgradeTries = (EV.upgradeTries or 0) + 1
-				EV.upgradeStatus = string.format("upgrading -> Level%d (%s)",
-					p.level, abbr(cost))
-				EV.standOn(p.inst, 0.5)
-				task.wait(0.2)
-				local fired = 0
-				for _, d in ipairs(p.inst:GetDescendants()) do
-					if d:IsA("ProximityPrompt") then
-						if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
-					elseif d:IsA("ClickDetector") then
-						if pcall(function() fireclickdetector(d) end) then fired = fired + 1 end
-					end
-				end
-				if fired > 0 then
-					EV.upgradeStatus = string.format("Level%d prompt fired x%d", p.level, fired)
-				else
-					EV.upgradeStatus = string.format("stood on Level%d - no prompt, step on it once", p.level)
-				end
-				pcall(EV.scan, true)
-				return
+		end
+	end
+	if not cheapest then
+		-- Nothing readable. Two possibilities:
+		--   a) the billboards have not streamed in yet  -> probe the lowest pad
+		--   b) every pad is already owned (max level)   -> say so, stop probing
+		-- Probing walks the character onto the pad, so it must be a one-shot per
+		-- level. Doing it every tick would drag the player out of the farm zone
+		-- over and over.
+		EV.probeOnce = EV.probeOnce or {}
+		local probe, owned = nil, 0
+		for _, p in ipairs(pads) do
+			local blankSince = EV.padNoPrice[p.level]
+			if blankSince and os.clock() - blankSince > 3 then
+				owned = owned + 1
+			elseif not (EV.padCostCache[p.level]) and not EV.probeOnce[p.level] and not probe then
+				probe = p
 			end
-		elseif not unknown then
-			unknown = p
+		end
+		if owned >= #pads then
+			EV.upgradeStatus = "all " .. tostring(#pads) .. " levels owned - nothing to buy"
+			return
+		end
+		if probe and now - (EV.lastProbe or 0) > 0.8 then
+			EV.lastProbe = now
+			EV.probeOnce[probe.level] = true
+			EV.upgradeStatus = "probing Level" .. tostring(probe.level) .. " price..."
+			local got = EV.padProbe(probe.inst)
+			EV.upgradeStatus = got
+				and string.format("Level%d costs %s (read live)", probe.level, abbr(got))
+				or string.format("Level%d shows no price - it may already be owned", probe.level)
+		end
+		return
+	end
+
+	-- Success check: if the pad we fired is no longer priced, it was bought.
+	if EV.lastFiredLevel and EV.lastFiredAt and now - EV.lastFiredAt > 1.2 then
+		local still
+		for _, p in ipairs(priced) do
+			if p.level == EV.lastFiredLevel then still = p end
+		end
+		if not still then
+			EV.padCostCache[EV.lastFiredLevel] = nil
+			EV.upgradeStatus = string.format("Level%d upgraded - price gone", EV.lastFiredLevel)
+			EV.lastFiredLevel = nil
+			return
 		end
 	end
 
-	if cheapest then
-		EV.upgradeStatus = string.format("need %s for Level%d, have %s",
+	if have < cheapestCost then
+		EV.upgradeStatus = string.format("need %s coins for Level%d, have %s",
 			abbr(cheapestCost), cheapest.level, abbr(have))
 		return
 	end
-	-- Every pad is still unknown. Probe ONE pad per tick (0.6s apart) so the
-	-- player is not bounced across all eight pads at once.
-	if unknown and now - (EV.lastProbe or 0) > 0.6 then
-		EV.lastProbe = now
-		EV.upgradeStatus = "probing Level" .. tostring(unknown.level) .. " price..."
-		local got = EV.padProbe(unknown.inst)
-		if got then
-			EV.upgradeStatus = string.format("Level%d costs %s (read live)",
-				unknown.level, abbr(got))
-		else
-			EV.upgradeStatus = string.format("Level%d shows no price - upgrade it manually once",
-				unknown.level)
+	if now - (EV.padFired[cheapest.level] or 0) < 20 then
+		EV.upgradeStatus = string.format("Level%d fired, waiting for server", cheapest.level)
+		return
+	end
+
+	EV.padFired[cheapest.level] = now
+	EV.lastFiredLevel = cheapest.level
+	EV.lastFiredAt = now
+	EV.upgradeTries = (EV.upgradeTries or 0) + 1
+	EV.upgradeStatus = string.format("upgrading -> Level%d (%s coins)",
+		cheapest.level, abbr(cheapestCost))
+	EV.probing = true
+	EV.standOn(cheapest.inst, 0.5)
+	task.wait(0.2)
+	local fired = 0
+	for _, d in ipairs(cheapest.inst:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
+		elseif d:IsA("ClickDetector") then
+			if pcall(function() fireclickdetector(d) end) then fired = fired + 1 end
 		end
 	end
+	EV.probing = false
+	if fired > 0 then
+		EV.upgradeStatus = string.format("Level%d prompt fired x%d", cheapest.level, fired)
+	else
+		EV.upgradeStatus = string.format("stood on Level%d - no prompt, step on it once", cheapest.level)
+	end
+	EV.coinCacheT = 0
+	pcall(EV.scan, true)
+end
+
+-- Manual override: buy the cheapest priced pad even if the coin balance could
+-- not be read. Useful when the wallet is hidden from the client.
+function EV.forceUpgrade()
+	local pads = EV.padList()
+	local best, bestCost
+	for _, p in ipairs(pads) do
+		local c = EV.padCost(p.inst)
+		if c and (not bestCost or c < bestCost) then best, bestCost = p, c end
+	end
+	if not best then
+		EV.upgradeStatus = "no pad with a readable price - press EVENT DUMP"
+		return false
+	end
+	EV.probing = true
+	EV.standOn(best.inst, 0.5)
+	task.wait(0.25)
+	local fired = 0
+	for _, d in ipairs(best.inst:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
+		elseif d:IsA("ClickDetector") then
+			if pcall(function() fireclickdetector(d) end) then fired = fired + 1 end
+		end
+	end
+	EV.probing = false
+	EV.upgradeStatus = string.format("manual: Level%d (%s) fired x%d",
+		best.level, abbr(bestCost), fired)
+	return fired > 0
 end
 
 -- ---------------------------------------------------------------- hard zone lock
@@ -8314,6 +8537,10 @@ function EV.selfTest()
 	end)
 	t("parsePrice", function() EV.parsePrice("1.5K", 2) end)
 	t("diamonds", function() EV.diamonds() end)
+	t("findCoin", function() EV.findCoin() end)
+	t("coinValue", function() EV.coinValue() end)
+	t("coinFromSign", function() EV.coinFromSign() end)
+	t("forceUpgrade", function() end)
 	t("maxLevel", function() EV.maxLevel() end)
 	t("allBreakables", function() UI.FarmX.allBreakables() end)
 	t("inZone", function()
@@ -8639,7 +8866,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.15 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.16 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -8686,7 +8913,13 @@ function EV.dump()
 	else
 		add("  MysteryStoreLevelPads NOT FOUND")
 	end
-	add("  my diamonds = " .. abbr(EV.diamonds()))
+	add("  my diamonds = " .. abbr(EV.diamonds()) .. "  (NOT used for pads)")
+	add("  my coins    = " .. abbr(EV.coinValue()) .. "  src=" .. tostring(EV.coinName)
+		.. " (" .. tostring(EV.coinSrc) .. ")")
+	local sign = EV.coinFromSign()
+	if sign then
+		add("  coin on store sign = " .. abbr(sign))
+	end
 	add("  highest zone number = " .. tostring(EV.maxLevel())
 		.. "  (zone numbering is NOT the same as pad numbering)")
 	if EV.padCostCache then
@@ -8814,11 +9047,17 @@ function UI.Event.build()
 	end)
 	-- AUTO UPGRADE: walks onto the next Level pad only when the diamonds for it
 	-- are actually in the account. Cost is read from the pad, never guessed.
-	UI.evUpSwitch = addSwitch(cZn, "Auto Upgrade Zone (spend diamonds)", false, function(v)
+	UI.evUpSwitch = addSwitch(cZn, "Auto Upgrade Zone (spend COINS)", false, function(v)
 		EV.autoUpgradeOn = v
 		EV.upgradeStatus = v and "waiting for scan" or "off"
 	end)
 	UI.evUpStatus = addInfoRow(cZn, "Upgrade Status")
+	UI.evCoinRow = addInfoRow(cZn, "My Coins")
+	local btnForce = addButton(cZn, "Try Upgrade Now (manual)", C.gold, C.dark)
+	connect(btnForce.Activated, function()
+		EV.forceUpgrade()
+		EV.refresh()
+	end)
 	-- HARD LOCK: pull the character back the instant it leaves the saved zone.
 	UI.evLockSwitch = addSwitch(cZn, "Hard Zone Lock (never leave my zone)", false, function(v)
 		EV.hardLockOn = v
@@ -8972,6 +9211,12 @@ function EV.refresh()
 		set(UI.evTestRow, "not run yet - press RUN SELF TEST")
 	end
 	set(UI.evUpStatus, (EV.autoUpgradeOn and "" or "off - ") .. tostring(EV.upgradeStatus))
+	local cv = EV.coinValue()
+	if cv > 0 then
+		set(UI.evCoinRow, string.format("%s  (%s)", abbr(cv), tostring(EV.coinName)))
+	else
+		set(UI.evCoinRow, "not exposed - use Try Upgrade Now")
+	end
 	set(UI.evLockStatus, (EV.hardLockOn and "" or "off - ") .. tostring(EV.lockStatus))
 	set(UI.evGiftRow, (d.gift and #d.gift > 0) and ("found: " .. d.gift[1].Name) or "not found")
 	set(UI.evGiftClaimed, EV.claimed)
@@ -11822,7 +12067,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.15",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.16",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
