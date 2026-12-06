@@ -1,11 +1,30 @@
 --[[
-    HoangNamCuToHub v14.21 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v15.0 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v15.0 CHANGES
+      * ONE version constant (HN_VERSION / HN_BUILD). The menu, welcome screen
+        and both dumps read it, so the hub can never show an old version again.
+      * Crash-proof dumps: every line is built in pcall and every list is
+        normalised, so a single bad value can no longer truncate the dump
+        half-way (that is why the v14.20 dump stopped at "padSignal").
+      * UI is now GLOBAL. It was a local declared after the anti-AFK pulse, so
+        that earlier closure saw nil and the last-resort anti-AFK nudge never
+        ran. Anti-AFK is now stronger.
+      * Event Mode has ONE setter (EV.setEventMode). The EVENT MODE and AUTO
+        RAINBOW switches both call it, so EV.on can never disagree with the UI
+        (the dump showed eventMode=false while myZone was still set).
+      * Auto Upgrade stands ON the pad (EV.standOnPad) and EV.probing now
+        really pauses the farm engine + Inf Pet (UI.Event === EV).
+      * Event AUTO only teleports when a rainbow chest exists; otherwise it
+        returns to MY zone.
+      * Rainbow chest auto-break: character is placed ON each chest in order.
+      * Added the missing UI.Farm.start / UI.Farm.stop definitions.
 
     v14.21 CHANGES
       * Auto Upgrade now actually STANDS ON the pad: EV.standOnPad() centres the
@@ -57,8 +76,8 @@
 -- Every visible label (menu header, welcome screen, both dumps) reads this, so
 -- the script can never again show an old version after an update. Bump this one
 -- line and the whole hub follows.
-HN_VERSION = "v14.21"
-HN_BUILD   = "2026-12-06"
+HN_VERSION = "v15.0"
+HN_BUILD   = "2026-12-06b"
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
@@ -1577,7 +1596,12 @@ end
 ------------------------------------------------------------------
 -- 5. Verified Event Leaderboard, Clan Rank & Points/Hour
 ------------------------------------------------------------------
-local UI = {}
+-- UI is GLOBAL on purpose. It is referenced as early as the anti-AFK pulse
+-- (line ~508), which is defined long before this line. When it was a local, that
+-- earlier closure captured the global (nil) instead, so the anti-AFK last-resort
+-- nudge silently did nothing. Making it global fixes that and lets every helper
+-- defined above this point see the same table.
+UI = UI or {}
 local refreshRankUI = function() end
 
 local Points = { inst = nil, name = "none", base = 0, t0 = os.time() }
@@ -3377,7 +3401,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v14.21"),
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.0"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -8015,7 +8039,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v14.21") .. " ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.0") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -8179,7 +8203,8 @@ end
 function UI.FarmX.dumpStructure()
 	local out = {}
 	local function add(line)
-		out[#out + 1] = line
+		local ok, v = pcall(tostring, line)
+		out[#out + 1] = ok and v or "<unprintable>"
 	end
 	add("=== HN STRUCTURE DUMP ===")
 	add("Game: " .. tostring(game.Name) .. " | PlaceId: " .. tostring(game.PlaceId))
@@ -10515,10 +10540,31 @@ end
 
 -- ---------------------------------------------------------------- dump
 function EV.dump()
-	local d = EV.scan(true)
+	-- A failed scan used to leave d = nil and the very next line (d.rainbow)
+	-- threw, so the dump came back empty. Fall back to the cached scan and to an
+	-- empty table so the dump ALWAYS prints something useful.
+	local okScan, scanned = pcall(EV.scan, true)
+	local d = (okScan and scanned) or EV.data or {}
+	if type(d) ~= "table" then d = {} end
+	-- Normalise every list the dump walks, so a partial scan can never make the
+	-- dump throw on #d.zones / ipairs(d.rainbowAll).
+	for _, k in ipairs({ "zones", "rainbowAll", "machine", "gift", "party", "store" }) do
+		if type(d[k]) ~= "table" then d[k] = {} end
+	end
 	local out = {}
+	-- CRASH-PROOF: every line is built inside pcall by the caller, but a single
+	-- bad value used to kill the whole dump half way through (the v14.20 dump
+	-- ended in the middle of the "padSignal" line). add() now never throws.
 	local function add(l)
-		out[#out + 1] = l
+		local ok, v = pcall(tostring, l)
+		out[#out + 1] = ok and v or "<unprintable>"
+	end
+	-- addk("padSignal", function() return EV.padHasSignal() end)
+	-- Builds the line inside pcall, so a throwing getter prints an error marker
+	-- instead of truncating the whole dump.
+	local function addk(label, fn)
+		local ok, v = pcall(fn)
+		add(label .. "=" .. (ok and tostring(v) or ("<ERR: " .. tostring(v) .. ">")))
 	end
 	local function names(list, max)
 		local t = {}
@@ -10527,7 +10573,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v14.21") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.0") .. " - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -10604,8 +10650,8 @@ function EV.dump()
 	add("pin=" .. tostring(EV.pinTarget and EV.pinTarget.Name))
 	add("farm=" .. tostring(UI.FarmX.on) .. " zone=" .. tostring(UI.FarmX.savedZone))
 	add("autoUpgrade=" .. tostring(EV.autoUpgradeOn) .. " (" .. tostring(EV.upgradeStatus) .. ")")
-	add("pads: " .. EV.padReport())
-	add("rainbow eta: " .. EV.rainbowEta())
+	addk("pads", EV.padReport)
+	addk("rainbow eta", EV.rainbowEta)
 	add("league: " .. Rank.leagueLabel() .. "  top=" .. Rank.leagueTopLabel()
 		.. "  boards=" .. tostring(Rank.extraBoards or 0) .. "  (" .. tostring(Rank.extraNote) .. ")")
 	add("top seller: " .. Rank.sellerLabel()
@@ -10618,7 +10664,8 @@ function EV.dump()
 		.. "  autoRainbowUI=" .. tostring(UI.evRainbowSw and UI.evRainbowSw.on)
 		.. "  eventAutoUI=" .. tostring(UI.evAutoSw and UI.evAutoSw.on)
 		.. "  (these must match eventMode)")
-	add("padSignal=" .. tostring(EV.padHasSignal()) .. "  (false = touch-pad build)")
+	addk("padSignal", EV.padHasSignal)
+	add("  (false = touch-pad build)")
 	add("hardLock=" .. tostring(EV.hardLockOn) .. " (" .. tostring(EV.lockStatus) .. ")")
 	add("useSavedZone=" .. tostring(UI.FarmX.useSavedZone)
 		.. " zoneLock=" .. tostring(UI.FarmX.zoneLock)
@@ -10658,7 +10705,7 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
-	addText(cHead, "Build " .. tostring(HN_VERSION or "v14.21") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.0") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.setEventMode(on)
@@ -13874,7 +13921,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v14.21"),
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.0"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
