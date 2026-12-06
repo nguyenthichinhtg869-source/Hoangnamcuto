@@ -1,11 +1,19 @@
 --[[
-    HoangNamCuToHub v14.18 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.19 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
-    Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
+    Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v14.19 CHANGES
+      * Anti-AFK rebuilt for PS99: auto-ON at load, Idled + VirtualUser,
+        heartbeat + independent watchdog, survives respawn and screen saver.
+      * Event tab: Go To Machine / Go To Party fixed (live re-scan, bounding
+        box + floor raycast teleport, visible OK/FAIL status under buttons).
+      * Event scan now prefers the real GumballMachine and a Party object
+        instead of the decorative Gumball towers / giant Street model.
 ]]
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
@@ -52,6 +60,10 @@ local State = {
 	Down = false,
 	Alive = true,
 }
+
+-- Expose the movement state so the standalone PS99_AntiAFK.lua can see
+-- whether the farm/fly/speed is driving the character.
+env.HN_State = State
 
 local connections = {}
 local function connect(signal, fn)
@@ -376,27 +388,48 @@ end
 
 RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Value - 1, onFrame)
 
+------------------------------------------------------------------
+-- 2b. PS99 ANTI-AFK (Pet Simulator 99 dedicated)
+------------------------------------------------------------------
+-- PS99 kicks after 20 minutes without a real input. The ONLY reliable
+-- client-side counter is Player.Idled + VirtualUser, because PS99 reads
+-- the engine idle timer, not the character position. This version is
+-- built for PS99 specifically:
+--   * Idled fires -> click instantly, then retry twice (PS99 sometimes
+--     fires Idled before the character is fully loaded).
+--   * A heartbeat pulse every 90s keeps the timer cold even when the
+--     game throttles Heartbeat while the screen saver is on.
+--   * A watchdog every 30s runs on its own thread, independent of the
+--     render loop, so it survives 3D rendering being disabled.
+--   * It never calls Humanoid:MoveTo while the farm / fly / speed is
+--     driving, so it cannot fight the farm or trip PS99 movement checks.
+--   * Auto-enabled on script load (setAntiAfk(true) after the UI builds).
 local afkActive = false
 local afkConn
 local afkInputConn
 local afkHeartbeatConn
+local afkRespawnConn
 local afkWatchdogOn = false
 local afkLastPulse = 0
 local afkPulseCount = 0
 local afkLastReason = "Ready"
 local afkLastRealInput = os.clock()
+local afkStartedAt = 0
+local afkNextPulse = 0
 
+-- PS99-safe pulse. Every step is pcall'd: one blocked API must not stop
+-- the others, otherwise the account can still idle out.
 local function pulseAntiAfk(reason)
 	if not afkActive or not State.Alive then
-		return
+		return false
 	end
 	afkPulseCount = afkPulseCount + 1
 	afkLastPulse = os.time()
 	afkLastReason = reason or "Keepalive"
+	afkNextPulse = os.clock() + 90
 
-	-- 1) VirtualUser is the engine's own input simulator. The click must use a
-	-- Vector2 only: passing a CFrame as a second argument makes the call fail
-	-- silently inside pcall, which is why the old build could still idle out.
+	-- 1) VirtualUser is the engine's own input simulator. ClickButton1/2
+	-- take a Vector2 only; a CFrame second argument fails silently.
 	pcall(function()
 		VirtualUser:CaptureController()
 		VirtualUser:ClickButton1(Vector2.new(2, 2))
@@ -406,62 +439,86 @@ local function pulseAntiAfk(reason)
 		VirtualUser:ClickButton2(Vector2.new(2, 2))
 	end)
 
-	-- 2) A tiny real movement request. Roblox resets its idle timer on
-	-- character movement even when 3D rendering is disabled, so this keeps the
-	-- 20-minute kick away while the white/black screen is on.
-	pcall(function()
-		local farmDriving = UI.FarmX and UI.FarmX.on
-		local hum, root = getHum(), getRoot()
-		if hum and root and not farmDriving then
-			hum:MoveTo(root.Position + Vector3.new(0, 0, 0.8))
-		end
-	end)
+	-- 2) Executor fallbacks. Some mobile executors patch VirtualUser but
+	-- still expose mouse1click / keypress. A top-left click is harmless.
+	if type(mouse1click) == "function" then
+		pcall(mouse1click)
+	end
 
-	-- 3) Keep the camera alive without changing what the player sees.
+	-- 3) Tiny camera nudge. PS99 counts camera input as activity, and this
+	-- does not move the character or change what the player sees.
 	pcall(function()
 		local cam = workspace.CurrentCamera
 		if cam then
 			cam.CFrame = cam.CFrame * CFrame.Angles(0, math.rad(0.01), 0)
 		end
 	end)
+
+	-- 4) Last resort: a 0.4-stud step, ONLY when nothing else is driving
+	-- the character. Never while farming / flying / speed hacking.
+	pcall(function()
+		local farmDriving = (UI.FarmX and UI.FarmX.on) or State.Fly or State.Speed or State.CSpeed
+		local hum, root = getHum(), getRoot()
+		if hum and root and not farmDriving then
+			hum:MoveTo(root.Position + Vector3.new(0, 0, 0.4))
+		end
+	end)
+	return true
 end
 
 local function setAntiAfk(on)
 	afkActive = on and true or false
 	if afkActive then
+		afkStartedAt = os.clock()
 		afkLastRealInput = os.clock()
+		afkNextPulse = os.clock() + 90
+		-- Idled is the event PS99 actually uses for the 20-minute kick.
 		if not afkConn and player and player.Idled then
 			afkConn = player.Idled:Connect(function(idleTime)
 				pulseAntiAfk("Idled(" .. tostring(math.floor(tonumber(idleTime) or 0)) .. "s)")
 				task.delay(1, function()
-					pulseAntiAfk("Idled-retry")
+					pulseAntiAfk("Idled-retry-1")
+				end)
+				task.delay(4, function()
+					pulseAntiAfk("Idled-retry-2")
 				end)
 			end)
 		end
+		-- Any real tap resets the timer; the pulse then waits a full cycle.
 		if not afkInputConn then
 			afkInputConn = UserInputService.InputBegan:Connect(function()
 				afkLastRealInput = os.clock()
+				afkNextPulse = os.clock() + 90
 			end)
 		end
+		-- Heartbeat guard: 90s of no real input -> pulse.
 		if not afkHeartbeatConn then
 			afkHeartbeatConn = RunService.Heartbeat:Connect(function()
 				if not afkActive or not State.Alive then
 					return
 				end
 				local now = os.clock()
-				if now - afkLastRealInput >= 240 then
-					afkLastRealInput = now
+				if now >= afkNextPulse and now - afkLastRealInput >= 90 then
 					pulseAntiAfk("Heartbeat")
 				end
 			end)
 		end
-		-- Dedicated watchdog: independent from render/heartbeat throttling, so
-		-- it keeps pulsing even when the Screen Saver disables 3D rendering.
+		-- Re-arm after a PS99 respawn / rejoin, because a new character can
+		-- reset the engine idle timer and drop old input state.
+		if not afkRespawnConn and player then
+			afkRespawnConn = player.CharacterAdded:Connect(function()
+				task.wait(2)
+				if afkActive then
+					pulseAntiAfk("Respawn")
+				end
+			end)
+		end
+		-- Dedicated watchdog thread, independent of render throttling.
 		if not afkWatchdogOn then
 			afkWatchdogOn = true
 			task.spawn(function()
 				while afkActive and State.Alive do
-					task.wait(45)
+					task.wait(30)
 					if afkActive and State.Alive then
 						pcall(pulseAntiAfk, "Watchdog")
 					end
@@ -483,9 +540,29 @@ local function setAntiAfk(on)
 			afkHeartbeatConn:Disconnect()
 			afkHeartbeatConn = nil
 		end
+		if afkRespawnConn then
+			afkRespawnConn:Disconnect()
+			afkRespawnConn = nil
+		end
 		afkLastReason = "OFF"
 	end
 end
+
+-- Public handle so the user (or another script) can control it:
+--   HN_AntiAFK.on() / HN_AntiAFK.off() / HN_AntiAFK.status()
+env.HN_AntiAFK = {
+	on = function() setAntiAfk(true) end,
+	off = function() setAntiAfk(false) end,
+	status = function()
+		return {
+			active = afkActive,
+			pulses = afkPulseCount,
+			last = afkLastPulse,
+			reason = afkLastReason,
+			uptime = math.floor(os.clock() - afkStartedAt),
+		}
+	end,
+}
 
 ------------------------------------------------------------------
 -- 3. SUPER FIX LAG Optimizer Engine (Deduplicated, Batched, Restorable)
@@ -2812,7 +2889,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.18",
+	Text = "HN SCRIPT v14.19",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -3397,15 +3474,15 @@ do
 	end)
 
 	local cAfk = newCard(pMain, "Session Protection")
-	UI.afkSwitch = addSwitch(cAfk, "Anti AFK (Keepalive + Idled)", false, function(on)
+	UI.afkSwitch = addSwitch(cAfk, "Anti AFK PS99 (auto ON)", true, function(on)
 		setAntiAfk(on)
 		if UI.afkStatus then
 			UI.afkStatus.Text = on
-				and ("Anti AFK: ON (Pulses: " .. tostring(afkPulseCount) .. ")")
-				or "Anti AFK: OFF"
+				and ("Anti AFK PS99: ON (Pulses: " .. tostring(afkPulseCount) .. ")")
+				or "Anti AFK PS99: OFF"
 		end
 	end)
-	UI.afkStatus = addText(cAfk, "Anti AFK: OFF", C.muted)
+	UI.afkStatus = addText(cAfk, "Anti AFK PS99: ON (auto-started)", C.muted)
 
 	-- Quick toggle for the zone lock. UI.FarmX is created later in the file, so
 	-- every read here is lazy: at build time we fall back to the real default
@@ -7389,7 +7466,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.18 ===")
+	add("=== HN UPDATE DUMP v14.19 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -8881,7 +8958,19 @@ function EV.scan(force)
 	local d = {}
 	d.rainbow = EV.search({ "rainbow" }, 1, true)[1]
 	d.rainbowAll = EV.search({ "rainbow" }, 12, true)
-	d.machine = EV.search({ "gumball" }, 6, true)
+	d.machine = EV.search({ "gumball" }, 8, true)
+	-- Put the real machine model first. The towers also contain "Gumball"
+	-- in their name, and teleporting to a tower looks like the button failed.
+	table.sort(d.machine, function(a, b)
+		local an = string.lower(a.Name)
+		local bn = string.lower(b.Name)
+		local am = string.find(an, "gumballmachine", 1, true) ~= nil
+		local bm = string.find(bn, "gumballmachine", 1, true) ~= nil
+		if am ~= bm then
+			return am
+		end
+		return #a.Name < #b.Name
+	end)
 	d.instance = EV.instanceRoot()
 	-- The gift pad and the party meter live inside the event instance, so they
 	-- are searched there first and only then across the whole map.
@@ -8905,7 +8994,17 @@ function EV.scan(force)
 		if EV.has(d2.Name, "party") then d.party[#d.party + 1] = d2 end
 	end
 	if #d.party == 0 then
-		d.party = EV.search({ "street party", "streetparty", "street", "festival", "concert", "crowd", "stage" }, 6, true)
+		local all = EV.search({ "street party", "streetparty", "street", "festival", "concert", "crowd", "stage" }, 20, true)
+		-- A real "Party..." object beats the giant Street model, whose pivot
+		-- is in the middle of the road and makes the teleport look broken.
+		for _, inst in ipairs(all) do
+			if EV.has(inst.Name, "party") then
+				d.party[#d.party + 1] = inst
+			end
+		end
+		if #d.party == 0 then
+			d.party = all
+		end
 	end
 	d.store = EV.search({ "mysterystore", "mystery store" }, 6, true)
 	d.zones = EV.storeZones()
@@ -8946,26 +9045,96 @@ function EV.scan(force)
 end
 
 -- Teleport the character onto a spot just inside pet attack range of target.
+-- Bounding box of a Model or BasePart. Used by the teleport buttons so
+-- "Go To Machine" lands on the floor NEXT TO the object instead of inside
+-- its walls (the old code used the pivot only, which is why the button
+-- looked dead on big models such as the Gumball Machine / Street).
+function EV.boundsOf(inst)
+	if not inst or not inst.Parent then
+		return nil, nil
+	end
+	if inst:IsA("BasePart") then
+		return inst.Position, inst.Size
+	end
+	local ok, cf, size = pcall(function()
+		return inst:GetBoundingBox()
+	end)
+	if ok and cf and size then
+		return cf.Position, size
+	end
+	local ok2, cf2 = pcall(function()
+		return inst:GetPivot()
+	end)
+	if ok2 and cf2 then
+		return cf2.Position, Vector3.new(4, 4, 4)
+	end
+	return nil, nil
+end
+
+-- Teleport the character to a safe standing spot beside a target.
+-- 1) take the target's bounding box (not just the pivot)
+-- 2) pick a point outside the box, on the side the player is coming from
+-- 3) raycast down to the real floor so we never spawn inside a roof
+-- 4) only then write the CFrame
 function EV.standOn(target, reach)
 	local root = getRoot()
 	if not root or not target or not target.Parent then
-		return false
+		return false, "no target"
 	end
-	local tp = UI.FarmX.posOf(target)
+	local tp, size = EV.boundsOf(target)
 	if not tp then
-		return false
+		return false, "no position"
 	end
 	local here = root.Position
 	local dir = Vector3.new(tp.X - here.X, 0, tp.Z - here.Z)
 	if dir.Magnitude < 0.1 then
 		dir = Vector3.new(1, 0, 0)
 	end
-	local spot = tp - dir.Unit * (reach or 4) + Vector3.new(0, 3.2, 0)
+	local radius = reach or 6
+	if size then
+		radius = math.max(radius, math.max(size.X, size.Z) * 0.5 + 2)
+	end
+	-- Cap the offset: a huge model (the Street) must not push the player
+	-- hundreds of studs away from the actual event.
+	radius = math.clamp(radius, reach or 6, 40)
+	local topY = tp.Y + (size and (size.Y * 0.5) or 0)
+	local spot = Vector3.new(tp.X, topY + 5, tp.Z) - dir.Unit * radius
+
+	-- Find the real floor under the spot, ignoring the player and the
+	-- target itself (otherwise the ray hits the machine's own roof).
+	local floor
+	pcall(function()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local ignore = { target }
+		if player.Character then
+			table.insert(ignore, player.Character)
+		end
+		params.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(spot + Vector3.new(0, 80, 0), Vector3.new(0, -300, 0), params)
+		if hit then
+			floor = hit.Position
+		end
+	end)
+	if floor then
+		spot = floor + Vector3.new(0, 3.2, 0)
+	end
+
 	local ok = pcall(function()
 		root.CFrame = CFrame.new(spot)
 		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
 	end)
-	return ok
+	if ok then
+		-- Small settle step so PS99 replicates the new position cleanly.
+		pcall(function()
+			local hum = getHum()
+			if hum then
+				hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+			end
+		end)
+	end
+	return ok, spot
 end
 
 -- ---------------------------------------------------------------- rainbow
@@ -9184,13 +9353,51 @@ function EV.claimGift()
 end
 
 -- ---------------------------------------------------------------- teleports
+-- Re-find a target by the button label. The Event tab caches its scan for
+-- 2 seconds; if the object was renamed/moved between scans the old button
+-- handler passed nil and silently did nothing. This always retries live.
+function EV.findByLabel(label)
+	local low = string.lower(tostring(label or ""))
+	local keys
+	if string.find(low, "machine", 1, true) then
+		keys = { "gumball", "machine" }
+	elseif string.find(low, "party", 1, true) then
+		keys = { "street party", "streetparty", "party", "street", "festival", "stage" }
+	elseif string.find(low, "rainbow", 1, true) then
+		keys = { "rainbow" }
+	elseif string.find(low, "gift", 1, true) then
+		keys = { "gift", "anniversary", "present" }
+	else
+		keys = { low }
+	end
+	local list = EV.search(keys, 8, true)
+	-- Prefer a real model over a decorative part when both match.
+	for _, inst in ipairs(list) do
+		if inst:IsA("Model") then
+			return inst
+		end
+	end
+	return list[1]
+end
+
 function EV.goTo(obj, label)
+	-- If the cached object is gone, rescan once and find it by label.
 	if not obj or not obj.Parent then
-		EV.status = tostring(label) .. " not found"
+		pcall(function()
+			EV.scan(true)
+		end)
+		obj = EV.findByLabel(label)
+	end
+	if not obj or not obj.Parent then
+		EV.status = tostring(label) .. " not found - press Scan Event Now"
 		return false
 	end
-	local ok = EV.standOn(obj, 6)
-	EV.status = ok and ("teleported to " .. tostring(label)) or "teleport blocked"
+	local ok, why = EV.standOn(obj, 6)
+	if ok then
+		EV.status = "teleported to " .. tostring(label)
+	else
+		EV.status = "teleport blocked: " .. tostring(why)
+	end
 	return ok
 end
 
@@ -9208,7 +9415,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.18 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.19 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -9503,15 +9710,32 @@ function UI.Event.build()
 	UI.evPartyRow = addInfoRow(cParty, "Street Party")
 	UI.evMachineRow = addInfoRow(cParty, "Gumball Machine")
 	local goMachine, goParty = addButtonPair(cParty, "Go To Machine", "Go To Party", C.ice, C.green)
-	connect(goMachine.Activated, function()
-		local d = EV.data or EV.scan()
-		EV.goTo(d.machine and d.machine[1], "Gumball Machine")
+	UI.evPartyStatus = addText(cParty, "Teleport: ready - press a button", C.muted)
+	local function eventGo(kind, label)
+		local d = EV.data
+		if not d or os.clock() - (EV.lastScan or 0) > 2 then
+			pcall(function()
+				d = EV.scan(true)
+			end)
+		end
+		local obj
+		if kind == "machine" then
+			obj = d and d.machine and d.machine[1]
+		else
+			obj = d and d.party and d.party[1]
+		end
+		local ok = EV.goTo(obj, label)
+		if UI.evPartyStatus then
+			UI.evPartyStatus.Text = (ok and "OK - " or "FAIL - ") .. tostring(EV.status)
+			UI.evPartyStatus.TextColor3 = ok and C.green or C.red
+		end
 		EV.refresh()
+	end
+	connect(goMachine.Activated, function()
+		eventGo("machine", "Gumball Machine")
 	end)
 	connect(goParty.Activated, function()
-		local d = EV.data or EV.scan()
-		EV.goTo(d.party and d.party[1], "Street Party")
-		EV.refresh()
+		eventGo("party", "Street Party")
 	end)
 	addText(cParty, "Street Party fills with every sale in the server. When it fills, the whole street parties for 2 minutes with extra HUGE / TITANIC / GARGANTUAN luck and much better Golden / Rainbow / Shiny odds.", C.muted)
 
@@ -9603,6 +9827,9 @@ function EV.refresh()
 	set(UI.evGiftClaimed, EV.claimed)
 	set(UI.evPartyRow, (d.party and #d.party > 0) and "present" or "not active")
 	set(UI.evMachineRow, (d.machine and #d.machine > 0) and "present" or "not found")
+	if UI.evPartyStatus and EV.status then
+		UI.evPartyStatus.Text = tostring(EV.status)
+	end
 end
 
 ------------------------------------------------------------------
@@ -11797,6 +12024,22 @@ UI.Event.build()
 selectTab(1)
 
 ------------------------------------------------------------------
+-- AUTO ANTI-AFK ON LOAD (PS99)
+------------------------------------------------------------------
+-- The user asked for anti-AFK to be active the moment the script runs.
+-- This runs after the UI exists so the switch and the status label are
+-- already created and can be synced to ON.
+task.defer(function()
+	pcall(setAntiAfk, true)
+	if UI.afkSwitch and UI.afkSwitch.set then
+		pcall(UI.afkSwitch.set, true, true)
+	end
+	if UI.afkStatus then
+		UI.afkStatus.Text = "Anti AFK PS99: ON (auto-started) | Pulses: " .. tostring(afkPulseCount)
+	end
+end)
+
+------------------------------------------------------------------
 -- 8. Floating HN Button & Keyboard Shortcuts
 ------------------------------------------------------------------
 float = make("TextButton", {
@@ -11924,8 +12167,8 @@ local function tickSecond()
 
 	if UI.afkStatus then
 		UI.afkStatus.Text = afkActive
-			and ("Anti AFK: ON (" .. tostring(afkLastReason) .. ") | Pulses: " .. tostring(afkPulseCount) .. (afkLastPulse > 0 and (" | Last: " .. fmtTime(os.time() - afkLastPulse) .. " ago") or ""))
-			or "Anti AFK: OFF"
+			and ("Anti AFK PS99: ON (" .. tostring(afkLastReason) .. ") | Pulses: " .. tostring(afkPulseCount) .. (afkLastPulse > 0 and (" | Last: " .. fmtTime(os.time() - afkLastPulse) .. " ago") or ""))
+			or "Anti AFK PS99: OFF"
 	end
 	UI.optStatus.Text = OptOn
 		and ("Status: ACTIVE (" .. tostring(totalChanges()) .. " properties optimized)")
@@ -12293,6 +12536,7 @@ function cleanup()
 	end)
 
 	pcall(setAntiAfk, false)
+	env.HN_AntiAFK = nil
 	if UI.FarmX then
 		UI.FarmX.running = false
 		pcall(UI.FarmX.stop)
@@ -12448,7 +12692,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.18",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.19",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
