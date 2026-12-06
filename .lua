@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.17 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.18 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.17",
+	Text = "HN SCRIPT v14.18",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -7389,7 +7389,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.17 ===")
+	add("=== HN UPDATE DUMP v14.18 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -7731,6 +7731,93 @@ UI.Event = UI.Event or {}
 local EV = UI.Event
 
 EV.on = false
+EV.eventFarmStatus = "off"
+EV.lastEventFarm = 0
+
+-- The store level is the ONLY reliable upgrade signal PS99 sends to the
+-- client. The v14.17 COIN HUNT dump proved the coin wallet is not replicated
+-- at all, but this attribute is:
+--     attr MysteryStoreUpgradeLevel = 31
+function EV.storeLevel()
+	local v = player:GetAttribute("MysteryStoreUpgradeLevel")
+	if type(v) == "number" then return v end
+	return nil
+end
+
+-- Best event zone to farm right now: the store zone with the most live
+-- breakables. This is what EVENT MODE farms while the rainbow is down.
+function EV.bestEventZone()
+	local best, bestN
+	for _, z in ipairs(EV.storeZones()) do
+		if z.count > 0 and not z.isEnd and not z.isRainbow then
+			if not bestN or z.count > bestN then
+				best, bestN = z.name, z.count
+			end
+		end
+	end
+	return best, bestN
+end
+
+-- EVENT MODE: farm the event area. Rainbow when it is up, store zone when it
+-- is not. Before this existed the toggle did nothing at all.
+function EV.startEventFarm()
+	if EV.rainbowOn then
+		EV.eventFarmStatus = "rainbow is running"
+		return true
+	end
+	local zone, n = EV.bestEventZone()
+	local here = UI.FarmX.myZone()
+	-- Prefer the zone the player is standing in when it is an event zone, so
+	-- pressing the switch does not yank the character across the map.
+	local zones = EV.storeZones()
+	local hereIsEvent = false
+	for _, z in ipairs(zones) do
+		if z.name == here and z.count > 0 then hereIsEvent = true end
+	end
+	if hereIsEvent then zone, n = here, nil end
+	if not zone then
+		EV.eventFarmStatus = "no event zone found"
+		return false
+	end
+	if not EV.farmZoneByName(zone) then
+		EV.eventFarmStatus = "could not pin " .. zone
+		return false
+	end
+	if not UI.FarmX.on then
+		pcall(UI.FarmX.start)
+		if UI.farmXSwitch then pcall(UI.farmXSwitch.set, true, true) end
+	end
+	-- Pets must actually damage things for an event farm to make sense.
+	UI.Farm.petDamageMode = true
+	pcall(UI.Farm.setPetSpeed, true)
+	EV.eventFarmStatus = string.format("farming %s", zone)
+	return true
+end
+
+function EV.eventFarmTick()
+	if not EV.on then
+		return
+	end
+	if EV.rainbowOn then
+		EV.eventFarmStatus = "rainbow is running"
+		return
+	end
+	local now = os.clock()
+	if now - (EV.lastEventFarm or 0) < 5 then
+		return
+	end
+	EV.lastEventFarm = now
+	-- Re-pin if the farm engine lost its zone (respawn, game teleport, death).
+	if not UI.FarmX.savedZone or not UI.FarmX.useSavedZone then
+		EV.startEventFarm()
+		return
+	end
+	if not UI.FarmX.on then
+		pcall(UI.FarmX.start)
+		if UI.farmXSwitch then pcall(UI.farmXSwitch.set, true, true) end
+	end
+	EV.eventFarmStatus = "farming " .. tostring(UI.FarmX.savedZone)
+end
 EV.status = "idle"
 EV.rainbowOn = false
 EV.rainbowStatus = "off"
@@ -8327,92 +8414,77 @@ function EV.upgradeTick()
 		EV.upgradeStatus = "no Level pads (MysteryStoreLevelPads missing)"
 		return
 	end
-	-- COINS, not diamonds. See EV.findCoin().
-	local have = EV.coinValue()
 	EV.padFired = EV.padFired or {}
 	EV.padCostCache = EV.padCostCache or {}
 
-	-- Which pads still have a readable price? The cheapest priced pad is the
-	-- next one to buy. Pads BELOW that level have no price left because they
-	-- are already owned, so they must be ignored instead of probed forever.
-	local priced, cheapest, cheapestCost = {}, nil, nil
-	for _, p in ipairs(pads) do
-		local cost = EV.padCost(p.inst)
-		if cost then
-			priced[#priced + 1] = p
-			if not cheapestCost or cost < cheapestCost then
+	-- The coin wallet is NOT replicated to the client (proven by the COIN HUNT
+	-- dump: no coin ValueBase anywhere). So the balance can never gate the
+	-- upgrade. What IS replicated is the store level attribute:
+	--     attr MysteryStoreUpgradeLevel = 31
+	-- That is the authoritative "how far am I" value, and it is also the only
+	-- reliable success signal: if it goes up, the purchase went through.
+	local lvl = EV.storeLevel()
+	local prev = EV.lastStoreLevel
+	EV.lastStoreLevel = lvl
+	if lvl and prev and lvl > prev then
+		EV.upgradeStatus = string.format("store level %d -> %d (upgrade confirmed)", prev, lvl)
+		EV.padCostCache = {}
+		EV.padNoPrice = {}
+		EV.probeOnce = {}
+		EV.lastFiredLevel = nil
+		return
+	end
+
+	-- Which pad is the NEXT one? If the attribute is readable, the next pad is
+	-- exactly level+1. Otherwise fall back to the cheapest pad that still shows
+	-- a price.
+	local target
+	if lvl then
+		for _, p in ipairs(pads) do
+			if p.level == lvl + 1 then target = p end
+		end
+		if not target then
+			local maxPad = 0
+			for _, p in ipairs(pads) do
+				if p.level > maxPad then maxPad = p.level end
+			end
+			EV.upgradeStatus = string.format(
+				"store level %d - no pad above it (pads go to %d)", lvl, maxPad)
+			return
+		end
+	else
+		local cheapest, cheapestCost
+		for _, p in ipairs(pads) do
+			local cost = EV.padCost(p.inst)
+			if cost and (not cheapestCost or cost < cheapestCost) then
 				cheapest, cheapestCost = p, cost
 			end
 		end
-	end
-	if not cheapest then
-		-- Nothing readable. Two possibilities:
-		--   a) the billboards have not streamed in yet  -> probe the lowest pad
-		--   b) every pad is already owned (max level)   -> say so, stop probing
-		-- Probing walks the character onto the pad, so it must be a one-shot per
-		-- level. Doing it every tick would drag the player out of the farm zone
-		-- over and over.
-		EV.probeOnce = EV.probeOnce or {}
-		local probe, owned = nil, 0
-		for _, p in ipairs(pads) do
-			local blankSince = EV.padNoPrice[p.level]
-			if blankSince and os.clock() - blankSince > 3 then
-				owned = owned + 1
-			elseif not (EV.padCostCache[p.level]) and not EV.probeOnce[p.level] and not probe then
-				probe = p
-			end
-		end
-		if owned >= #pads then
-			EV.upgradeStatus = "all " .. tostring(#pads) .. " levels owned - nothing to buy"
-			return
-		end
-		if probe and now - (EV.lastProbe or 0) > 0.8 then
-			EV.lastProbe = now
-			EV.probeOnce[probe.level] = true
-			EV.upgradeStatus = "probing Level" .. tostring(probe.level) .. " price..."
-			local got = EV.padProbe(probe.inst)
-			EV.upgradeStatus = got
-				and string.format("Level%d costs %s (read live)", probe.level, abbr(got))
-				or string.format("Level%d shows no price - it may already be owned", probe.level)
-		end
-		return
-	end
-
-	-- Success check: if the pad we fired is no longer priced, it was bought.
-	if EV.lastFiredLevel and EV.lastFiredAt and now - EV.lastFiredAt > 1.2 then
-		local still
-		for _, p in ipairs(priced) do
-			if p.level == EV.lastFiredLevel then still = p end
-		end
-		if not still then
-			EV.padCostCache[EV.lastFiredLevel] = nil
-			EV.upgradeStatus = string.format("Level%d upgraded - price gone", EV.lastFiredLevel)
-			EV.lastFiredLevel = nil
+		target = cheapest
+		if not target then
+			EV.upgradeStatus = "no readable pad price and no store level attribute"
 			return
 		end
 	end
 
-	if have < cheapestCost then
-		EV.upgradeStatus = string.format("need %s coins for Level%d, have %s",
-			abbr(cheapestCost), cheapest.level, abbr(have))
+	-- Blind-fire with a cooldown. We cannot read the balance, so the only sane
+	-- behaviour is: stand on the pad, fire the prompt, wait, check the level
+	-- attribute. If it did not move, wait longer before trying again.
+	local gap = EV.upgradeGap or 6
+	if now - (EV.padFired[target.level] or 0) < gap then
+		EV.upgradeStatus = string.format("Level%d fired, waiting for server", target.level)
 		return
 	end
-	if now - (EV.padFired[cheapest.level] or 0) < 20 then
-		EV.upgradeStatus = string.format("Level%d fired, waiting for server", cheapest.level)
-		return
-	end
-
-	EV.padFired[cheapest.level] = now
-	EV.lastFiredLevel = cheapest.level
-	EV.lastFiredAt = now
+	EV.padFired[target.level] = now
+	EV.lastFiredLevel = target.level
 	EV.upgradeTries = (EV.upgradeTries or 0) + 1
-	EV.upgradeStatus = string.format("upgrading -> Level%d (%s coins)",
-		cheapest.level, abbr(cheapestCost))
+	EV.upgradeStatus = string.format("trying Level%d (store level %s)",
+		target.level, lvl and tostring(lvl) or "?")
 	EV.probing = true
-	EV.standOn(cheapest.inst, 0.5)
+	EV.standOn(target.inst, 0.5)
 	task.wait(0.2)
 	local fired = 0
-	for _, d in ipairs(cheapest.inst:GetDescendants()) do
+	for _, d in ipairs(target.inst:GetDescendants()) do
 		if d:IsA("ProximityPrompt") then
 			if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
 		elseif d:IsA("ClickDetector") then
@@ -8421,11 +8493,12 @@ function EV.upgradeTick()
 	end
 	EV.probing = false
 	if fired > 0 then
-		EV.upgradeStatus = string.format("Level%d prompt fired x%d", cheapest.level, fired)
+		EV.upgradeStatus = string.format("Level%d prompt fired x%d - checking level...",
+			target.level, fired)
 	else
-		EV.upgradeStatus = string.format("stood on Level%d - no prompt, step on it once", cheapest.level)
+		EV.upgradeStatus = string.format(
+			"Level%d has no prompt - step on it once by hand", target.level)
 	end
-	EV.coinCacheT = 0
 	pcall(EV.scan, true)
 end
 
@@ -8434,9 +8507,18 @@ end
 function EV.forceUpgrade()
 	local pads = EV.padList()
 	local best, bestCost
-	for _, p in ipairs(pads) do
-		local c = EV.padCost(p.inst)
-		if c and (not bestCost or c < bestCost) then best, bestCost = p, c end
+	-- Prefer the pad that matches store level + 1; that is the real next one.
+	local lvl = EV.storeLevel()
+	if lvl then
+		for _, p in ipairs(pads) do
+			if p.level == lvl + 1 then best = p end
+		end
+	end
+	if not best then
+		for _, p in ipairs(pads) do
+			local c = EV.padCost(p.inst)
+			if c and (not bestCost or c < bestCost) then best, bestCost = p, c end
+		end
 	end
 	if not best then
 		EV.upgradeStatus = "no pad with a readable price - press EVENT DUMP"
@@ -8455,7 +8537,9 @@ function EV.forceUpgrade()
 	end
 	EV.probing = false
 	EV.upgradeStatus = string.format("manual: Level%d (%s) fired x%d",
-		best.level, abbr(bestCost), fired)
+		best.level, bestCost and abbr(bestCost) or "store level " .. tostring(lvl),
+		fired)
+	EV.lastStoreLevel = EV.storeLevel()
 	return fired > 0
 end
 
@@ -8711,7 +8795,14 @@ function EV.watch()
 	elseif n > 0 then
 		EV.watchStatus = string.format("running (%d chests left)", n)
 	else
-		EV.watchStatus = "waiting for rainbow"
+		-- Rainbow is down. If EVENT MODE is on, keep farming the event area
+		-- instead of idling for two hours.
+		if EV.on then
+			EV.safe("eventFarm", EV.startEventFarm)
+			EV.watchStatus = "rainbow down - " .. tostring(EV.eventFarmStatus)
+		else
+			EV.watchStatus = "waiting for rainbow (EVENT MODE is off)"
+		end
 	end
 	-- Free anniversary gift: claim it whenever a pad is present, at most once a
 	-- minute, and never while the rainbow owns the character.
@@ -8765,6 +8856,9 @@ function EV.selfTest()
 	t("returnToZone", function() end)
 	t("zoneCentreOf", function() EV.zoneCentreOf(UI.FarmX.savedZone) end)
 	t("coinHunt", function() EV.coinHunt() end)
+	t("storeLevel", function() EV.storeLevel() end)
+	t("bestEventZone", function() EV.bestEventZone() end)
+	t("eventFarmTick", function() EV.eventFarmTick() end)
 	t("upgradeTick", function() EV.upgradeTick() end)
 	t("watch", function() EV.watch() end)
 	t("refresh", function() EV.refresh() end)
@@ -9114,7 +9208,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.17 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.18 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -9165,6 +9259,7 @@ function EV.dump()
 	add("  my coins    = " .. abbr(EV.coinValue()) .. "  src=" .. tostring(EV.coinName)
 		.. " (" .. tostring(EV.coinSrc) .. ")")
 	add("")
+	add("  store level (attr) = " .. tostring(EV.storeLevel()))
 	add("--- COIN HUNT ---")
 	for _, l in ipairs(EV.coinHunt()) do add(l) end
 	local sign = EV.coinFromSign()
@@ -9203,6 +9298,7 @@ function EV.dump()
 	add("breakables cached=" .. tostring(#(UI.FarmX.breakCache or {})))
 	add("infpet=" .. tostring(UI.Farm.petInfStatus) .. " driving=" .. tostring(UI.Farm.petInfDriving))
 	add("farm status=" .. tostring(UI.FarmX.status))
+	add("eventMode=" .. tostring(EV.on) .. " (" .. tostring(EV.eventFarmStatus) .. ")")
 	add("--- HEALTH ---")
 	add("errors=" .. tostring(EV.errCount or 0) .. "  last=" .. tostring(EV.lastErr or "none"))
 	add("autoOn=" .. tostring(EV.autoOn) .. " (" .. tostring(EV.watchStatus) .. ")")
@@ -9227,12 +9323,19 @@ function UI.Event.build()
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
-	UI.evSwitch = addSwitch(cHead, "EVENT MODE - auto rainbow + pets on target", false, function(on)
+	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm the event area (rainbow + store)", false, function(on)
 		EV.on = on and true or false
 		if on then
+			-- Rainbow up -> chest run. Rainbow down -> farm the store zone.
+			-- The old code only tried the rainbow and gave up, which is why the
+			-- switch looked broken 90% of the day.
 			EV.startRainbow()
+			if not EV.rainbowOn then
+				EV.startEventFarm()
+			end
 		else
 			EV.stopRainbow()
+			EV.eventFarmStatus = "off"
 		end
 	end)
 	-- EVENT AUTO: the rainbow is only up 45 minutes every 2 hours, so the tab
@@ -9309,6 +9412,7 @@ function UI.Event.build()
 	end)
 	UI.evUpStatus = addInfoRow(cZn, "Upgrade Status")
 	UI.evCoinRow = addInfoRow(cZn, "My Coins")
+	UI.evStoreLvl = addInfoRow(cZn, "Store Level (attr)")
 	local btnForce = addButton(cZn, "Try Upgrade Now (manual)", C.gold, C.dark)
 	connect(btnForce.Activated, function()
 		EV.forceUpgrade()
@@ -9427,6 +9531,7 @@ function UI.Event.build()
 			EV.safe("watch", EV.watch)
 			EV.safe("upgradeTick", EV.upgradeTick)
 			EV.safe("lockTick", EV.lockTick)
+			EV.safe("eventFarmTick", EV.eventFarmTick)
 			task.wait(1)
 		end
 	end)
@@ -9489,8 +9594,10 @@ function EV.refresh()
 	if cv > 0 then
 		set(UI.evCoinRow, string.format("%s  (%s)", abbr(cv), tostring(EV.coinName)))
 	else
-		set(UI.evCoinRow, "not exposed - use Try Upgrade Now")
+		set(UI.evCoinRow, "not exposed - upgrading by store level instead")
 	end
+	local sl = EV.storeLevel()
+	set(UI.evStoreLvl, sl and tostring(sl) or "attribute missing")
 	set(UI.evLockStatus, (EV.hardLockOn and "" or "off - ") .. tostring(EV.lockStatus))
 	set(UI.evGiftRow, (d.gift and #d.gift > 0) and ("found: " .. d.gift[1].Name) or "not found")
 	set(UI.evGiftClaimed, EV.claimed)
@@ -12341,7 +12448,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.17",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.18",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
