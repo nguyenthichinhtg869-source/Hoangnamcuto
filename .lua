@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.16 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.17 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.16",
+	Text = "HN SCRIPT v14.17",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -5764,6 +5764,7 @@ UI.FarmX = {
 	-- is pinned to this AreaID + centre, no matter where the player wanders.
 	savedZone = nil,      -- AreaID string, e.g. "MysteryStoreZone_170"
 	savedZonePos = nil,   -- Vector3 centre of that zone
+	savedZoneR = nil,     -- radius (centre -> furthest breakable)
 	savedZoneN = 0,       -- breakable count when saved
 	useSavedZone = false, -- true = hard-pin to savedZone
 	zoneLock = true,      -- only farm breakables inside MY current zone
@@ -5774,6 +5775,12 @@ UI.FarmX = {
 	lastHop = 0,
 	zoneScanT = 0,
 	zoneList = {},
+	-- STICKY ZONE: once a zone is chosen it is remembered together with its
+	-- centre, and it is only re-derived when the player is far away from that
+	-- centre or the zone has no breakables left. This is what stops the lock
+	-- from silently sliding into the neighbouring zone mid-farm.
+	zoneCentre = nil,
+	zoneStickT = 0,
 }
 
 function UI.FarmX.posOf(inst)
@@ -5909,10 +5916,20 @@ end
 
 -- Walk/step to a point but stop short of it. Pets in PS99 attack anything
 -- inside their own range, so standing next to the breakable is enough.
-function UI.FarmX.moveNear(p)
+function UI.FarmX.moveNear(p, target)
 	local root, hum = getRoot(), getHum()
 	if not root or not hum or not p then
 		return
+	end
+	-- HARD GUARD: while a zone is locked, never take a single step toward an
+	-- object that lives in another zone. This is the last line of defence
+	-- against the "it teleports me to someone else's zone" bug.
+	if target and (UI.FarmX.zoneLock or UI.FarmX.useSavedZone) then
+		local mine = UI.FarmX.activeZone()
+		local a = UI.FarmX.zoneOf(target)
+		if mine and a and a ~= mine then
+			return
+		end
 	end
 	local want = math.max(6, UI.FarmX.attackRange * 0.55)
 	local cur = root.Position
@@ -5975,6 +5992,42 @@ function UI.FarmX.inZone(inst)
 	return a == nil
 end
 
+-- A safe standing point inside a zone: the nearest real breakable of that
+-- AreaID. Falls back to the saved centroid when the zone is empty.
+function UI.FarmX.zoneSpot(name)
+	local origin = getRoot() and getRoot().Position
+	local best, bestD
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == name then
+			local q = UI.FarmX.posOf(inst)
+			if q then
+				if not origin then
+					return q
+				end
+				local d = (q - origin).Magnitude
+				if not bestD or d < bestD then
+					bestD, best = d, q
+				end
+			end
+		end
+	end
+	return best or UI.FarmX.savedZonePos
+end
+
+-- Teleport the character into the pinned zone, safely.
+function UI.FarmX.returnToZone()
+	local zone = UI.FarmX.savedZone
+	local root = getRoot()
+	if not root then return false end
+	local p = zone and UI.FarmX.zoneSpot(zone) or UI.FarmX.savedZonePos
+	if not p then return false end
+	pcall(function()
+		root.CFrame = CFrame.new(p + Vector3.new(0, 4, 0))
+		root.AssemblyLinearVelocity = Vector3.zero
+	end)
+	return true
+end
+
 -- A drop that fell outside the saved zone must not drag the character away.
 function UI.FarmX.dropOutOfZone(drop)
 	if not (UI.FarmX.useSavedZone and UI.FarmX.savedZonePos) then
@@ -5984,7 +6037,10 @@ function UI.FarmX.dropOutOfZone(drop)
 	if not p then
 		return true
 	end
-	return (p - UI.FarmX.savedZonePos).Magnitude > 80
+	-- Distance from the centroid is a bad test for a wide zone. Use the zone's
+	-- own radius when we know it, and a generous floor otherwise.
+	local r = UI.FarmX.savedZoneR or 140
+	return (p - UI.FarmX.savedZonePos).Magnitude > (r + 40)
 end
 
 -- Which zone am I standing in? Read it from the breakables around me (they all
@@ -5997,15 +6053,51 @@ function UI.FarmX.myZone()
 		UI.FarmX.currentZone = UI.FarmX.savedZone
 		return UI.FarmX.savedZone
 	end
+
 	local origin = getRoot() and getRoot().Position
+	local list = UI.FarmX.allBreakables()
+
+	-- Centroid of one AreaID, plus how many live breakables it still has.
+	local function zoneInfo(name)
+		local sum, cnt = nil, 0
+		for _, inst in ipairs(list) do
+			if UI.FarmX.zoneOf(inst) == name then
+				local q = UI.FarmX.posOf(inst)
+				if q then
+					sum = sum and (sum + q) or q
+					cnt = cnt + 1
+				end
+			end
+		end
+		if cnt > 0 then
+			return sum / cnt, cnt
+		end
+		return nil, 0
+	end
+
+	-- STICKY PASS: keep the zone we already chose while it is still real and
+	-- the player is still standing near it. 260 studs is roughly one store
+	-- zone; anything further means the player really did move on.
+	if origin and UI.FarmX.zoneLock and UI.FarmX.currentZone
+		and UI.FarmX.currentZone ~= "--" then
+		local c, n = zoneInfo(UI.FarmX.currentZone)
+		if c and n > 0 then
+			if not UI.FarmX.zoneCentre then UI.FarmX.zoneCentre = c end
+			if (origin - UI.FarmX.zoneCentre).Magnitude < 260 then
+				return UI.FarmX.currentZone
+			end
+		end
+	end
+
+	-- DERIVE PASS: nearest breakable within 400 studs.
 	if origin then
 		local best, bestD
-		for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		for _, inst in ipairs(list) do
 			local a = UI.FarmX.zoneOf(inst)
 			if a then
-				local p = UI.FarmX.posOf(inst)
-				if p then
-					local d = (p - origin).Magnitude
+				local q = UI.FarmX.posOf(inst)
+				if q then
+					local d = (q - origin).Magnitude
 					if d <= 400 and (not bestD or d < bestD) then
 						bestD, best = d, a
 					end
@@ -6014,9 +6106,12 @@ function UI.FarmX.myZone()
 		end
 		if best then
 			UI.FarmX.currentZone = best
+			local c = zoneInfo(best)
+			UI.FarmX.zoneCentre = c or origin
 			return best
 		end
 	end
+
 	local z = UI.Farm.detectZone()
 	if z and z ~= "Unknown" then
 		UI.FarmX.currentZone = z
@@ -6114,6 +6209,19 @@ function UI.FarmX.saveZone()
 	UI.FarmX.savedZone = mine
 	UI.FarmX.savedZonePos = centre
 	UI.FarmX.savedZoneN = cnt
+	-- Largest distance from the centre to any breakable of this zone. Used so
+	-- "is this drop inside my zone" is a real test and not a fixed 80 studs.
+	local rmax = 0
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == mine then
+			local q = UI.FarmX.posOf(inst)
+			if q then
+				local d = (q - centre).Magnitude
+				if d > rmax then rmax = d end
+			end
+		end
+	end
+	UI.FarmX.savedZoneR = math.max(rmax, 60)
 	UI.FarmX.useSavedZone = true
 	UI.FarmX.zoneLock = true
 	UI.FarmX.zoneHop = false
@@ -6127,6 +6235,8 @@ function UI.FarmX.clearSavedZone()
 	UI.FarmX.savedZone = nil
 	UI.FarmX.savedZonePos = nil
 	UI.FarmX.savedZoneN = 0
+	UI.FarmX.savedZoneR = nil
+	UI.FarmX.zoneCentre = nil
 	UI.FarmX.useSavedZone = false
 	UI.FarmX.curTarget = nil
 	UI.FarmX.status = "Saved farm zone cleared"
@@ -6143,10 +6253,7 @@ function UI.FarmX.goToSavedZone()
 	if not root then
 		return false
 	end
-	local p = UI.FarmX.savedZonePos
-	pcall(function()
-		root.CFrame = CFrame.new(p + Vector3.new(0, 5, 0))
-	end)
+	pcall(UI.FarmX.returnToZone)
 	UI.FarmX.currentZone = UI.FarmX.savedZone
 	UI.FarmX.status = string.format("Went to saved zone %s", tostring(UI.FarmX.savedZone))
 	return true
@@ -7047,7 +7154,7 @@ function UI.FarmX.update()
 			-- oscillates between two distances and the pets never settle.
 			local infDriving = UI.Farm.petInfDriving
 			if not UI.FarmX.standFarm and not infDriving then
-				UI.FarmX.moveNear(p)
+				UI.FarmX.moveNear(p, target)
 			end
 			local hp = UI.FarmX.healthOf(target)
 			local hpText = hp > 0 and (" HP " .. math.floor(hp)) or ""
@@ -7073,7 +7180,9 @@ function UI.FarmX.update()
 						if root then
 							if UI.FarmX.useSavedZone and UI.FarmX.savedZonePos then
 								-- never shuffle out of the saved zone
-								root.CFrame = CFrame.new(UI.FarmX.savedZonePos + Vector3.new(0, 4, 0))
+								local sp = UI.FarmX.zoneSpot(UI.FarmX.savedZone)
+									or UI.FarmX.savedZonePos
+								root.CFrame = CFrame.new(sp + Vector3.new(0, 4, 0))
 							else
 								root.CFrame = root.CFrame * CFrame.new(math.random(-14, 14), 0, math.random(-14, 14))
 							end
@@ -7280,7 +7389,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.16 ===")
+	add("=== HN UPDATE DUMP v14.17 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -8118,6 +8227,60 @@ function EV.coinValue()
 	return 0
 end
 
+-- Full currency hunt for the dump. Lists every ValueBase whose name looks like
+-- money, with its value and path, plus every attribute on every Level pad.
+-- This answers "is the coin wallet exposed at all?" in one dump.
+function EV.coinHunt()
+	local out = {}
+	local seen = {}
+	local function scan(root, tag, cap)
+		if not root then return end
+		local n = 0
+		for _, d in ipairs(root:GetDescendants()) do
+			n = n + 1
+			if n > (cap or 4000) then break end
+			if d:IsA("ValueBase") and type(d.Value) == "number" then
+				local nm = string.lower(d.Name)
+				if coinRank(d.Name) > 0
+					or string.find(nm, "coin", 1, true)
+					or string.find(nm, "token", 1, true)
+					or string.find(nm, "ticket", 1, true)
+					or string.find(nm, "cash", 1, true)
+					or string.find(nm, "money", 1, true) then
+					local key = d:GetFullName()
+					if not seen[key] then
+						seen[key] = true
+						out[#out + 1] = string.format("  %s = %s  [%s]",
+							key, abbr(d.Value), tag)
+					end
+				end
+			end
+		end
+	end
+	scan(player, "player", 800)
+	scan(workspace:FindFirstChild("__THINGS"), "__THINGS", 4000)
+	scan(EV.instanceRoot(), "instance", 2500)
+	-- attributes on the player
+	for k, v in pairs(player:GetAttributes()) do
+		if type(v) == "number" then
+			out[#out + 1] = string.format("  attr %s = %s  [player attr]", k, abbr(v))
+		end
+	end
+	-- attributes on every Level pad (this is where the price/currency lives)
+	for _, pad in ipairs(EV.padList()) do
+		local bits = {}
+		for k, v in pairs(pad.inst:GetAttributes()) do
+			bits[#bits + 1] = tostring(k) .. "=" .. tostring(v)
+		end
+		out[#out + 1] = string.format("  Level%d attrs: %s", pad.level,
+			#bits > 0 and table.concat(bits, ", ") or "none")
+	end
+	if #out == 0 then
+		out[1] = "  nothing - the wallet is NOT replicated to the client"
+	end
+	return out
+end
+
 -- Try to read the balance straight off the store billboard as a last resort
 -- (some events print "Coins: 1.2M" on the shop sign).
 function EV.coinFromSign()
@@ -8310,13 +8473,30 @@ function EV.lockTick()
 	end
 	local zone = UI.FarmX.savedZone
 	if not zone then
-		EV.lockStatus = "no saved zone - press Save My Zone"
-		return
+		-- Auto-pin: if the lock is on but nothing was saved yet, freeze the zone
+		-- the player is standing in right now. Reporting "no saved zone" and
+		-- doing nothing was useless - the lock looked on while the farm kept
+		-- sliding between zones.
+		local here = UI.FarmX.myZone()
+		if here and EV.farmZoneByName(here) then
+			zone = here
+			EV.lockStatus = "auto-pinned " .. here
+		else
+			EV.lockStatus = "no zone detected near you - walk into a store zone"
+			return
+		end
 	end
 	-- The rainbow pin owns the character while it runs; pulling the player back
 	-- to the store zone would cancel the chest run.
 	if EV.rainbowOn and EV.pinTarget and EV.pinTarget.Parent then
 		EV.lockStatus = "paused - rainbow is running"
+		return
+	end
+	-- The pad probe deliberately walks the character onto a Level pad, which is
+	-- outside the store zone. Pulling it back mid-probe meant the prompt never
+	-- fired, so auto-upgrade could never work while the lock was on.
+	if EV.probing then
+		EV.lockStatus = "paused - reading a Level pad"
 		return
 	end
 	-- never hop, never unlock
@@ -8338,7 +8518,11 @@ function EV.lockTick()
 	-- flip-flops when the player stands between two zones and the character gets
 	-- yanked back and forth every second.
 	local centre = UI.FarmX.savedZonePos
-	if centre and (root.Position - centre).Magnitude < 140 then
+	-- Tolerance scales with the zone: a big store zone is legitimately more
+	-- than 220 studs from its own centroid, and pulling the player back from a
+	-- breakable he is already standing on just looks like rubber-banding.
+	local tol = math.max(220, (UI.FarmX.savedZoneR or 0) * 0.9)
+	if centre and (root.Position - centre).Magnitude < tol then
 		EV.lockStatus = "locked on " .. zone
 		return
 	end
@@ -8360,8 +8544,24 @@ function EV.lockTick()
 		EV.lockStatus = "locked on " .. zone
 		return
 	end
-	-- Drifted out (or the game teleported us) -> go back to the saved centre.
-	local pos = UI.FarmX.savedZonePos
+	-- Drifted out (or the game teleported us) -> go back INSIDE the saved zone.
+	-- Aim at the nearest real breakable of that zone: the centroid can land in
+	-- a wall or in the empty middle of a ring-shaped zone.
+	local pos, bestPos
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == zone then
+			local q = UI.FarmX.posOf(inst)
+			if q then
+				local d = (q - root.Position).Magnitude
+				if not bestPos or d < bestPos then
+					bestPos, pos = d, q
+				end
+			end
+		end
+	end
+	if not pos then
+		pos = UI.FarmX.savedZonePos
+	end
 	if not pos then
 		EV.lockStatus = "saved zone has no centre - re-save it"
 		return
@@ -8419,11 +8619,26 @@ function EV.farmZoneByName(name)
 	UI.FarmX.savedZone = name
 	UI.FarmX.savedZonePos = sum / cnt
 	UI.FarmX.savedZoneN = cnt
+	local rmax = 0
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == name then
+			local q = UI.FarmX.posOf(inst)
+			if q then
+				local d = (q - UI.FarmX.savedZonePos).Magnitude
+				if d > rmax then rmax = d end
+			end
+		end
+	end
+	UI.FarmX.savedZoneR = math.max(rmax, 60)
 	UI.FarmX.useSavedZone = true
 	UI.FarmX.zoneLock = true
 	UI.FarmX.zoneHop = false
 	UI.FarmX.curTarget = nil
 	UI.FarmX.currentZone = name
+	UI.FarmX.zoneCentre = UI.FarmX.savedZonePos
+	-- a new pin invalidates every cached pad probe (the pads may have changed)
+	EV.probeOnce = {}
+	EV.padNoPrice = {}
 	UI.FarmX.status = string.format("Event: pinned to %s (%d breakables)", name, cnt)
 	EV.zoneStatus = string.format("%s - %d breakables", name, cnt)
 	return true
@@ -8490,13 +8705,7 @@ function EV.watch()
 		EV.stopRainbow()
 		-- Hand the character back to the zone that was saved before the event.
 		if UI.FarmX.savedZonePos then
-			local root = getRoot()
-			if root then
-				pcall(function()
-					root.CFrame = CFrame.new(UI.FarmX.savedZonePos + Vector3.new(0, 4, 0))
-					root.AssemblyLinearVelocity = Vector3.zero
-				end)
-			end
+			pcall(UI.FarmX.returnToZone)
 		end
 		EV.watchStatus = "rainbow closed -> stopped, back to " .. tostring(UI.FarmX.savedZone or "farm")
 	elseif n > 0 then
@@ -8552,6 +8761,10 @@ function EV.selfTest()
 		if UI.FarmX.savedZone then EV.farmZoneByName(UI.FarmX.savedZone) end
 	end)
 	t("lockTick", function() EV.lockTick() end)
+	t("zoneSpot", function() UI.FarmX.zoneSpot(UI.FarmX.savedZone) end)
+	t("returnToZone", function() end)
+	t("zoneCentreOf", function() EV.zoneCentreOf(UI.FarmX.savedZone) end)
+	t("coinHunt", function() EV.coinHunt() end)
 	t("upgradeTick", function() EV.upgradeTick() end)
 	t("watch", function() EV.watch() end)
 	t("refresh", function() EV.refresh() end)
@@ -8749,6 +8962,23 @@ function EV.stopRainbow()
 end
 
 -- ---------------------------------------------------------------- store zones
+-- Centroid of every breakable carrying one AreaID. Used by the zone picker so
+-- "nearest zone" is a real distance test instead of a guess.
+function EV.zoneCentreOf(name)
+	local sum, cnt = nil, 0
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == name then
+			local q = UI.FarmX.posOf(inst)
+			if q then
+				sum = sum and (sum + q) or q
+				cnt = cnt + 1
+			end
+		end
+	end
+	if cnt > 0 then return sum / cnt, cnt end
+	return nil, 0
+end
+
 function EV.farmZone(level)
 	local zones = EV.storeZones()
 	if #zones == 0 then
@@ -8764,25 +8994,43 @@ function EV.farmZone(level)
 		end
 	end
 	if not picked then
-		-- fall back to the highest zone that actually has breakables
-		for i2 = #zones, 1, -1 do
-			if zones[i2].count > 0 and not zones[i2].isEnd then
-				picked = zones[i2]
-				break
+		-- BUG FIX: the old fallback jumped to the HIGHEST zone on the map, so
+		-- pressing "Farm This Zone" teleported the player somewhere else.
+		-- Now the fallback is the zone the player is physically standing in.
+		local here = UI.FarmX.myZone()
+		if here then
+			for _, z in ipairs(zones) do
+				if z.name == here then
+					picked = z
+					break
+				end
+			end
+		end
+		if not picked then
+			-- last resort: the nearest zone to the character, never "highest"
+			local root = getRoot()
+			local origin = root and root.Position
+			local bestD
+			for _, z in ipairs(zones) do
+				if z.count > 0 and not z.isEnd then
+					local c = EV.zoneCentreOf(z.name)
+					if c and origin then
+						local d = (c - origin).Magnitude
+						if not bestD or d < bestD then
+							bestD, picked = d, z
+						end
+					end
+				end
 			end
 		end
 	end
 	if not picked then
-		EV.zoneStatus = "zone " .. tostring(level) .. " not unlocked"
+		EV.zoneStatus = "zone " .. tostring(level) .. " not unlocked and no zone near you"
 		return false
 	end
 	local ok = EV.farmZoneByName(picked.name)
-	local root = getRoot()
-	if ok and root and UI.FarmX.savedZonePos then
-		pcall(function()
-			root.CFrame = CFrame.new(UI.FarmX.savedZonePos + Vector3.new(0, 4, 0))
-			root.AssemblyLinearVelocity = Vector3.zero
-		end)
+	if ok then
+		pcall(UI.FarmX.returnToZone)
 	end
 	if ok and not UI.FarmX.on then
 		pcall(UI.FarmX.start)
@@ -8866,7 +9114,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.16 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.17 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -8916,6 +9164,9 @@ function EV.dump()
 	add("  my diamonds = " .. abbr(EV.diamonds()) .. "  (NOT used for pads)")
 	add("  my coins    = " .. abbr(EV.coinValue()) .. "  src=" .. tostring(EV.coinName)
 		.. " (" .. tostring(EV.coinSrc) .. ")")
+	add("")
+	add("--- COIN HUNT ---")
+	for _, l in ipairs(EV.coinHunt()) do add(l) end
 	local sign = EV.coinFromSign()
 	if sign then
 		add("  coin on store sign = " .. abbr(sign))
@@ -8941,6 +9192,11 @@ function EV.dump()
 	add("useSavedZone=" .. tostring(UI.FarmX.useSavedZone)
 		.. " zoneLock=" .. tostring(UI.FarmX.zoneLock)
 		.. " zoneHop=" .. tostring(UI.FarmX.zoneHop))
+	add("savedZone=" .. tostring(UI.FarmX.savedZone)
+		.. "  currentZone=" .. tostring(UI.FarmX.currentZone))
+	add("zoneCentre=" .. (UI.FarmX.zoneCentre
+		and string.format("%.0f,%.0f,%.0f", UI.FarmX.zoneCentre.X,
+			UI.FarmX.zoneCentre.Y, UI.FarmX.zoneCentre.Z) or "nil"))
 	-- What the farm engine would actually chase right now, and in which zone.
 	local pt = UI.FarmX.pickTarget and UI.FarmX.pickTarget()
 	add("pickTarget=" .. (pt and (UI.Farm.labelOf(pt) .. "  area=" .. tostring(UI.FarmX.zoneOf(pt))) or "NONE"))
@@ -9042,7 +9298,7 @@ function UI.Event.build()
 	-- 3) MYSTERY STORE ZONE LEVELS
 	local cZn = newCard(page, "MYSTERY STORE - ZONE LEVELS + AUTO UPGRADE + ZONE LOCK")
 	addText(cZn, "Update 105 added 3 more shop levels. Each level is packed with safes and vaults and opens another decor pedestal. Zones are read live from the AreaID attribute (MysteryStoreZone_N).", C.muted)
-	addStepper(cZn, "Store Zone Level", 7, 1, function(v)
+	addStepper(cZn, "Store Zone Number (AreaID suffix)", 7, 1, function(v)
 		EV.zoneLevel = v
 	end)
 	-- AUTO UPGRADE: walks onto the next Level pad only when the diamonds for it
@@ -9082,10 +9338,24 @@ function UI.Event.build()
 	end)
 	UI.evZoneRow = addInfoRow(cZn, "Zones Found")
 	UI.evZoneStatus = addInfoRow(cZn, "Zone Status")
+	UI.evZoneDbg = addInfoRow(cZn, "Zone Debug")
 	UI.evZoneCount = addInfoRow(cZn, "Breakables In Zone")
 	local znThis, znHigh = addButtonPair(cZn, "Farm This Zone", "Farm Highest Zone", C.green, C.ice)
 	connect(znThis.Activated, function()
-		EV.farmZone(EV.zoneLevel or 7)
+		-- Prefer the zone the player is standing in. Only fall back to the
+		-- stepper number when no zone can be detected around the character.
+		local here = UI.FarmX.myZone()
+		if here then
+			EV.zoneStatus = "pinning " .. here .. " (the zone you are in)"
+			EV.farmZoneByName(here)
+			pcall(UI.FarmX.returnToZone)
+			if not UI.FarmX.on then
+				pcall(UI.FarmX.start)
+				if UI.farmXSwitch then pcall(UI.farmXSwitch.set, true, true) end
+			end
+		else
+			EV.farmZone(EV.zoneLevel or 7)
+		end
 		EV.refresh()
 	end)
 	connect(znHigh.Activated, function()
@@ -9194,6 +9464,10 @@ function EV.refresh()
 	set(UI.evTokens, d.tokens and abbr(d.tokens) or "not exposed")
 	set(UI.evZoneRow, #d.zones .. " zone(s)")
 	set(UI.evZoneStatus, EV.zoneStatus)
+	set(UI.evZoneDbg, string.format("saved=%s  now=%s  r=%s",
+		tostring(UI.FarmX.savedZone or "nil"),
+		tostring(UI.FarmX.currentZone or "nil"),
+		UI.FarmX.savedZoneR and string.format("%.0f", UI.FarmX.savedZoneR) or "nil"))
 	local cnt = 0
 	for _, z in ipairs(d.zones) do
 		if z.name == UI.FarmX.savedZone then
@@ -12067,7 +12341,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.16",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.17",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
