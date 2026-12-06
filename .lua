@@ -1,11 +1,26 @@
 --[[
-    HoangNamCuToHub v15.0 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v15.1 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v15.1 CHANGES
+      * NEW: AUTO OPEN GIFT (Event tab). Opens the inventory gift boxes
+        (Qua tang) that drop from breaking store breakables, then presses the
+        Open button. Stops by itself on the red "Khong" / disabled state
+        (daily / round limit), so it never spams a dead button.
+      * NEW: AUTO USE EVENT BUFF (Event tab). Uses the "Hieu ung tang suc
+        manh" power-up effects (luck / speed / damage / coin / diamond / XP)
+        straight from the inventory.
+      * NEW: LIVE leaderboards. League / Top Seller / Top League boards are
+        discovered once, cached, and every TextLabel is hooked with
+        GetPropertyChangedSignal("Text"). The white screen now updates the
+        moment the game changes a number, plus a cheap 1 Hz re-read, instead
+        of the old 8-20s full walk that looked frozen.
+      * Inventory dump button so a box that refuses to open can be diagnosed.
 
     v15.0 CHANGES
       * ONE version constant (HN_VERSION / HN_BUILD). The menu, welcome screen
@@ -76,8 +91,8 @@
 -- Every visible label (menu header, welcome screen, both dumps) reads this, so
 -- the script can never again show an old version after an update. Bump this one
 -- line and the whole hub follows.
-HN_VERSION = "v15.0"
-HN_BUILD   = "2026-12-06b"
+HN_VERSION = "v15.1"
+HN_BUILD   = "2026-12-06c"
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
@@ -1945,6 +1960,19 @@ Rank.extraBusy = false
 Rank.leagueRows = nil
 Rank.sellerRows = nil
 Rank.rowsAt = 0
+-- LIVE UPDATE STATE ---------------------------------------------------------
+-- The old scan walked every descendant of PlayerGui + workspace (thousands of
+-- instances) each time, so it had to be throttled to 8-20s. That is why the
+-- league / top-seller numbers looked frozen. Now the boards are discovered
+-- once and CACHED, then only their text is re-read - and every TextLabel inside
+-- them is hooked with GetPropertyChangedSignal("Text"), so a change in the game
+-- updates the white screen instantly instead of waiting for the next scan.
+Rank.boardCache = {}      -- { {inst=Gui, kind="league"|"seller"}, ... }
+Rank.liveLabels = 0       -- how many labels are hooked
+Rank.liveHooked = {}      -- TextLabel -> true (already connected)
+Rank.liveHits = 0         -- how many live text changes we have applied
+Rank.liveAt = 0           -- last time a live refresh ran
+Rank.refreshBusy = false
 
 local LEAGUE_KEYS = { "league" }
 local SELLER_KEYS = { "top seller", "topseller", "top_seller", "seller", "sales" }
@@ -2073,6 +2101,20 @@ function Rank.scanExtra()
 			end
 
 			for _, b in ipairs(list) do
+				-- Remember this board and hook its labels so a text change in the
+				-- game refreshes the white screen instantly (see Rank.hookBoard).
+				local kind = ancestorMatches(b, LEAGUE_KEYS) and "league" or "seller"
+				local cached = false
+				for _, e in ipairs(Rank.boardCache) do
+					if e.inst == b then
+						cached = true
+						break
+					end
+				end
+				if not cached then
+					Rank.boardCache[#Rank.boardCache + 1] = { inst = b, kind = kind }
+					pcall(Rank.hookBoard, b, kind)
+				end
 				if ancestorMatches(b, LEAGUE_KEYS) then
 					-- Real top rows, so the white screen can show the actual board.
 					local rows = evaluateLeaderboardRows(b, 5)
@@ -2119,6 +2161,99 @@ function Rank.scanExtra()
 		Rank.extraBusy = false
 		refreshRankUI()
 	end)
+end
+
+-- ================================================================
+-- LIVE BOARD REFRESH (cheap, ~1 Hz, plus instant property hooks)
+-- ================================================================
+-- Re-evaluates ONLY the boards we already found. No descendant walking, so it
+-- is safe to run every second and the numbers move in real time.
+function Rank.refreshExtra()
+	if Rank.refreshBusy or not State.Alive then
+		return false
+	end
+	local cache = Rank.boardCache
+	if not cache or #cache == 0 then
+		return false
+	end
+	Rank.refreshBusy = true
+	local leagueRank, leagueScore, sellerRank, sellerScore
+	local leagueRows, sellerRows
+	for _, b in ipairs(cache) do
+		local inst = b.inst
+		if inst and inst.Parent then
+			if b.kind == "league" then
+				local rows = evaluateLeaderboardRows(inst, 5)
+				if rows and (not leagueRows or #rows > #leagueRows) then
+					leagueRows = rows
+				end
+				if Rank.leagueName ~= "" then
+					local r, sc = evaluateLeaderboardGui(inst, { Rank.leagueName }, true)
+					if r and (not leagueRank or r < leagueRank) then
+						leagueRank, leagueScore = r, sc
+					end
+				end
+			else
+				local rows = evaluateLeaderboardRows(inst, 5)
+				if rows and (not sellerRows or #rows > #sellerRows) then
+					sellerRows = rows
+				end
+				local r, sc = evaluateLeaderboardGui(inst, { player.Name, player.DisplayName }, true)
+				if r and (not sellerRank or r < sellerRank) then
+					sellerRank, sellerScore = r, sc
+				end
+			end
+		end
+	end
+	-- Only overwrite when we actually read something, so a transient empty
+	-- frame does not wipe good numbers off the screen.
+	if leagueRows then Rank.leagueRows = leagueRows end
+	if sellerRows then Rank.sellerRows = sellerRows end
+	if leagueRank then Rank.leagueRank, Rank.leagueScore = leagueRank, leagueScore end
+	if sellerRank then Rank.sellerRank, Rank.sellerScore = sellerRank, sellerScore end
+	Rank.rowsAt = os.time()
+	Rank.liveAt = os.time()
+	Rank.refreshBusy = false
+	return true
+end
+
+-- Hook every TextLabel inside a cached board. The moment the game rewrites a
+-- row, we re-read the board - that is the "cap nhat truc tiep" behaviour.
+function Rank.hookBoard(inst, kind)
+	if not inst or not inst.Parent then
+		return 0
+	end
+	local hooked = 0
+	local function hookLabel(lbl)
+		if not lbl or not lbl:IsA("TextLabel") then
+			return
+		end
+		if Rank.liveHooked[lbl] then
+			return
+		end
+		Rank.liveHooked[lbl] = true
+		pcall(function()
+			lbl:GetPropertyChangedSignal("Text"):Connect(function()
+				Rank.liveHits = (Rank.liveHits or 0) + 1
+				-- Debounce: a board repaint fires many Text changes at once.
+				if os.clock() - (Rank.liveDebounce or 0) < 0.2 then
+					return
+				end
+				Rank.liveDebounce = os.clock()
+				task.defer(function()
+					pcall(Rank.refreshExtra)
+					pcall(refreshRankUI)
+				end)
+			end)
+		end)
+		hooked = hooked + 1
+	end
+	hookLabel(inst)
+	for _, d in ipairs(inst:GetDescendants()) do
+		hookLabel(d)
+	end
+	Rank.liveLabels = (Rank.liveLabels or 0) + hooked
+	return hooked
 end
 
 -- Public strings used by the menu and the white screen.
@@ -3401,7 +3536,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.0"),
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.1"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -8039,7 +8174,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.0") .. " ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.1") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -10573,7 +10708,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.0") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.1") .. " - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -10664,6 +10799,12 @@ function EV.dump()
 		.. "  autoRainbowUI=" .. tostring(UI.evRainbowSw and UI.evRainbowSw.on)
 		.. "  eventAutoUI=" .. tostring(UI.evAutoSw and UI.evAutoSw.on)
 		.. "  (these must match eventMode)")
+	add("inventory: autoGift=" .. tostring(INV and INV.on) .. " opened=" .. tostring(INV and INV.opened)
+		.. " | autoBuff=" .. tostring(INV and INV.buffOn) .. " used=" .. tostring(INV and INV.buffsUsed))
+	add("  giftStatus=" .. tostring(INV and INV.status) .. "  boxes=" .. tostring(INV and INV.lastFound and INV.lastFound.gift))
+	add("  buffStatus=" .. tostring(INV and INV.buffStatus) .. "  powerups=" .. tostring(INV and INV.lastFound and INV.lastFound.buff))
+	add("liveBoards: cached=" .. tostring(#(Rank.boardCache or {})) .. " labels=" .. tostring(Rank.liveLabels or 0)
+		.. " hits=" .. tostring(Rank.liveHits or 0))
 	addk("padSignal", EV.padHasSignal)
 	add("  (false = touch-pad build)")
 	add("hardLock=" .. tostring(EV.hardLockOn) .. " (" .. tostring(EV.lockStatus) .. ")")
@@ -10696,6 +10837,330 @@ function EV.dump()
 	return table.concat(out, "\n")
 end
 
+-- ================================================================
+-- INVENTORY AUTOMATION - AUTO OPEN GIFT + AUTO USE EVENT BUFF
+-- ================================================================
+-- PS99 keeps gift boxes ("Quà tặng") and power-up effects ("Hiệu ứng tăng
+-- sức mạnh") inside the normal inventory. There is no public remote we can
+-- trust, so this drives the real GUI: it finds the item button, clicks it, then
+-- clicks the Open / Use button that pops up. Everything is keyword based, so it
+-- survives renames, and it refuses to click a button that is greyed out (the
+-- red "Không" state = the daily / round limit is used up).
+INV = INV or {}
+INV.on = false          -- auto open gift boxes
+INV.buffOn = false      -- auto use power-up effects
+INV.status = "idle"
+INV.buffStatus = "idle"
+INV.opened = 0
+INV.buffsUsed = 0
+INV.fails = 0
+INV.lastOpen = 0
+INV.lastBuff = 0
+INV.openGap = 1.2       -- seconds between gift opens
+INV.buffGap = 2.0       -- seconds between buff uses
+INV.lastFound = { gift = 0, buff = 0 }
+INV.lastReport = "not scanned yet"
+
+INV.GIFT_KEYS = {
+	"quà", "qua tang", "gift", "present", "reward box", "hộp quà",
+	"hop qua", "lucky box", "mystery box",
+}
+INV.BUFF_KEYS = {
+	"hiệu ứng", "hieu ung", "buff", "boost", "potion", "power-up", "power up",
+	"tăng sức mạnh", "tang suc manh", "lucky", "may mắn", "speed", "damage",
+	"coin", "diamond", "xp",
+}
+INV.OPEN_WORDS = { "open", "mở", "mo", "use", "sử dụng", "su dung", "claim", "nhận", "nhan", "mở quà" }
+INV.BLOCK_WORDS = { "không", "khong", "cannot", "can't", "hết", "het", "limit", "max", "đầy", "day" }
+
+-- Click a GuiButton the way executors do it: fire the signal, else fire every
+-- connection on the event, else fall back to a ClickDetector.
+function INV.click(btn)
+	if not btn or not btn.Parent then
+		return false
+	end
+	local done = false
+	if type(firesignal) == "function" then
+		for _, sig in ipairs({ "MouseButton1Click", "Activated", "MouseButton1Down" }) do
+			local ev = btn[sig]
+			if ev then
+				if pcall(firesignal, ev) then
+					done = true
+				end
+			end
+		end
+	end
+	if not done and type(getconnections) == "function" then
+		for _, sig in ipairs({ "MouseButton1Click", "Activated" }) do
+			local ev = btn[sig]
+			if ev then
+				local ok, conns = pcall(getconnections, ev)
+				if ok and conns then
+					for _, c in ipairs(conns) do
+						if pcall(function() c:Fire() end) then
+							done = true
+						end
+					end
+				end
+			end
+		end
+	end
+	if not done then
+		local cd = btn:FindFirstChildWhichIsA("ClickDetector", true)
+		if cd and type(fireclickdetector) == "function" then
+			done = pcall(fireclickdetector, cd)
+		end
+	end
+	return done
+end
+
+-- All text a button carries (its own Text plus any child TextLabel).
+function INV.textOf(obj)
+	local out = {}
+	if obj:IsA("TextButton") or obj:IsA("TextLabel") then
+		out[#out + 1] = tostring(obj.Text or "")
+	end
+	if obj.Name then
+		out[#out + 1] = tostring(obj.Name)
+	end
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			out[#out + 1] = tostring(d.Text or "")
+		end
+	end
+	return string.lower(table.concat(out, " "))
+end
+
+local function anyKey(hay, keys)
+	for _, k in ipairs(keys) do
+		if string.find(hay, k, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- Only look inside something that really is the inventory, never the shop or
+-- the trade window, so we can never accidentally sell or trade an item.
+local INV_SCOPE = { "inventory", "item", "bag", "vật phẩm", "vat pham", "storage", "backpack" }
+function INV.inScope(obj)
+	local p = obj
+	local depth = 0
+	while p and depth < 8 do
+		local n = string.lower(tostring(p.Name or ""))
+		if anyKey(n, INV_SCOPE) then
+			return true
+		end
+		p = p.Parent
+		depth = depth + 1
+	end
+	return false
+end
+
+function INV.visible(obj)
+	if not obj or not obj.Parent then
+		return false
+	end
+	if obj:IsA("GuiObject") then
+		return obj.Visible and obj.AbsoluteSize.X > 0 and obj.AbsoluteSize.Y > 0
+	end
+	return true
+end
+
+-- Every item button in the inventory matching gift / buff keywords.
+function INV.itemList(kind)
+	local keys = (kind == "buff") and INV.BUFF_KEYS or INV.GIFT_KEYS
+	local list = {}
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return list
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) and INV.inScope(d) then
+			local t = INV.textOf(d)
+			if anyKey(t, keys) and not anyKey(t, INV.OPEN_WORDS) then
+				list[#list + 1] = d
+			end
+		end
+	end
+	return list
+end
+
+-- The confirm button that appears after an item is clicked.
+function INV.findConfirm()
+	local best, bestScore = nil, 0
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return nil
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) then
+			local t = INV.textOf(d)
+			local score = 0
+			for _, w in ipairs(INV.OPEN_WORDS) do
+				if string.find(t, w, 1, true) then
+					score = score + 1
+				end
+			end
+			if score > bestScore then
+				best, bestScore = d, score
+			end
+		end
+	end
+	return best
+end
+
+-- Is the button greyed out / showing the red "Không" (cannot) state?
+function INV.isBlocked(btn)
+	if not btn then
+		return true
+	end
+	if btn:IsA("GuiButton") and btn.Active == false then
+		return true
+	end
+	local t = INV.textOf(btn)
+	if anyKey(t, INV.BLOCK_WORDS) then
+		return true
+	end
+	local dis = btn:GetAttribute("Disabled")
+	if dis == true then
+		return true
+	end
+	return false
+end
+
+-- Try to open the inventory if it is closed (find a bag / inventory button).
+function INV.ensureOpen()
+	if #INV.itemList("gift") > 0 or #INV.itemList("buff") > 0 then
+		return true
+	end
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return false
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) then
+			local n = string.lower(tostring(d.Name or ""))
+			if anyKey(n, { "inventory", "bag", "items", "vật phẩm", "vat pham", "backpack" })
+				and not INV.inScope(d) then
+				INV.click(d)
+				task.wait(0.3)
+				return #INV.itemList("gift") > 0 or #INV.itemList("buff") > 0
+			end
+		end
+	end
+	return false
+end
+
+function INV.openOne()
+	if not INV.ensureOpen() then
+		return false, "inventory not open (open it once, then leave it open)"
+	end
+	local items = INV.itemList("gift")
+	INV.lastFound.gift = #items
+	if #items == 0 then
+		return false, "no gift box in inventory"
+	end
+	INV.click(items[1])
+	task.wait(0.28)
+	local confirm = INV.findConfirm()
+	if not confirm then
+		-- Some builds open the box straight from the item click.
+		INV.opened = INV.opened + 1
+		return true, "opened 1 gift (direct click)"
+	end
+	if INV.isBlocked(confirm) then
+		return false, "open button disabled - daily / round limit reached"
+	end
+	if not INV.click(confirm) then
+		return false, "could not press the open button"
+	end
+	task.wait(0.2)
+	INV.opened = INV.opened + 1
+	return true, "opened 1 gift"
+end
+
+function INV.useOne()
+	if not INV.ensureOpen() then
+		return false, "inventory not open"
+	end
+	local items = INV.itemList("buff")
+	INV.lastFound.buff = #items
+	if #items == 0 then
+		return false, "no power-up effect in inventory"
+	end
+	INV.click(items[1])
+	task.wait(0.28)
+	local confirm = INV.findConfirm()
+	if not confirm then
+		INV.buffsUsed = INV.buffsUsed + 1
+		return true, "used 1 buff (direct click)"
+	end
+	if INV.isBlocked(confirm) then
+		return false, "use button disabled - nothing to use right now"
+	end
+	if not INV.click(confirm) then
+		return false, "could not press the use button"
+	end
+	task.wait(0.2)
+	INV.buffsUsed = INV.buffsUsed + 1
+	return true, "used 1 buff"
+end
+
+function INV.dump()
+	local out = {}
+	local function add(l) out[#out + 1] = tostring(l) end
+	add("=== HN INVENTORY DUMP ===")
+	add("build: " .. tostring(HN_VERSION) .. " (" .. tostring(HN_BUILD) .. ")")
+	add("autoGift=" .. tostring(INV.on) .. "  autoBuff=" .. tostring(INV.buffOn))
+	add("opened=" .. tostring(INV.opened) .. "  buffsUsed=" .. tostring(INV.buffsUsed) .. "  fails=" .. tostring(INV.fails))
+	add("giftStatus=" .. tostring(INV.status))
+	add("buffStatus=" .. tostring(INV.buffStatus))
+	add("gift items found=" .. tostring(#INV.itemList("gift")))
+	add("buff items found=" .. tostring(#INV.itemList("buff")))
+	local pg = player:FindFirstChild("PlayerGui")
+	if pg then
+		local n = 0
+		for _, d in ipairs(pg:GetDescendants()) do
+			if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) and INV.inScope(d) then
+				n = n + 1
+				if n <= 40 then
+					add("  item btn: " .. tostring(d.Name) .. " | " .. string.sub(INV.textOf(d), 1, 70))
+				end
+			end
+		end
+		add("total inventory buttons=" .. tostring(n))
+		local c = INV.findConfirm()
+		add("confirm button=" .. (c and (tostring(c.Name) .. " | " .. string.sub(INV.textOf(c), 1, 70)) or "NONE"))
+	else
+		add("PlayerGui missing")
+	end
+	add("=== END ===")
+	return table.concat(out, "\n")
+end
+
+-- Called once per second from the Event watch loop.
+function INV.tick()
+	local now = os.clock()
+	-- refresh the visible counts once per second (one walk, cached for the UI)
+	INV.lastFound.gift = #INV.itemList("gift")
+	INV.lastFound.buff = #INV.itemList("buff")
+	if INV.on and now - (INV.lastOpen or 0) >= INV.openGap then
+		INV.lastOpen = now
+		local ok, msg = INV.openOne()
+		INV.status = (ok and "OK - " or "wait - ") .. tostring(msg)
+			.. "  (opened " .. tostring(INV.opened) .. ")"
+		if not ok then INV.fails = INV.fails + 1 end
+	end
+	if INV.buffOn and now - (INV.lastBuff or 0) >= INV.buffGap then
+		INV.lastBuff = now
+		local ok, msg = INV.useOne()
+		INV.buffStatus = (ok and "OK - " or "wait - ") .. tostring(msg)
+			.. "  (used " .. tostring(INV.buffsUsed) .. ")"
+		if not ok then INV.fails = INV.fails + 1 end
+	end
+end
+
 -- ---------------------------------------------------------------- UI
 function UI.Event.build()
 	local page = pages[9]
@@ -10705,7 +11170,7 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
-	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.0") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.1") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.setEventMode(on)
@@ -10929,6 +11394,52 @@ function UI.Event.build()
 	end)
 	addText(cParty, "Street Party fills with every sale in the server. When it fills, the whole street parties for 2 minutes with extra HUGE / TITANIC / GARGANTUAN luck and much better Golden / Rainbow / Shiny odds.", C.muted)
 
+	-- 5b) AUTO OPEN GIFT (inventory boxes)
+	local cInv = newCard(page, "AUTO OPEN GIFT - INVENTORY BOXES (Quà tặng)")
+	addText(cInv, "Gift boxes drop from breaking things in your store and hold enchants, potions, XP potions and boosts. Open the inventory once, leave it open, then switch this on. It clicks the gift, then the Open button, and stops by itself when the button turns red / says Không (daily or round limit reached).", C.muted)
+	UI.invGiftSw = addSwitch(cInv, "AUTO OPEN GIFT (open every box in inventory)", false, function(on)
+		INV.on = on
+		INV.status = on and "starting - looking for gift boxes..." or "off"
+		if on then
+			pcall(INV.ensureOpen)
+		end
+	end)
+	UI.invGiftRow = addInfoRow(cInv, "Gift Status")
+	UI.invGiftCount = addInfoRow(cInv, "Opened")
+	UI.invGiftFound = addInfoRow(cInv, "Boxes Found")
+	local invOpen1, invScan = addButtonPair(cInv, "Open 1 Gift Now", "Scan Inventory", C.green, C.ice)
+	connect(invOpen1.Activated, function()
+		local ok, msg = INV.openOne()
+		INV.status = (ok and "OK - " or "wait - ") .. tostring(msg)
+		EV.refresh()
+	end)
+	connect(invScan.Activated, function()
+		local txt = INV.dump()
+		local copied = copyText(txt)
+		INV.status = copied and "inventory dump copied - send it if a box is not opened" or "clipboard unavailable"
+		EV.refresh()
+	end)
+
+	-- 5c) AUTO USE EVENT BUFF
+	local cBuff = newCard(page, "AUTO USE EVENT BUFF (Hiệu ứng tăng sức mạnh)")
+	addText(cBuff, "Uses the power-up effects in your inventory (luck / speed / damage / coin / diamond / XP boosts) so an event buff is never wasted. Same safety: it only clicks items inside the inventory and refuses a greyed out / Không button.", C.muted)
+	UI.invBuffSw = addSwitch(cBuff, "AUTO USE EVENT BUFF (use power-ups as they arrive)", false, function(on)
+		INV.buffOn = on
+		INV.buffStatus = on and "starting - looking for power-ups..." or "off"
+		if on then
+			pcall(INV.ensureOpen)
+		end
+	end)
+	UI.invBuffRow = addInfoRow(cBuff, "Buff Status")
+	UI.invBuffCount = addInfoRow(cBuff, "Used")
+	UI.invBuffFound = addInfoRow(cBuff, "Power-ups Found")
+	local buffUse1 = addButton(cBuff, "Use 1 Buff Now", C.gold, C.dark)
+	connect(buffUse1.Activated, function()
+		local ok, msg = INV.useOne()
+		INV.buffStatus = (ok and "OK - " or "wait - ") .. tostring(msg)
+		EV.refresh()
+	end)
+
 	-- 6) NOTES
 	local cNote = newCard(page, "HOW UPDATE 105 WORKS (OFFICIAL NOTES)")
 	addText(cNote, "GIANT RAINBOW: rises beside the street every 2 hours, open 45 minutes. Break its 10 chests in order to build the path. Each chest is tougher but drops more Gumball Tokens. At the top, breakables can drop rare boxes.", C.muted)
@@ -10946,6 +11457,7 @@ function UI.Event.build()
 			EV.safe("upgradeTick", EV.upgradeTick)
 			EV.safe("lockTick", EV.lockTick)
 			EV.safe("eventFarmTick", EV.eventFarmTick)
+			EV.safe("invTick", INV.tick)
 			task.wait(1)
 		end
 	end)
@@ -11005,6 +11517,12 @@ function EV.refresh()
 		set(UI.evHomeFixRow, tostring(EV.homeFixCount or 0) .. " time(s)")
 	end
 	set(UI.evEtaRow, EV.rainbowEta())
+	set(UI.invGiftRow, INV.status)
+	set(UI.invGiftCount, tostring(INV.opened))
+	set(UI.invGiftFound, tostring(INV.lastFound.gift or 0))
+	set(UI.invBuffRow, INV.buffStatus)
+	set(UI.invBuffCount, tostring(INV.buffsUsed))
+	set(UI.invBuffFound, tostring(INV.lastFound.buff or 0))
 	set(UI.evErrRow, tostring(EV.errCount or 0))
 	set(UI.evLastErrRow, tostring(EV.lastErr or "none"))
 	if EV.selfTestReport then
@@ -13392,13 +13910,18 @@ local function tickSecond()
 	if now - Rank.lastScan >= scanInterval and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
 	end
-	-- League + Top Seller boards (Update 105). They are global boards, not
-	-- event-area boards, so they get their own slower scan (every 20s).
-	-- League + Top Seller boards. 20s normally, 8s while the white screen is on
-	-- so the dashboard numbers keep moving without hammering the client.
-	local extraGap = screenOn and 8 or 20
-	if now - (Rank.extraAt or 0) >= extraGap and (Rank.extraAt > 0 or up >= 5) then
+	-- League + Top Seller boards (Update 105).
+	-- LIVE MODE: once the boards have been discovered they are cached, so we
+	-- re-read only their text every second (Rank.refreshExtra = cheap) and the
+	-- numbers move in real time. A full descendant walk (Rank.scanExtra) still
+	-- runs every 30s to pick up boards that were not replicated yet.
+	if Rank.extraAt == 0 and up >= 5 then
 		Rank.scanExtra()
+	end
+	if now - (Rank.extraAt or 0) >= 30 and (Rank.extraAt > 0 or up >= 5) then
+		Rank.scanExtra()
+	elseif #Rank.boardCache > 0 then
+		Rank.refreshExtra()
 	end
 
 	if UI.Farm.lastZone ~= zoneName then
@@ -13921,7 +14444,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.0"),
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.1"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
