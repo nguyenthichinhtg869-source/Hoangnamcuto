@@ -8,6 +8,16 @@
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
 
     v14.21 CHANGES
+      * Auto Upgrade now actually STANDS ON the pad: EV.standOnPad() centres the
+        Humanoid on the pad's own top face, and UI.Event is now the SAME table as
+        EV (it used to be an empty copy, so EV.probing was always nil and the
+        farm engine + Inf Pet dragged the character straight back off the pad -
+        the dump's "returned=2" was exactly that fight).
+      * EVENT AUTO only teleports into the event area when a rainbow chest really
+        exists; with no chest it returns to / stays in MY zone.
+      * Rainbow chest auto-break: the character is placed ON each chest in order
+        (bottom -> top) while EV.probing pauses the farm engine and Inf Pet, so
+        the pets' damage actually lands on the chest instead of being pulled off.
       * EVENT MODE rewritten: it NEVER leaves MY zone. "My zone" is captured the
         moment the switch is flipped (or from Save My Zone), hopping is opt-in
         and OFF by default, and the character is walked back if it drifts.
@@ -6055,6 +6065,27 @@ function UI.Farm.ensureMultiLoop()
 	end)
 end
 
+-- Legacy switch handlers used by the PRECISE BREAKABLE TAPPING card. They were
+-- referenced as UI.Farm.start / UI.Farm.stop but never defined, so flipping that
+-- switch threw "attempt to call a nil value". These are the real entry points.
+function UI.Farm.start()
+	UI.Farm.multiTapOn = true
+	UI.Farm.petDamageMode = true
+	pcall(UI.Farm.scanTapRemotes)
+	pcall(UI.Farm.ensureMultiLoop)
+	if not UI.Farm.petSpeedOn then
+		UI.Farm.petSpeedInf = true
+		UI.Farm.petInfWarp = true
+		pcall(UI.Farm.setPetSpeed, true)
+	end
+	return true
+end
+
+function UI.Farm.stop()
+	UI.Farm.multiTapOn = false
+	return true
+end
+
 -- One-shot burst: keep tapping everything in range until it clears (max 30s).
 function UI.Farm.burst()
 	if UI.Farm.bursting then
@@ -8315,8 +8346,12 @@ HN_STAGE = "farm build"
 -- tab says "not found" instead of pretending, and EVENT DUMP prints exactly
 -- what was scanned so the next update can be locked in quickly.
 -- =====================================================================
-UI.Event = UI.Event or {}
-local EV = UI.Event
+-- UI.Event MUST be the same table as EV. It used to be a separate empty
+-- table, so UI.Event.probing was always nil and neither the farm engine nor
+-- Inf Pet ever paused while the character was standing on an upgrade pad -
+-- they dragged it straight back off the pad. That is why the pad never worked.
+local EV = {}
+UI.Event = EV
 
 EV.on = false
 EV.eventFarmStatus = "off"
@@ -8893,7 +8928,7 @@ function EV.padProbe(pad)
 			if v and (not best or v > best) then best = v end
 		end
 	end
-	EV.probing = false
+	EV.probing = EV.rainbowOn and true or false
 	if best and lvl then
 		EV.padCostCache = EV.padCostCache or {}
 		EV.padCostCache[lvl] = best
@@ -9188,6 +9223,68 @@ function EV.padReport()
 	return table.concat(bits, "  ")
 end
 
+-- STAND EXACTLY ON THE PAD.
+-- EV.standOn() deliberately stops "radius" studs short of a model so the
+-- character does not clip into a big prop. An upgrade pad is the opposite
+-- case: PS99 only registers the upgrade when the Humanoid is ON the pad
+-- surface. So this places the character at the pad's own top centre, with a
+-- raycast that is allowed to hit the pad itself.
+function EV.standOnPad(pad)
+	if not pad or not pad.Parent then
+		return false, "no pad"
+	end
+	local root = getRoot()
+	if not root then
+		return false, "no character"
+	end
+	local cf, size
+	pcall(function()
+		if pad:IsA("BasePart") then
+			cf, size = pad.CFrame, pad.Size
+		else
+			local ok, c = pcall(function() return pad:GetBoundingBox() end)
+			if ok and c then cf, size = c, c.Size end
+		end
+	end)
+	if not cf then
+		return false, "no position"
+	end
+	local topY = cf.Position.Y + (size and size.Y * 0.5 or 0)
+	local spot = Vector3.new(cf.Position.X, topY + 3.2, cf.Position.Z)
+
+	-- Snap to the pad surface itself: the ray must be allowed to hit the pad.
+	pcall(function()
+		local params = RaycastParams.new()
+		params.FilterType = Enum.RaycastFilterType.Exclude
+		local ignore = {}
+		if player.Character then
+			table.insert(ignore, player.Character)
+		end
+		params.FilterDescendantsInstances = ignore
+		local hit = workspace:Raycast(
+			Vector3.new(cf.Position.X, topY + 40, cf.Position.Z),
+			Vector3.new(0, -200, 0), params)
+		if hit then
+			spot = hit.Position + Vector3.new(0, 3.2, 0)
+		end
+	end)
+
+	local ok = pcall(function()
+		root.CFrame = CFrame.new(spot)
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end)
+	if ok then
+		pcall(function()
+			local hum = getHum()
+			if hum then
+				hum:ChangeState(Enum.HumanoidStateType.GettingUp)
+			end
+		end)
+	end
+	return ok, spot
+end
+
 -- Does ANY pad expose a prompt / click detector on this build?
 -- The v14.20 dump showed prompts=0/0 on Level2..Level8, so the prompt-gated
 -- path cannot work there. PS99 store pads are touch pads: you stand on them
@@ -9211,9 +9308,15 @@ function EV.touchPad(pad, waitSeconds)
 	end
 	local before = EV.storeLevel()
 	EV.probing = true
-	EV.standOn(pad, 0.5)
-	task.wait(waitSeconds or 2)
-	EV.probing = false
+	EV.standOnPad(pad)
+	-- Stay on the pad: PS99 needs the Humanoid to remain on it for the server
+	-- to accept the purchase, so keep re-centring while we wait.
+	local until_ = os.clock() + (waitSeconds or 2)
+	while os.clock() < until_ and State.Alive do
+		task.wait(0.35)
+		pcall(EV.standOnPad, pad)
+	end
+	EV.probing = EV.rainbowOn and true or false
 	local after = EV.storeLevel()
 	if before and after and after > before then
 		EV.upgradeStatus = string.format("store level %d -> %d (touch upgrade confirmed)", before, after)
@@ -9396,7 +9499,7 @@ function EV.upgradeTick()
 	EV.standOn(target.inst, 0.5)
 	task.wait(0.25)
 	local fired = EV.firePad(target.inst)
-	EV.probing = false
+	EV.probing = EV.rainbowOn and true or false
 
 	-- Wait a moment, then look at the pad again. PS99 disables the prompt the
 	-- instant the purchase succeeds, so this is a real success signal even
@@ -9486,7 +9589,7 @@ function EV.forceUpgrade()
 	EV.standOn(best.inst, 0.5)
 	task.wait(0.3)
 	local fired = EV.firePad(best.inst)
-	EV.probing = false
+	EV.probing = EV.rainbowOn and true or false
 	task.wait(0.5)
 	local enAfter = EV.padBuyable(best.inst)
 	EV.upgradeStatus = string.format("manual: Level%d (%s) fired x%d%s",
@@ -9781,7 +9884,13 @@ function EV.watch()
 			if not EV.homeZone or not UI.FarmX.savedZone or not UI.FarmX.useSavedZone then
 				EV.safe("eventFarm", EV.startEventFarm)
 			end
-			EV.watchStatus = "rainbow down - " .. tostring(EV.eventFarmStatus)
+			-- No rainbow chest anywhere -> make sure the character is actually
+			-- back in MY zone instead of idling in the event area.
+			if EV.homeZone then
+				pcall(EV.goHome, false)
+			end
+			EV.watchStatus = "no rainbow chest - my zone " .. tostring(EV.homeZone)
+				.. " | " .. tostring(EV.eventFarmStatus)
 		else
 			EV.watchStatus = "waiting for rainbow (" .. EV.rainbowEta() .. ") - EVENT MODE is off"
 		end
@@ -10096,9 +10205,13 @@ function EV.rainbowTick()
 	EV.rainbowIdx = idx
 	EV.pinTarget = target
 	-- Pets are server-owned and follow the character, so the character has to
-	-- stand on the chest. This is the only mechanism that actually damages it.
+	-- stand ON the chest. This is the only mechanism that actually damages it.
+	-- EV.standOnPad centres the Humanoid on the chest's own top face instead of
+	-- stopping a few studs short, and EV.probing pauses the farm engine + Inf
+	-- Pet so nothing drags the character off the chest while it is being hit.
+	EV.probing = true
 	UI.Farm.petInfDriving = true
-	local ok = EV.standOn(target, 4)
+	local ok = EV.standOnPad(target)
 	if not ok then
 		EV.rainbowStatus = "teleport blocked"
 		return
@@ -10119,6 +10232,9 @@ function EV.startRainbow()
 		return
 	end
 	EV.rainbowOn = true
+	-- Take ownership of the Humanoid: EV.probing makes the farm engine and Inf
+	-- Pet yield so they cannot drag the character off a chest mid-swing.
+	EV.probing = true
 	-- Pets must be on the target: same proven path as Inf Pet.
 	UI.Farm.petDamageMode = true
 	UI.Farm.petSpeedInf = true
@@ -10147,6 +10263,8 @@ function EV.stopRainbow()
 	EV.rainbowOn = false
 	EV.pinTarget = nil
 	EV.rainbowStatus = "off"
+	-- Release the Humanoid back to the farm engine / Inf Pet.
+	EV.probing = false
 	-- Hand the character back to the normal farm loop. Without this the
 	-- petInfDriving flag stays true and FarmX.moveNear would never run again.
 	UI.Farm.petInfDriving = false
@@ -10491,10 +10609,17 @@ function UI.Event.build()
 			EV.status = zone
 				and string.format("event mode ON - my zone %s (%s)", zone, src)
 				or "event mode ON - walk into a store zone to pick one"
-			-- Rainbow up -> chest run. Rainbow down -> farm MY store zone.
+			-- Rainbow up -> chest run (this teleports to the chests).
+			-- Rainbow down -> do NOT teleport anywhere; farm / return to MY zone.
 			EV.startRainbow()
 			if not EV.rainbowOn then
 				EV.startEventFarm()
+				if EV.homeZone then
+					pcall(EV.goHome, true)
+				end
+				EV.status = EV.homeZone
+					and ("no rainbow chest - staying in my zone " .. tostring(EV.homeZone))
+					or "no rainbow chest - walk into a store zone to pick my zone"
 			end
 		else
 			EV.stopRainbow()
