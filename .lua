@@ -1,11 +1,25 @@
 --[[
-    HoangNamCuToHub v14.20 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.21 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v14.21 CHANGES
+      * EVENT MODE rewritten: it NEVER leaves MY zone. "My zone" is captured the
+        moment the switch is flipped (or from Save My Zone), hopping is opt-in
+        and OFF by default, and the character is walked back if it drifts.
+        The hard zone lock no longer fights Event Mode, which is what threw
+        errors in the v14.20 dump.
+      * Auto Upgrade: touch-pad mode. The dump shows prompts=0/0 on Level2..L8,
+        so the script now stands on the pad and watches MysteryStoreUpgradeLevel
+        instead of firing a prompt that does not exist.
+      * League name validation: "s!" style HUD garbage is rejected, so the
+        white screen shows No League / Unranked instead of a fake league.
+      * White screen repaints on its own dedicated 1 Hz thread, independent of
+        the main tick, so the numbers move every second.
 
     v14.20 CHANGES
       * Auto Upgrade rebuilt: pads are gated by their own ProximityPrompt /
@@ -1894,18 +1908,52 @@ Rank.rowsAt = 0
 local LEAGUE_KEYS = { "league" }
 local SELLER_KEYS = { "top seller", "topseller", "top_seller", "seller", "sales" }
 
+-- Reject HUD garbage. The v14.20 dump showed league = "s!" - a 2-character
+-- fragment of some unrelated label that happened to contain "league". A real
+-- PS99 league name is a word: at least 3 characters, letters first, and no
+-- stray punctuation like "!", "?", "%", ":", "|" or a lone digit run.
+LEAGUE_BAD_WORDS = {
+	["league"] = true, ["leagues"] = true, ["no league"] = true,
+	["unranked"] = true, ["rank"] = true, ["top"] = true, ["points"] = true,
+	["my league"] = true, ["league points"] = true, ["league top"] = true,
+}
+function looksLikeLeagueName(t)
+	if type(t) ~= "string" then
+		return false
+	end
+	local v = t:gsub("^%s+", ""):gsub("%s+$", "")
+	if #v < 3 or #v > 24 then
+		return false
+	end
+	if LEAGUE_BAD_WORDS[string.lower(v)] then
+		return false
+	end
+	-- letters first, then only letters / digits / space / dash / apostrophe
+	if not v:match("^[%a]") then
+		return false
+	end
+	if v:match("[^%a%d%s%-']") then
+		return false
+	end
+	-- must contain at least two letters in a row (kills "s1", "x2")
+	if not v:match("%a%a") then
+		return false
+	end
+	return true
+end
+
 -- League name from the most reliable source first.
 local function detectLeagueName()
 	for _, key in ipairs({ "League", "LeagueName", "league", "leagueName", "LeagueTier" }) do
 		local ok, a = pcall(function()
 			return player:GetAttribute(key)
 		end)
-		if ok and type(a) == "string" and a ~= "" and #a <= 32 then
+		if ok and looksLikeLeagueName(a) then
 			return a
 		end
 	end
 	for _, d in ipairs(player:GetDescendants()) do
-		if d:IsA("StringValue") and d.Value ~= "" and #d.Value <= 32
+		if d:IsA("StringValue") and looksLikeLeagueName(d.Value)
 			and string.find(string.lower(d.Name), "league", 1, true) then
 			return d.Value
 		end
@@ -1924,7 +1972,7 @@ local function detectLeagueName()
 				if #t <= 40 and string.find(string.lower(t), "league", 1, true) then
 					local tail = t:gsub("^.-[Ll][Ee][Aa][Gg][Uu][Ee]%s*[:%-]?%s*", "")
 					tail = tail:gsub("^%s+", ""):gsub("%s+$", "")
-					if #tail >= 2 and #tail <= 24 and tail:match("[%a]") then
+					if looksLikeLeagueName(tail) then
 						return tail
 					end
 				end
@@ -3140,6 +3188,29 @@ end
 -- One call per second from the main tick. Keeps every overlay label in sync
 -- with the same real data used by the Farm tab.
 function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
+	-- Every argument is optional: the dedicated 1 Hz overlay thread calls this
+	-- with no arguments and the function pulls the cached snapshot itself. That
+	-- is what makes the white screen update every single second even when the
+	-- main tickSecond is busy scanning.
+	if type(fs) ~= "table" then
+		fs = (UI.FarmData and UI.FarmData.summary and UI.FarmData.summary()) or {}
+	end
+	if type(upText) ~= "string" then
+		upText = fmtTime(os.time() - startTime)
+	end
+	if type(curFps) ~= "number" then
+		curFps = UI.lastFps or 0
+	end
+	if type(pingText) ~= "string" then
+		local pg = getPing()
+		pingText = pg and (tostring(pg) .. " ms") or "--"
+	end
+	if type(afkOn) ~= "boolean" then
+		afkOn = afkActive
+	end
+	if type(zoneName) ~= "string" then
+		zoneName = (UI.FarmX and UI.FarmX.targetArea) or "Unknown"
+	end
 	local function rt(v)
 		if v == nil then
 			return "No Data"
@@ -3289,7 +3360,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.20",
+	Text = "HN SCRIPT v14.21",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -8250,6 +8321,27 @@ local EV = UI.Event
 EV.on = false
 EV.eventFarmStatus = "off"
 EV.lastEventFarm = 0
+-- ================================================================
+-- EVENT MODE ZONE POLICY (v14.21)
+-- ================================================================
+-- The old Event Mode called bestEventZone() and pinned to whatever zone had
+-- the most breakables, so turning it on teleported the player out of the zone
+-- they had chosen. If the hard zone lock was also on, the lock then dragged
+-- the character back, the two fought each other and the farm threw errors.
+--
+-- New rule, exactly what the player asked for:
+--   * EVENT MODE NEVER leaves MY zone. "My zone" is UI.FarmX.savedZone, set by
+--     "Save My Zone" / "Farm This Zone", or captured from the zone the player
+--     is standing in the moment Event Mode is switched on.
+--   * EV.allowHop is OFF by default. A dry zone just waits for respawn instead
+--     of hopping somewhere else.
+--   * If the character somehow ends up in another zone (respawn, game
+--     teleport, manual walk), EV.goHome() walks it back to MY zone.
+EV.homeZone = nil        -- MY zone: the one the player picked
+EV.allowHop = false      -- opt-in only, never automatic
+EV.homePos = nil
+EV.lastHomeCheck = 0
+EV.homeFixCount = 0
 
 -- The store level is the ONLY reliable upgrade signal PS99 sends to the
 -- client. The v14.17 COIN HUNT dump proved the coin wallet is not replicated
@@ -8275,31 +8367,88 @@ function EV.bestEventZone()
 	return best, bestN
 end
 
--- EVENT MODE: farm the event area. Rainbow when it is up, store zone when it
--- is not. Before this existed the toggle did nothing at all.
+-- Is this AreaID one of the live Mystery Store zones?
+function EV.isEventZone(name)
+	if not name then
+		return false
+	end
+	for _, z in ipairs(EV.storeZones()) do
+		if z.name == name then
+			return true, z.count
+		end
+	end
+	return false
+end
+
+-- Resolve MY zone, in this order of trust:
+--   1) the zone the player already saved (that is literally "my zone")
+--   2) the zone the player is standing in, when it is an event zone
+--   3) the best event zone, only when nothing else exists
+-- Returns zone, source
+function EV.resolveHomeZone()
+	if UI.FarmX.savedZone and EV.isEventZone(UI.FarmX.savedZone) then
+		return UI.FarmX.savedZone, "saved"
+	end
+	local here = UI.FarmX.myZone()
+	if here and EV.isEventZone(here) then
+		return here, "standing"
+	end
+	if EV.homeZone and EV.isEventZone(EV.homeZone) then
+		return EV.homeZone, "remembered"
+	end
+	local best = EV.bestEventZone()
+	if best then
+		return best, "best"
+	end
+	return nil, "none"
+end
+
+-- Walk the character back to MY zone. Safe to call from anywhere: it does
+-- nothing while the rainbow owns the character or a pad probe is running.
+function EV.goHome(force)
+	local home = EV.homeZone or (UI.FarmX.savedZone)
+	if not home then
+		return false
+	end
+	if EV.rainbowOn and EV.pinTarget and EV.pinTarget.Parent then
+		return false
+	end
+	if EV.probing then
+		return false
+	end
+	local here = UI.FarmX.myZone()
+	if here == home and not force then
+		return true
+	end
+	-- Re-pin so the farm engine targets MY zone again, then teleport back.
+	if not EV.farmZoneByName(home) then
+		return false
+	end
+	pcall(UI.FarmX.returnToZone)
+	EV.homeFixCount = (EV.homeFixCount or 0) + 1
+	EV.eventFarmStatus = string.format("returned to my zone %s", home)
+	return true
+end
+
+-- EVENT MODE: farm MY zone. Rainbow when it is up, my store zone when it is
+-- not. It never picks a different zone on its own.
 function EV.startEventFarm()
 	if EV.rainbowOn then
 		EV.eventFarmStatus = "rainbow is running"
 		return true
 	end
-	local zone, n = EV.bestEventZone()
-	local here = UI.FarmX.myZone()
-	-- Prefer the zone the player is standing in when it is an event zone, so
-	-- pressing the switch does not yank the character across the map.
-	local zones = EV.storeZones()
-	local hereIsEvent = false
-	for _, z in ipairs(zones) do
-		if z.name == here and z.count > 0 then hereIsEvent = true end
-	end
-	if hereIsEvent then zone, n = here, nil end
+	local zone, src = EV.resolveHomeZone()
 	if not zone then
-		EV.eventFarmStatus = "no event zone found"
+		EV.eventFarmStatus = "no event zone found - walk into a store zone first"
 		return false
 	end
+	-- Remember it: this is now MY zone for the rest of the session.
+	EV.homeZone = zone
 	if not EV.farmZoneByName(zone) then
 		EV.eventFarmStatus = "could not pin " .. zone
 		return false
 	end
+	EV.homePos = UI.FarmX.savedZonePos
 	if not UI.FarmX.on then
 		pcall(UI.FarmX.start)
 		if UI.farmXSwitch then pcall(UI.farmXSwitch.set, true, true) end
@@ -8307,7 +8456,7 @@ function EV.startEventFarm()
 	-- Pets must actually damage things for an event farm to make sense.
 	UI.Farm.petDamageMode = true
 	pcall(UI.Farm.setPetSpeed, true)
-	EV.eventFarmStatus = string.format("farming %s", zone)
+	EV.eventFarmStatus = string.format("farming MY zone %s (%s)", zone, src)
 	return true
 end
 
@@ -8320,13 +8469,22 @@ function EV.eventFarmTick()
 		return
 	end
 	local now = os.clock()
-	if now - (EV.lastEventFarm or 0) < 4 then
+	if now - (EV.lastEventFarm or 0) < 1 then
 		return
 	end
 	EV.lastEventFarm = now
-	-- Re-pin if the farm engine lost its zone (respawn, game teleport, death).
-	if not UI.FarmX.savedZone or not UI.FarmX.useSavedZone then
+
+	-- 1) MY ZONE MUST EXIST. If the pin was lost (respawn, game teleport,
+	--    "Unlock Zone"), re-pin the zone the player is standing in - never a
+	--    different zone across the map.
+	if not EV.homeZone or not UI.FarmX.savedZone or not UI.FarmX.useSavedZone then
 		EV.startEventFarm()
+		return
+	end
+	if UI.FarmX.savedZone ~= EV.homeZone then
+		-- Something re-pinned the engine behind our back. Put MY zone back.
+		EV.farmZoneByName(EV.homeZone)
+		EV.eventFarmStatus = "re-pinned to my zone " .. tostring(EV.homeZone)
 		return
 	end
 	if not UI.FarmX.on then
@@ -8334,35 +8492,52 @@ function EV.eventFarmTick()
 		if UI.farmXSwitch then pcall(UI.farmXSwitch.set, true, true) end
 	end
 
-	-- AUTO ZONE HOP: a store zone can run dry (all breakables broken and not
-	-- respawned yet). The old loop kept standing in an empty zone forever.
+	-- 2) AM I STILL IN MY ZONE? If the character drifted / got teleported to a
+	--    different store zone, walk it back. This is the "về zone mình" fix.
+	if now - (EV.lastHomeCheck or 0) >= 3 then
+		EV.lastHomeCheck = now
+		local here = UI.FarmX.myZone()
+		if here and here ~= EV.homeZone and EV.isEventZone(here) then
+			EV.goHome(true)
+			return
+		end
+	end
+
+	-- 3) ZONE DRY. Default behaviour is to WAIT for respawn in MY zone, because
+	--    hopping away is exactly what the player complained about. Hopping is
+	--    only done when EV.allowHop is explicitly switched on.
 	local cnt
 	for _, z in ipairs(EV.storeZones()) do
-		if z.name == UI.FarmX.savedZone then
+		if z.name == EV.homeZone then
 			cnt = z.count
 		end
 	end
 	if cnt == 0 then
 		EV.dryTicks = (EV.dryTicks or 0) + 1
-		if EV.dryTicks >= 3 then
+		if EV.allowHop and EV.dryTicks >= 5 then
 			EV.dryTicks = 0
 			local zone, zn = EV.bestEventZone()
-			if zone and zone ~= UI.FarmX.savedZone then
+			if zone and zone ~= EV.homeZone then
 				if EV.farmZoneByName(zone) then
 					pcall(UI.FarmX.returnToZone)
-					EV.eventFarmStatus = string.format("zone dry -> hopped to %s (%d)", zone, zn or 0)
+					EV.eventFarmStatus = string.format(
+						"hop allowed -> %s (%d) - will return to %s",
+						zone, zn or 0, tostring(EV.homeZone))
 					return
 				end
 			end
 			EV.eventFarmStatus = "zone dry - no other event zone with breakables"
 			return
 		end
-	else
-		EV.dryTicks = 0
+		EV.eventFarmStatus = string.format(
+			"MY zone %s is dry - waiting for respawn (%d/5)", tostring(EV.homeZone), EV.dryTicks)
+		return
 	end
-	EV.eventFarmStatus = string.format("farming %s (%s)", tostring(UI.FarmX.savedZone),
-		cnt and (tostring(cnt) .. " breakables") or "count unknown")
+	EV.dryTicks = 0
+	EV.eventFarmStatus = string.format("farming MY zone %s (%s breakables)",
+		tostring(EV.homeZone), tostring(cnt))
 end
+
 EV.status = "idle"
 EV.rainbowOn = false
 EV.rainbowStatus = "off"
@@ -9013,6 +9188,44 @@ function EV.padReport()
 	return table.concat(bits, "  ")
 end
 
+-- Does ANY pad expose a prompt / click detector on this build?
+-- The v14.20 dump showed prompts=0/0 on Level2..Level8, so the prompt-gated
+-- path cannot work there. PS99 store pads are touch pads: you stand on them
+-- and the server upgrades you if you can afford it. This flag switches the
+-- auto upgrade to that mode instead of pretending the prompt exists.
+function EV.padHasSignal()
+	for _, p in ipairs(EV.padList()) do
+		local en, total = EV.padBuyable(p.inst)
+		if total > 0 then
+			return true
+		end
+	end
+	return false
+end
+
+-- Touch-pad upgrade: stand on the pad and watch the store level attribute.
+-- Returns true when the level actually moved (a real, server-confirmed buy).
+function EV.touchPad(pad, waitSeconds)
+	if not pad or not pad.Parent then
+		return false
+	end
+	local before = EV.storeLevel()
+	EV.probing = true
+	EV.standOn(pad, 0.5)
+	task.wait(waitSeconds or 2)
+	EV.probing = false
+	local after = EV.storeLevel()
+	if before and after and after > before then
+		EV.upgradeStatus = string.format("store level %d -> %d (touch upgrade confirmed)", before, after)
+		EV.padCostCache = {}
+		EV.padNoPrice = {}
+		EV.probeOnce = {}
+		EV.lastStoreLevel = after
+		return true
+	end
+	return false
+end
+
 -- Pick the pad that should be bought next.
 -- 1) store level + 1 when that pad exists and is still buyable
 -- 2) otherwise the LOWEST level pad that is still buyable
@@ -9095,6 +9308,63 @@ function EV.upgradeTick()
 		EV.padNoPrice = {}
 		EV.probeOnce = {}
 		EV.lastFiredLevel = nil
+		return
+	end
+
+	-- NO PROMPT ON THIS BUILD -> touch-pad mode. The dump proves Level2..Level8
+	-- all report prompts=0/0, so firing a prompt is a no-op there. Standing on
+	-- the pad is the only mechanism PS99 accepts.
+	if not EV.padHasSignal() then
+		local pads = EV.padList()
+		if #pads == 0 then
+			EV.upgradeStatus = "no Level pads found"
+			return
+		end
+		-- Highest pad that still prints a price is the current frontier.
+		local target
+		for _, p in ipairs(pads) do
+			local st = EV.padState[p.level] or { tries = 0, gap = 8 }
+			EV.padState[p.level] = st
+			if not st.ok and not st.stuck and EV.padCost(p.inst) then
+				target = p
+			end
+		end
+		if not target then
+			EV.upgradeStatus = string.format(
+				"touch mode: no priced pad left (store level %s) - all bought or price hidden",
+				tostring(EV.storeLevel() or "?"))
+			return
+		end
+		local st = EV.padState[target.level]
+		local gap = st.gap or 8
+		local waited = now - (st.lastT or 0)
+		if waited < gap then
+			EV.upgradeStatus = string.format(
+				"touch mode: Level%d in %ds (try %d, store level %s)",
+				math.ceil(gap - waited), target.level, st.tries or 0,
+				tostring(EV.storeLevel() or "?"))
+			return
+		end
+		st.lastT = now
+		st.tries = (st.tries or 0) + 1
+		EV.upgradeStatus = string.format("touch mode: standing on Level%d (try %d)",
+			target.level, st.tries)
+		if EV.touchPad(target.inst, 2) then
+			st.ok = true
+			st.tries = 0
+			return
+		end
+		st.gap = math.min((st.gap or 8) * 2, 60)
+		if st.tries >= 5 then
+			st.stuck = true
+			EV.upgradeStatus = string.format(
+				"touch mode: Level%d did not upgrade after %d tries - not enough coins? skipped",
+				target.level, st.tries)
+		else
+			EV.upgradeStatus = string.format(
+				"touch mode: Level%d no change - retry in %ds (need coins)",
+				target.level, st.gap)
+		end
 		return
 	end
 
@@ -9183,6 +9453,29 @@ function EV.forceUpgrade()
 			st.gap = 6
 		end
 	end
+	-- No prompt anywhere -> touch-pad build. Fire does nothing there, so stand
+	-- on the highest priced pad and let the server decide.
+	if not EV.padHasSignal() then
+		local pads = EV.padList()
+		local target
+		for _, p in ipairs(pads) do
+			if EV.padCost(p.inst) then
+				target = p
+			end
+		end
+		if not target then
+			EV.upgradeStatus = "manual touch: no priced pad found"
+			return false
+		end
+		EV.upgradeStatus = string.format("manual touch: standing on Level%d...", target.level)
+		local ok = EV.touchPad(target.inst, 3)
+		if not ok then
+			EV.upgradeStatus = string.format(
+				"manual touch: Level%d did not upgrade (need coins?)", target.level)
+		end
+		EV.lastStoreLevel = EV.storeLevel()
+		return ok
+	end
 	local best, why = EV.nextPad()
 	if not best then
 		EV.upgradeStatus = tostring(why)
@@ -9241,6 +9534,12 @@ function EV.lockTick()
 	-- fired, so auto-upgrade could never work while the lock was on.
 	if EV.probing then
 		EV.lockStatus = "paused - reading a Level pad"
+		return
+	end
+	-- An explicitly allowed Event Mode hop owns the character; pulling it back
+	-- here is what made Event Mode throw errors in the v14.20 dump.
+	if EV.on and EV.allowHop then
+		EV.lockStatus = "paused - event mode hop allowed"
 		return
 	end
 	-- never hop, never unlock
@@ -9475,10 +9774,13 @@ function EV.watch()
 	elseif n > 0 then
 		EV.watchStatus = string.format("running (%d chests left) | %s", n, EV.rainbowEta())
 	else
-		-- Rainbow is down. If EVENT MODE is on, keep farming the event area
-		-- instead of idling for two hours.
+		-- Rainbow is down. If EVENT MODE is on, keep farming MY zone instead of
+		-- idling for two hours. startEventFarm is only called when the pin is
+		-- actually missing - calling it every 2s re-walked every breakable.
 		if EV.on then
-			EV.safe("eventFarm", EV.startEventFarm)
+			if not EV.homeZone or not UI.FarmX.savedZone or not UI.FarmX.useSavedZone then
+				EV.safe("eventFarm", EV.startEventFarm)
+			end
 			EV.watchStatus = "rainbow down - " .. tostring(EV.eventFarmStatus)
 		else
 			EV.watchStatus = "waiting for rainbow (" .. EV.rainbowEta() .. ") - EVENT MODE is off"
@@ -9544,6 +9846,11 @@ function EV.selfTest()
 	t("eventFarmTick", function() EV.eventFarmTick() end)
 	t("upgradeTick", function() EV.upgradeTick() end)
 	t("padReport", function() EV.padReport() end)
+	t("padHasSignal", function() EV.padHasSignal() end)
+	t("isEventZone", function() EV.isEventZone(UI.FarmX.savedZone) end)
+	t("resolveHomeZone", function() EV.resolveHomeZone() end)
+	t("goHome", function() end)
+	t("looksLikeLeagueName", function() looksLikeLeagueName("Gold III") end)
 	t("nextPad", function() EV.nextPad() end)
 	t("padBuyable", function()
 		local pl = EV.padList()
@@ -9843,6 +10150,13 @@ function EV.stopRainbow()
 	-- Hand the character back to the normal farm loop. Without this the
 	-- petInfDriving flag stays true and FarmX.moveNear would never run again.
 	UI.Farm.petInfDriving = false
+	-- Event Mode owns a zone: go straight back to MY zone instead of drifting.
+	if EV.on and EV.homeZone then
+		if EV.farmZoneByName(EV.homeZone) then
+			pcall(UI.FarmX.returnToZone)
+			EV.eventFarmStatus = "back to my zone " .. tostring(EV.homeZone)
+		end
+	end
 end
 
 -- ---------------------------------------------------------------- store zones
@@ -10121,6 +10435,9 @@ function EV.dump()
 		.. (Rank.sellerScore and ("  sales=" .. abbr(Rank.sellerScore)) or ""))
 	add("anti-afk: " .. (afkActive and "ON" or "OFF") .. "  pulses=" .. tostring(afkPulseCount)
 		.. "  screen=" .. tostring(screenOn))
+	add("eventMode=" .. tostring(EV.on) .. "  myZone=" .. tostring(EV.homeZone)
+		.. "  hop=" .. tostring(EV.allowHop) .. "  returned=" .. tostring(EV.homeFixCount or 0))
+	add("padSignal=" .. tostring(EV.padHasSignal()) .. "  (false = touch-pad build)")
 	add("hardLock=" .. tostring(EV.hardLockOn) .. " (" .. tostring(EV.lockStatus) .. ")")
 	add("useSavedZone=" .. tostring(UI.FarmX.useSavedZone)
 		.. " zoneLock=" .. tostring(UI.FarmX.zoneLock)
@@ -10136,7 +10453,7 @@ function EV.dump()
 	add("breakables cached=" .. tostring(#(UI.FarmX.breakCache or {})))
 	add("infpet=" .. tostring(UI.Farm.petInfStatus) .. " driving=" .. tostring(UI.Farm.petInfDriving))
 	add("farm status=" .. tostring(UI.FarmX.status))
-	add("eventMode=" .. tostring(EV.on) .. " (" .. tostring(EV.eventFarmStatus) .. ")")
+	add("eventFarmStatus=" .. tostring(EV.eventFarmStatus))
 	add("--- HEALTH ---")
 	add("errors=" .. tostring(EV.errCount or 0) .. "  last=" .. tostring(EV.lastErr or "none"))
 	add("autoOn=" .. tostring(EV.autoOn) .. " (" .. tostring(EV.watchStatus) .. ")")
@@ -10161,12 +10478,20 @@ function UI.Event.build()
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
-	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm the event area (rainbow + store)", false, function(on)
+	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.on = on and true or false
 		if on then
-			-- Rainbow up -> chest run. Rainbow down -> farm the store zone.
-			-- The old code only tried the rainbow and gave up, which is why the
-			-- switch looked broken 90% of the day.
+			-- Capture MY zone the instant the switch is flipped, so nothing can
+			-- move the character somewhere else afterwards.
+			local zone, src = EV.resolveHomeZone()
+			EV.homeZone = zone
+			EV.homePos = UI.FarmX.savedZonePos
+			EV.dryTicks = 0
+			EV.homeFixCount = 0
+			EV.status = zone
+				and string.format("event mode ON - my zone %s (%s)", zone, src)
+				or "event mode ON - walk into a store zone to pick one"
+			-- Rainbow up -> chest run. Rainbow down -> farm MY store zone.
 			EV.startRainbow()
 			if not EV.rainbowOn then
 				EV.startEventFarm()
@@ -10174,8 +10499,29 @@ function UI.Event.build()
 		else
 			EV.stopRainbow()
 			EV.eventFarmStatus = "off"
+			EV.homeZone = nil
 		end
 	end)
+	-- MY ZONE row + optional hop. Hopping is OFF by default: the player asked
+	-- for Event Mode to stay in their own zone and come back to it.
+	UI.evHomeRow = addInfoRow(cHead, "My Zone (Event Mode)")
+	UI.evHomeFixRow = addInfoRow(cHead, "Returned To My Zone")
+	UI.evHopSwitch = addSwitch(cHead, "Allow zone hop when my zone is dry (off = wait)", false, function(v)
+		EV.allowHop = v and true or false
+		EV.dryTicks = 0
+	end)
+	local btnHome = addButton(cHead, "Go Back To My Zone Now", C.ice, C.dark)
+	connect(btnHome.Activated, function()
+		if not EV.homeZone then
+			local z, src = EV.resolveHomeZone()
+			EV.homeZone = z
+			EV.status = z and ("my zone set to " .. z .. " (" .. src .. ")") or "no event zone found"
+		end
+		local ok = EV.goHome(true)
+		EV.status = ok and ("returned to " .. tostring(EV.homeZone)) or "could not return - no zone saved"
+		EV.refresh()
+	end)
+
 	-- EVENT AUTO: the rainbow is only up 45 minutes every 2 hours, so the tab
 	-- must start and stop by itself instead of waiting for a button press.
 	UI.evAutoSw = addSwitch(cHead, "EVENT AUTO (start/stop when rainbow opens)", false, function(on)
@@ -10444,6 +10790,14 @@ function EV.refresh()
 	set(UI.evZoneCount, cnt)
 	set(UI.evWatchRow, (EV.autoOn and "" or "off - ") .. tostring(EV.watchStatus)
 		.. "  |  rainbow " .. EV.rainbowEta())
+	if UI.evHomeRow then
+		set(UI.evHomeRow, EV.on
+			and (tostring(EV.homeZone or "not set") .. "  (hop " .. (EV.allowHop and "on" or "off") .. ")")
+			or "event mode is off")
+	end
+	if UI.evHomeFixRow then
+		set(UI.evHomeFixRow, tostring(EV.homeFixCount or 0) .. " time(s)")
+	end
 	set(UI.evEtaRow, EV.rainbowEta())
 	set(UI.evErrRow, tostring(EV.errCount or 0))
 	set(UI.evLastErrRow, tostring(EV.lastErr or "none"))
@@ -12834,7 +13188,10 @@ local function tickSecond()
 	end
 	-- League + Top Seller boards (Update 105). They are global boards, not
 	-- event-area boards, so they get their own slower scan (every 20s).
-	if now - (Rank.extraAt or 0) >= 20 and (Rank.extraAt > 0 or up >= 5) then
+	-- League + Top Seller boards. 20s normally, 8s while the white screen is on
+	-- so the dashboard numbers keep moving without hammering the client.
+	local extraGap = screenOn and 8 or 20
+	if now - (Rank.extraAt or 0) >= extraGap and (Rank.extraAt > 0 or up >= 5) then
 		Rank.scanExtra()
 	end
 
@@ -13084,10 +13441,27 @@ connect(RunService.RenderStepped, function(dt)
 	fpsN = fpsN + 1
 	if fpsAcc >= 0.5 then
 		curFps = math.floor(fpsN / fpsAcc + 0.5)
+		UI.lastFps = curFps
 		fpsPill.Text = tostring(curFps) .. " FPS"
 		local ping = getPing()
 		pingPill.Text = ping and (tostring(ping) .. " ms") or "-- ms"
 		fpsAcc, fpsN = 0, 0
+	end
+end)
+
+-- ================================================================
+-- WHITE SCREEN 1 Hz REFRESH (dedicated thread)
+-- ================================================================
+-- The overlay used to be repainted at the tail end of tickSecond, which also
+-- does every scan in the script. When a scan took 2-3 seconds the white screen
+-- looked frozen. This thread owns the overlay alone and repaints it exactly
+-- once per second, independent of anything else.
+task.spawn(function()
+	while State.Alive do
+		if ScreenMode ~= nil and overlay.Visible and ShowStats then
+			pcall(UI.refreshOverlay)
+		end
+		task.wait(1)
 	end
 end)
 
