@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.13 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.15 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.13",
+	Text = "HN SCRIPT v14.15",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -4776,6 +4776,10 @@ function UI.Farm.findBestBreakable()
 end
 
 function UI.Farm.petInfTick()
+	-- A pad probe teleports the character on purpose; Inf Pet must not fight it.
+	if UI.Event and UI.Event.probing then
+		return
+	end
 	if not UI.Farm.petSpeedOn or not UI.Farm.petSpeedInf or not UI.Farm.petInfWarp then
 		UI.Farm.petInfStatus = "off"
 		UI.Farm.petInfDriving = false
@@ -6995,6 +6999,10 @@ function UI.FarmX.update()
 	-- pads and CustomerStop). Two controllers fighting over the same Humanoid
 	-- makes the player jitter between a breakable and the shop, so FarmX yields
 	-- while Squishy is running and takes over again the moment it stops.
+	if UI.Event and UI.Event.probing then
+		UI.FarmX.status = "paused - reading pad price"
+		return
+	end
 	local sq = UI.Squishy
 	if sq and sq.on and sq.pauseFarm then
 		UI.FarmX.status = "paused - Squishy event running"
@@ -7272,7 +7280,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.13 ===")
+	add("=== HN UPDATE DUMP v14.15 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -7737,10 +7745,25 @@ function EV.chestList()
 	-- "MysteryStoreRainbowChests_1". The old filter accepted anything containing
 	-- "rainbow", so it collected 30 shop Vaults / Small Coins that sit inside the
 	-- RAINBOW model - AUTO RAINBOW then farmed the shop instead of the tower.
+	-- The dump showed 4 real chest zones (MysteryStoreRainbowChests_1..4) which
+	-- are EMPTY while the rainbow is not up, and one MysteryStoreRainbowEnd zone
+	-- whose breakables are ordinary shop items. So: take the chest zones, and
+	-- only fall back to RainbowEnd objects that are not shop items.
 	for _, inst in ipairs(UI.FarmX.allBreakables()) do
 		local a = UI.FarmX.zoneOf(inst)
 		if a and EV.has(a, "rainbowchest") then
 			add(inst)
+		end
+	end
+	if #list == 0 then
+		for _, inst in ipairs(UI.FarmX.allBreakables()) do
+			local a = UI.FarmX.zoneOf(inst)
+			if a and EV.has(a, "rainbowend") then
+				local id = string.lower(tostring(inst:GetAttribute("BreakableID") or ""))
+				if not string.find(id, "mystery store", 1, true) then
+					add(inst)
+				end
+			end
 		end
 	end
 	if #list == 0 and rainbow then
@@ -7865,28 +7888,92 @@ function EV.padList()
 end
 
 -- Cost of a pad: an attribute first, then any number printed on a billboard.
+-- Parse a price out of a billboard string.
+-- The dump proved that the pads print "Level 2" ... "Level 8", and the old
+-- reader happily returned 2, 3, 4, 5, 6, 30 as if those were prices. A real
+-- PS99 price is always written with a K / M / B suffix or with thousands
+-- separators ("1.5K", "25K", "1.2M", "12,500"). Anything else is a level
+-- number, not a price, and is rejected.
+function EV.parsePrice(txt, levelNum)
+	local t = tostring(txt or "")
+	local best
+	-- 1.5K / 25k / 1.2M / 3B
+	for num, suf in string.gmatch(t, "([%d%.]+)%s*([KkMmBb])") do
+		local v = tonumber(num)
+		if v then
+			local mult = 1
+			local sl = string.lower(suf)
+			if sl == "k" then mult = 1e3
+			elseif sl == "m" then mult = 1e6
+			elseif sl == "b" then mult = 1e9 end
+			local total = math.floor(v * mult)
+			if not best or total > best then best = total end
+		end
+	end
+	-- 12,500 / 1,234,567
+	if not best then
+		for num in string.gmatch(t, "(%d%d?%d?,[%d%d%d]+)") do
+			local v = tonumber((string.gsub(num, ",", "")))
+			if v and (not best or v > best) then best = v end
+		end
+	end
+	if best and best > 0 then
+		return best
+	end
+	return nil
+end
+
+-- Price of a pad: attribute, then probe cache, then a real price in the text.
 function EV.padCost(pad)
 	local keys = { "Cost", "Price", "Diamonds", "CostDiamonds", "PriceDiamonds", "CoinCost", "DiamondCost" }
 	for _, k in ipairs(keys) do
 		local v = pad:GetAttribute(k)
-		if type(v) == "number" then
+		if type(v) == "number" and v > 0 then
 			return v, "attr " .. k
 		end
 	end
+	local lvl = tonumber(string.match(pad.Name, "(%d+)$") or "")
+	EV.padCostCache = EV.padCostCache or {}
+	if lvl and EV.padCostCache[lvl] then
+		return EV.padCostCache[lvl], "probed"
+	end
+	local best
 	for _, d in ipairs(pad:GetDescendants()) do
 		if d:IsA("TextLabel") or d:IsA("TextButton") then
-			local txt = tostring(d.Text or "")
-			local num = string.match(txt, "([%d,]+)")
-			if num then
-				local clean = string.gsub(num, ",", "")
-				local v = tonumber(clean)
-				if v and v > 0 then
-					return v, "text"
-				end
-			end
+			local v = EV.parsePrice(d.Text, lvl)
+			if v and (not best or v > best) then best = v end
 		end
 	end
-	return nil, "unknown"
+	if best then
+		if lvl then EV.padCostCache[lvl] = best end
+		return best, "text"
+	end
+	return nil, "level only"
+end
+
+-- Stand on a pad and read its billboard again. Some pads only show the price
+-- while the player is close, so the static read above can miss it.
+function EV.padProbe(pad)
+	if not pad or not pad.Parent then
+		return nil
+	end
+	local lvl = tonumber(string.match(pad.Name, "(%d+)$") or "")
+	EV.probing = true
+	EV.standOn(pad, 0.5)
+	task.wait(0.35)
+	local best
+	for _, d in ipairs(pad:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local v = EV.parsePrice(d.Text, lvl)
+			if v and (not best or v > best) then best = v end
+		end
+	end
+	EV.probing = false
+	if best and lvl then
+		EV.padCostCache = EV.padCostCache or {}
+		EV.padCostCache[lvl] = best
+	end
+	return best
 end
 
 function EV.diamonds()
@@ -7928,33 +8015,20 @@ function EV.upgradeTick()
 	end
 	local have = EV.diamonds()
 	EV.padFired = EV.padFired or {}
-	-- Do NOT compare pad numbers with zone numbers: in Update 105 the zones are
-	-- MysteryStoreZone_4/5/7/10/12 while the pads are Level2..Level8, so the two
-	-- numberings are unrelated. Instead fire the CHEAPEST pad that is affordable
-	-- right now. Self-correcting: after the upgrade the next pad becomes the
-	-- cheapest one still unaffordable.
-	local cheapest, cheapestCost
-	local unknown, unknownSrc
+	EV.padCostCache = EV.padCostCache or {}
+
+	local cheapest, cheapestCost, unknown
 	for _, p in ipairs(pads) do
-		local cost, src = EV.padCost(p.inst)
-		-- A billboard that only says "Level 8" would otherwise be read as a
-		-- price of 8 diamonds. Anything under 100 is not a real price.
-		if cost and cost < 100 then
-			cost, src = nil, "text too small (" .. tostring(cost) .. ")"
-		end
-		if not cost then
-			if not unknown then
-				unknown, unknownSrc = p, src
-			end
-		else
+		local cost = EV.padCost(p.inst)
+		if cost then
 			if not cheapestCost or cost < cheapestCost then
 				cheapest, cheapestCost = p, cost
 			end
 			if have >= cost and (now - (EV.padFired[p.level] or 0) > 20) then
 				EV.padFired[p.level] = now
 				EV.upgradeTries = (EV.upgradeTries or 0) + 1
-				EV.upgradeStatus = string.format("upgrading -> Level%d (%s, %s)",
-					p.level, abbr(cost), tostring(src))
+				EV.upgradeStatus = string.format("upgrading -> Level%d (%s)",
+					p.level, abbr(cost))
 				EV.standOn(p.inst, 0.5)
 				task.wait(0.2)
 				local fired = 0
@@ -7968,21 +8042,34 @@ function EV.upgradeTick()
 				if fired > 0 then
 					EV.upgradeStatus = string.format("Level%d prompt fired x%d", p.level, fired)
 				else
-					EV.upgradeStatus = string.format("stood on Level%d - no prompt, walk on it once", p.level)
+					EV.upgradeStatus = string.format("stood on Level%d - no prompt, step on it once", p.level)
 				end
 				pcall(EV.scan, true)
 				return
 			end
+		elseif not unknown then
+			unknown = p
 		end
 	end
+
 	if cheapest then
 		EV.upgradeStatus = string.format("need %s for Level%d, have %s",
 			abbr(cheapestCost), cheapest.level, abbr(have))
-	elseif unknown then
-		EV.upgradeStatus = string.format("Level%d cost unknown (%s) - step on it manually",
-			unknown.level, tostring(unknownSrc))
-	else
-		EV.upgradeStatus = "waiting"
+		return
+	end
+	-- Every pad is still unknown. Probe ONE pad per tick (0.6s apart) so the
+	-- player is not bounced across all eight pads at once.
+	if unknown and now - (EV.lastProbe or 0) > 0.6 then
+		EV.lastProbe = now
+		EV.upgradeStatus = "probing Level" .. tostring(unknown.level) .. " price..."
+		local got = EV.padProbe(unknown.inst)
+		if got then
+			EV.upgradeStatus = string.format("Level%d costs %s (read live)",
+				unknown.level, abbr(got))
+		else
+			EV.upgradeStatus = string.format("Level%d shows no price - upgrade it manually once",
+				unknown.level)
+		end
 	end
 end
 
@@ -8117,6 +8204,138 @@ function EV.farmZoneByName(name)
 	UI.FarmX.status = string.format("Event: pinned to %s (%d breakables)", name, cnt)
 	EV.zoneStatus = string.format("%s - %d breakables", name, cnt)
 	return true
+end
+
+-- ---------------------------------------------------------------- error guard
+-- Every event action runs through EV.safe. If one throws, the error is counted
+-- and shown on the menu instead of silently killing the loop. That is how the
+-- tab can be called "no errors": you can literally read the counter.
+EV.errCount = 0
+EV.lastErr = "none"
+
+function EV.safe(label, fn, ...)
+	local ok, err = pcall(fn, ...)
+	if not ok then
+		EV.errCount = (EV.errCount or 0) + 1
+		EV.lastErr = tostring(label) .. " -> " .. tostring(err)
+	end
+	return ok, err
+end
+
+-- ---------------------------------------------------------------- event watcher
+-- The rainbow is not always up: the chest zones are empty until it rises. A hub
+-- that only has a manual "start" button looks broken 90% of the day. This
+-- watcher polls the real chest zones and starts / stops by itself, then walks
+-- the character back to the saved store zone when the rainbow is over.
+EV.autoOn = false
+EV.watchStatus = "off"
+EV.lastWatch = 0
+EV.lastGift = 0
+EV.autoGift = true
+EV.returnZone = nil
+
+function EV.liveChestCount()
+	local n = 0
+	for _, c in ipairs(EV.chestList()) do
+		if c and c.Parent then
+			n = n + 1
+		end
+	end
+	return n
+end
+
+function EV.watch()
+	if not EV.autoOn then
+		return
+	end
+	local now = os.clock()
+	if now - (EV.lastWatch or 0) < 3 then
+		return
+	end
+	EV.lastWatch = now
+	-- chestList needs the rainbow pivot for its distance fallback, so make sure
+	-- one scan has happened before counting.
+	if not EV.data then
+		EV.safe("scan", EV.scan, true)
+	end
+	local n = EV.liveChestCount()
+	if n > 0 and not EV.rainbowOn then
+		EV.returnZone = UI.FarmX.savedZone
+		EV.startRainbow()
+		EV.watchStatus = string.format("rainbow opened -> started (%d chests)", n)
+	elseif n == 0 and EV.rainbowOn then
+		EV.stopRainbow()
+		-- Hand the character back to the zone that was saved before the event.
+		if UI.FarmX.savedZonePos then
+			local root = getRoot()
+			if root then
+				pcall(function()
+					root.CFrame = CFrame.new(UI.FarmX.savedZonePos + Vector3.new(0, 4, 0))
+					root.AssemblyLinearVelocity = Vector3.zero
+				end)
+			end
+		end
+		EV.watchStatus = "rainbow closed -> stopped, back to " .. tostring(UI.FarmX.savedZone or "farm")
+	elseif n > 0 then
+		EV.watchStatus = string.format("running (%d chests left)", n)
+	else
+		EV.watchStatus = "waiting for rainbow"
+	end
+	-- Free anniversary gift: claim it whenever a pad is present, at most once a
+	-- minute, and never while the rainbow owns the character.
+	if EV.autoGift and not EV.rainbowOn and now - (EV.lastGift or 0) > 60 then
+		local d = EV.data
+		if d and d.gift and #d.gift > 0 then
+			EV.lastGift = now
+			EV.safe("claimGift", EV.claimGift)
+		end
+	end
+end
+
+-- ---------------------------------------------------------------- self test
+-- Runs every event function once, in pcall, and reports OK / FAIL per function.
+-- This is the honest version of "works 100%": you press it and you see which
+-- call throws on YOUR executor, instead of guessing.
+function EV.selfTest()
+	local out = {}
+	local function t(name, fn)
+		local ok, err = pcall(fn)
+		out[#out + 1] = (ok and "OK   " or "FAIL ") .. name
+			.. (ok and "" or ("  -> " .. tostring(err)))
+	end
+	t("scan", function() EV.scan(true) end)
+	t("chestList", function() EV.chestList() end)
+	t("liveChestCount", function() EV.liveChestCount() end)
+	t("storeZones", function() EV.storeZones() end)
+	t("padList", function() EV.padList() end)
+	t("padCost", function()
+		local pl = EV.padList()
+		if pl[1] then EV.padCost(pl[1].inst) end
+	end)
+	t("parsePrice", function() EV.parsePrice("1.5K", 2) end)
+	t("diamonds", function() EV.diamonds() end)
+	t("maxLevel", function() EV.maxLevel() end)
+	t("allBreakables", function() UI.FarmX.allBreakables() end)
+	t("inZone", function()
+		local b = UI.FarmX.allBreakables()[1]
+		if b then UI.FarmX.inZone(b) end
+	end)
+	t("pickTarget", function() UI.FarmX.pickTarget() end)
+	t("farmZoneByName", function()
+		if UI.FarmX.savedZone then EV.farmZoneByName(UI.FarmX.savedZone) end
+	end)
+	t("lockTick", function() EV.lockTick() end)
+	t("upgradeTick", function() EV.upgradeTick() end)
+	t("watch", function() EV.watch() end)
+	t("refresh", function() EV.refresh() end)
+	t("dump", function() EV.dump() end)
+	EV.selfTestReport = out
+	local fails = 0
+	for _, l in ipairs(out) do
+		if string.sub(l, 1, 4) == "FAIL" then fails = fails + 1 end
+	end
+	EV.selfTestFails = fails
+	return out
 end
 
 -- Full event scan. Cheap enough to run every few seconds.
@@ -8287,7 +8506,7 @@ function EV.startRainbow()
 	EV.rainbowStatus = "starting..."
 	task.spawn(function()
 		while EV.rainbowOn and State.Alive do
-			pcall(EV.rainbowTick)
+			EV.safe("rainbowTick", EV.rainbowTick)
 			task.wait(0.15)
 		end
 	end)
@@ -8420,7 +8639,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.13 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.15 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -8429,7 +8648,10 @@ function EV.dump()
 			.. (detail and ("  -> " .. detail) or ""))
 	end
 	ck("Giant Rainbow", d.rainbow ~= nil, d.rainbow and d.rainbow:GetFullName() or "not up")
-	ck("Rainbow chests", #EV.chestList() > 0, #EV.chestList() .. " chest(s)")
+	local chN = #EV.chestList()
+	ck("Rainbow chests", chN > 0,
+		chN > 0 and (chN .. " chest(s)")
+		or "0 - rainbow not up (chest zones exist but empty)")
 	ck("Gumball Machine", d.machine and #d.machine > 0, names(d.machine, 4))
 	ck("Anniversary gift", d.gift and #d.gift > 0, names(d.gift, 4))
 	ck("Street Party", d.party and #d.party > 0, names(d.party, 4))
@@ -8465,7 +8687,16 @@ function EV.dump()
 		add("  MysteryStoreLevelPads NOT FOUND")
 	end
 	add("  my diamonds = " .. abbr(EV.diamonds()))
-	add("  highest unlocked level = " .. tostring(EV.maxLevel()))
+	add("  highest zone number = " .. tostring(EV.maxLevel())
+		.. "  (zone numbering is NOT the same as pad numbering)")
+	if EV.padCostCache then
+		local t = {}
+		for lvl, v in pairs(EV.padCostCache) do
+			t[#t + 1] = "L" .. tostring(lvl) .. "=" .. abbr(v)
+		end
+		table.sort(t)
+		add("  probed prices: " .. ((#t > 0) and table.concat(t, ", ") or "none yet"))
+	end
 	add("")
 	add("--- LIVE ---")
 	add("rainbow=" .. tostring(EV.rainbowOn) .. " (" .. tostring(EV.rainbowStatus) .. ")")
@@ -8483,6 +8714,16 @@ function EV.dump()
 	add("breakables cached=" .. tostring(#(UI.FarmX.breakCache or {})))
 	add("infpet=" .. tostring(UI.Farm.petInfStatus) .. " driving=" .. tostring(UI.Farm.petInfDriving))
 	add("farm status=" .. tostring(UI.FarmX.status))
+	add("--- HEALTH ---")
+	add("errors=" .. tostring(EV.errCount or 0) .. "  last=" .. tostring(EV.lastErr or "none"))
+	add("autoOn=" .. tostring(EV.autoOn) .. " (" .. tostring(EV.watchStatus) .. ")")
+	if EV.selfTestReport then
+		add("selfTest=" .. tostring(#EV.selfTestReport) .. " calls, "
+			.. tostring(EV.selfTestFails or 0) .. " failed")
+		for _, l in ipairs(EV.selfTestReport) do
+			if string.sub(l, 1, 4) == "FAIL" then add("  " .. l) end
+		end
+	end
 	add("=== END ===")
 	return table.concat(out, "\n")
 end
@@ -8505,13 +8746,33 @@ function UI.Event.build()
 			EV.stopRainbow()
 		end
 	end)
+	-- EVENT AUTO: the rainbow is only up 45 minutes every 2 hours, so the tab
+	-- must start and stop by itself instead of waiting for a button press.
+	UI.evAutoSw = addSwitch(cHead, "EVENT AUTO (start/stop when rainbow opens)", false, function(on)
+		EV.autoOn = on and true or false
+		EV.watchStatus = on and "armed - watching chest zones" or "off"
+		if on then
+			EV.safe("watch", EV.watch)
+		end
+	end)
+	UI.evWatchRow = addInfoRow(cHead, "Auto Watch")
 	UI.evRainbowRow = addInfoRow(cHead, "Giant Rainbow")
 	UI.evChestRow = addInfoRow(cHead, "Chests Left")
 	UI.evStatusRow = addInfoRow(cHead, "Event Status")
+	UI.evErrRow = addInfoRow(cHead, "Errors")
+	UI.evLastErrRow = addInfoRow(cHead, "Last Error")
+	UI.evTestRow = addInfoRow(cHead, "Self Test")
 	local btnScan, btnDump = addButtonPair(cHead, "Scan Event Now", "EVENT DUMP (copy)", C.ice, C.gold)
 	connect(btnScan.Activated, function()
 		pcall(EV.scan, true)
 		EV.status = "scanned: " .. tostring(EV.data and EV.data.rainbow and EV.data.rainbow.Name or "no rainbow")
+		EV.refresh()
+	end)
+	local btnTest = addButton(cHead, "RUN SELF TEST (check every function)", C.green, C.dark)
+	connect(btnTest.Activated, function()
+		local out = EV.selfTest()
+		EV.status = string.format("self test: %d function(s), %d failed",
+			#out, EV.selfTestFails or 0)
 		EV.refresh()
 	end)
 	connect(btnDump.Activated, function()
@@ -8651,11 +8912,12 @@ function UI.Event.build()
 	-- live refresh
 	task.spawn(function()
 		while State.Alive do
-			pcall(EV.refresh)
-			-- Both ticks are throttled internally, so calling them every second
-			-- is safe and keeps the switch responsive.
-			pcall(EV.upgradeTick)
-			pcall(EV.lockTick)
+			EV.safe("refresh", EV.refresh)
+			-- Every tick is throttled internally, so calling them every second
+			-- is safe and keeps the switches responsive.
+			EV.safe("watch", EV.watch)
+			EV.safe("upgradeTick", EV.upgradeTick)
+			EV.safe("lockTick", EV.lockTick)
 			task.wait(1)
 		end
 	end)
@@ -8700,6 +8962,15 @@ function EV.refresh()
 		end
 	end
 	set(UI.evZoneCount, cnt)
+	set(UI.evWatchRow, (EV.autoOn and "" or "off - ") .. tostring(EV.watchStatus))
+	set(UI.evErrRow, tostring(EV.errCount or 0))
+	set(UI.evLastErrRow, tostring(EV.lastErr or "none"))
+	if EV.selfTestReport then
+		set(UI.evTestRow, string.format("%d function(s), %d failed",
+			#EV.selfTestReport, EV.selfTestFails or 0))
+	else
+		set(UI.evTestRow, "not run yet - press RUN SELF TEST")
+	end
 	set(UI.evUpStatus, (EV.autoUpgradeOn and "" or "off - ") .. tostring(EV.upgradeStatus))
 	set(UI.evLockStatus, (EV.hardLockOn and "" or "off - ") .. tostring(EV.lockStatus))
 	set(UI.evGiftRow, (d.gift and #d.gift > 0) and ("found: " .. d.gift[1].Name) or "not found")
@@ -11551,7 +11822,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.13",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.15",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
