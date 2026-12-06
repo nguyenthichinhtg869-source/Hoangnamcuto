@@ -1,5 +1,5 @@
 --[[
-    HoangNamCuToHub v14.11 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.12 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm
@@ -2812,7 +2812,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.11",
+	Text = "HN SCRIPT v14.12",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -7197,7 +7197,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.11 ===")
+	add("=== HN UPDATE DUMP v14.12 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -7604,18 +7604,27 @@ function EV.search(keywords, max, deep)
 	return out
 end
 
--- The 10 Giant Rainbow chests, in build order.
--- PS99 does not document an order attribute, so the order is taken from an
--- attribute when the game exposes one, otherwise from the distance to the
--- rainbow base (the path is built outward from the bottom).
+-- The Giant Rainbow breakables, in build order.
+-- VERIFIED from a live dump (Update 105):
+--   the rainbow model is  __THINGS.__INSTANCE_CONTAINER.Active.MysteryStore.RAINBOW
+--   its breakables carry AreaID = "MysteryStoreRainbowEnd"  (16 objects)
+--   and NOTHING is named "...chest", so name matching alone found 0.
+-- Order: an explicit attribute wins; otherwise distance from the rainbow base,
+-- because the path is built outward from the bottom of the rainbow.
+function EV.instanceRoot()
+	local things = workspace:FindFirstChild("__THINGS")
+	local c = things and things:FindFirstChild("__INSTANCE_CONTAINER")
+	local a = c and c:FindFirstChild("Active")
+	if not a then
+		return nil
+	end
+	return a:FindFirstChild("MysteryStore") or a
+end
+
 function EV.chestList()
 	local rainbow = EV.data and EV.data.rainbow
-	local list, seen = {}, {}
-	if not rainbow then
-		return list
-	end
 	local base
-	do
+	if rainbow then
 		local ok, cf = pcall(function()
 			return rainbow:GetPivot()
 		end)
@@ -7624,27 +7633,42 @@ function EV.chestList()
 		end
 	end
 	local orderKey = { "Order", "Index", "ChestIndex", "ChestNumber", "Number", "Stage", "Step" }
-	for _, ch in ipairs(rainbow:GetDescendants()) do
-		if not seen[ch] and (ch:IsA("Model") or ch:IsA("BasePart")) then
-			seen[ch] = true
-			local id = ch:GetAttribute("BreakableID")
-			local isChest = EV.has(ch.Name, "chest")
-				or (type(id) == "string" and EV.has(id, "chest"))
-			if isChest then
-				local ord = nil
-				for _, k in ipairs(orderKey) do
-					local v = ch:GetAttribute(k)
-					if type(v) == "number" then
-						ord = v
-						break
-					end
-				end
-				local p = UI.FarmX.posOf(ch)
-				list[#list + 1] = {
-					inst = ch,
-					order = ord,
-					dist = (p and base) and (p - base).Magnitude or 0,
-				}
+	local list, seen = {}, {}
+	local function add(inst)
+		if not inst or seen[inst] or not inst.Parent then
+			return
+		end
+		if not (inst:IsA("Model") or inst:IsA("BasePart")) then
+			return
+		end
+		seen[inst] = true
+		local ord = nil
+		for _, k in ipairs(orderKey) do
+			local v = inst:GetAttribute(k)
+			if type(v) == "number" then
+				ord = v
+				break
+			end
+		end
+		local p = UI.FarmX.posOf(inst)
+		list[#list + 1] = {
+			inst = inst,
+			order = ord,
+			dist = (p and base) and (p - base).Magnitude or 1e9,
+		}
+	end
+	-- 1) everything the game tags as the rainbow end zone
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		local a = UI.FarmX.zoneOf(inst)
+		if a and EV.has(a, "rainbow") then
+			add(inst)
+		end
+	end
+	-- 2) everything physically inside the RAINBOW model
+	if rainbow then
+		for _, d in ipairs(rainbow:GetDescendants()) do
+			if d:IsA("Model") and d:GetAttribute("BreakableID") ~= nil then
+				add(d)
 			end
 		end
 	end
@@ -7652,12 +7676,8 @@ function EV.chestList()
 		if a.order and b.order and a.order ~= b.order then
 			return a.order < b.order
 		end
-		if a.order and not b.order then
-			return true
-		end
-		if b.order and not a.order then
-			return false
-		end
+		if a.order and not b.order then return true end
+		if b.order and not a.order then return false end
 		return a.dist < b.dist
 	end)
 	local flat = {}
@@ -7667,7 +7687,15 @@ function EV.chestList()
 	return flat
 end
 
--- Store zone levels (MysteryStoreZone_1 .. _7) with live breakable counts.
+-- Store zone levels with live breakable counts.
+-- VERIFIED live: the zones are NOT 1..7. On this account they are
+--   MysteryStoreZone_4, _5, _7, _8, _10  and  MysteryStoreRainbowEnd
+-- so levels are read from the real names, sorted numerically, and empty
+-- placeholder folders (BREAK_ZONES) are dropped.
+function EV.zoneLevelOf(nm)
+	return tonumber(string.match(tostring(nm), "(%d+)$") or "")
+end
+
 function EV.storeZones()
 	local counts, order = {}, {}
 	local function bump(nm)
@@ -7680,7 +7708,7 @@ function EV.storeZones()
 	local holder = things and things:FindFirstChild("__FAKE_INSTANCE_BREAK_ZONES")
 	if holder then
 		for _, ch in ipairs(holder:GetChildren()) do
-			if EV.has(ch.Name, "zone") then
+			if EV.has(ch.Name, "mysterystorezone", "mysterystorerainbow") then
 				bump(ch.Name)
 			end
 		end
@@ -7694,12 +7722,279 @@ function EV.storeZones()
 	end
 	local out = {}
 	for _, nm in ipairs(order) do
-		out[#out + 1] = { name = nm, count = counts[nm] or 0 }
+		out[#out + 1] = {
+			name = nm,
+			count = counts[nm] or 0,
+			level = EV.zoneLevelOf(nm),
+			isEnd = EV.has(nm, "rainbow"),
+		}
 	end
 	table.sort(out, function(a, b)
+		if a.isEnd ~= b.isEnd then
+			return b.isEnd
+		end
+		if a.level and b.level and a.level ~= b.level then
+			return a.level < b.level
+		end
+		if a.level and not b.level then return true end
+		if b.level and not a.level then return false end
 		return a.name < b.name
 	end)
 	return out
+end
+
+-- Highest store level that actually has breakables in it.
+function EV.maxLevel()
+	local best = 0
+	for _, z in ipairs(EV.storeZones()) do
+		if z.level and z.count > 0 and z.level > best then
+			best = z.level
+		end
+	end
+	return best
+end
+
+-- Level pads (workspace.MysteryStoreLevelPads.Level2 .. Level8).
+function EV.padList()
+	local out = {}
+	local holder = workspace:FindFirstChild("MysteryStoreLevelPads")
+	if not holder then
+		return out
+	end
+	for _, ch in ipairs(holder:GetChildren()) do
+		local n = tonumber(string.match(ch.Name, "(%d+)$") or "")
+		if n then
+			out[#out + 1] = { inst = ch, level = n }
+		end
+	end
+	table.sort(out, function(a, b)
+		return a.level < b.level
+	end)
+	return out
+end
+
+-- Cost of a pad: an attribute first, then any number printed on a billboard.
+function EV.padCost(pad)
+	local keys = { "Cost", "Price", "Diamonds", "CostDiamonds", "PriceDiamonds", "CoinCost", "DiamondCost" }
+	for _, k in ipairs(keys) do
+		local v = pad:GetAttribute(k)
+		if type(v) == "number" then
+			return v, "attr " .. k
+		end
+	end
+	for _, d in ipairs(pad:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			local txt = tostring(d.Text or "")
+			local num = string.match(txt, "([%d,]+)")
+			if num then
+				local clean = string.gsub(num, ",", "")
+				local v = tonumber(clean)
+				if v and v > 0 then
+					return v, "text"
+				end
+			end
+		end
+	end
+	return nil, "unknown"
+end
+
+function EV.diamonds()
+	if not UI.FarmData then return 0 end
+	local cur = UI.FarmData.findCur("diamond") or UI.FarmData.findCur("gem")
+	if cur and cur.inst and cur.inst.Parent then
+		return cur.inst.Value or 0
+	end
+	return 0
+end
+
+-- ---------------------------------------------------------------- auto upgrade
+-- Walk onto the next Level pad when the diamonds are actually there.
+-- The cost is never invented: it comes from a pad attribute or from the number
+-- printed on the pad's billboard. If neither exists the pad is skipped and the
+-- status says so.
+EV.autoUpgradeOn = false
+EV.upgradeStatus = "off"
+EV.lastUpgrade = 0
+EV.upgradeTries = 0
+
+function EV.upgradeTick()
+	if not EV.autoUpgradeOn then
+		return
+	end
+	local now = os.clock()
+	if now - (EV.lastUpgrade or 0) < 1.5 then
+		return
+	end
+	EV.lastUpgrade = now
+	local cur = EV.maxLevel()
+	local pads = EV.padList()
+	local nextPad
+	for _, p in ipairs(pads) do
+		if p.level > cur then
+			nextPad = p
+			break
+		end
+	end
+	if not nextPad then
+		EV.upgradeStatus = "max level " .. tostring(cur)
+		return
+	end
+	local cost, src = EV.padCost(nextPad.inst)
+	local have = EV.diamonds()
+	if not cost then
+		EV.upgradeStatus = string.format("Level%d cost unknown (%s) - step on it manually", nextPad.level, src)
+		return
+	end
+	if have < cost then
+		EV.upgradeStatus = string.format("need %s, have %s", abbr(cost), abbr(have))
+		return
+	end
+	EV.upgradeTries = (EV.upgradeTries or 0) + 1
+	EV.upgradeStatus = string.format("upgrading -> Level%d (%s)", nextPad.level, abbr(cost))
+	-- Never fight the rainbow: while the event automation owns the character,
+	-- upgrading waits for a gap.
+	if EV.rainbowOn then
+		EV.upgradeStatus = "paused - rainbow is running"
+		return
+	end
+	-- Stand right on the pad, then fire whatever prompt/click it exposes.
+	EV.standOn(nextPad.inst, 0.5)
+	task.wait(0.2)
+	local fired = 0
+	for _, d in ipairs(nextPad.inst:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
+		elseif d:IsA("ClickDetector") then
+			if pcall(function() fireclickdetector(d) end) then fired = fired + 1 end
+		end
+	end
+	if fired > 0 then
+		EV.upgradeStatus = string.format("Level%d prompt fired x%d", nextPad.level, fired)
+	end
+end
+
+-- ---------------------------------------------------------------- hard zone lock
+-- "Save zone" alone was not enough: the farm engine could still hop away.
+-- With HARD LOCK on, the character is pulled back to the saved zone centre the
+-- moment it leaves, and zone hopping is switched off for good.
+EV.hardLockOn = false
+EV.lockStatus = "off"
+EV.lastLock = 0
+
+function EV.lockTick()
+	if not EV.hardLockOn then
+		return
+	end
+	local zone = UI.FarmX.savedZone
+	if not zone then
+		EV.lockStatus = "no saved zone - press Save My Zone"
+		return
+	end
+	-- The rainbow pin owns the character while it runs; pulling the player back
+	-- to the store zone would cancel the chest run.
+	if EV.rainbowOn and EV.pinTarget and EV.pinTarget.Parent then
+		EV.lockStatus = "paused - rainbow is running"
+		return
+	end
+	-- never hop, never unlock
+	UI.FarmX.useSavedZone = true
+	UI.FarmX.zoneLock = true
+	UI.FarmX.zoneHop = false
+	local now = os.clock()
+	if now - (EV.lastLock or 0) < 1 then
+		return
+	end
+	EV.lastLock = now
+	local root = getRoot()
+	if not root then
+		EV.lockStatus = "no character"
+		return
+	end
+	-- Which zone is the player standing in? Nearest breakable's AreaID.
+	local nearest, bestD
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		local a = UI.FarmX.zoneOf(inst)
+		if a then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				local d = (p - root.Position).Magnitude
+				if not bestD or d < bestD then
+					bestD, nearest = d, a
+				end
+			end
+		end
+	end
+	if nearest == zone then
+		EV.lockStatus = "locked on " .. zone
+		return
+	end
+	-- Drifted out (or the game teleported us) -> go back to the saved centre.
+	local pos = UI.FarmX.savedZonePos
+	if not pos then
+		EV.lockStatus = "saved zone has no centre - re-save it"
+		return
+	end
+	pcall(function()
+		root.CFrame = CFrame.new(pos + Vector3.new(0, 4, 0))
+		root.AssemblyLinearVelocity = Vector3.zero
+	end)
+	EV.lockStatus = string.format("pulled back to %s (was %s)", zone, tostring(nearest))
+end
+
+-- Save the zone the player is standing in, as the hard-locked farm zone.
+function EV.saveMyZone()
+	local root = getRoot()
+	if not root then
+		EV.lockStatus = "no character"
+		return false
+	end
+	local nearest, bestD
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		local a = UI.FarmX.zoneOf(inst)
+		if a then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				local d = (p - root.Position).Magnitude
+				if not bestD or d < bestD then
+					bestD, nearest = d, a
+				end
+			end
+		end
+	end
+	if not nearest then
+		EV.lockStatus = "no AreaID near you"
+		return false
+	end
+	return EV.farmZoneByName(nearest)
+end
+
+-- Pin the farm engine to an exact AreaID (used by save + hard lock).
+function EV.farmZoneByName(name)
+	local sum, cnt = nil, 0
+	for _, inst in ipairs(UI.FarmX.allBreakables()) do
+		if UI.FarmX.zoneOf(inst) == name then
+			local p = UI.FarmX.posOf(inst)
+			if p then
+				sum = sum and (sum + p) or p
+				cnt = cnt + 1
+			end
+		end
+	end
+	if cnt == 0 then
+		EV.zoneStatus = name .. " has no breakables"
+		return false
+	end
+	UI.FarmX.savedZone = name
+	UI.FarmX.savedZonePos = sum / cnt
+	UI.FarmX.savedZoneN = cnt
+	UI.FarmX.useSavedZone = true
+	UI.FarmX.zoneLock = true
+	UI.FarmX.zoneHop = false
+	UI.FarmX.curTarget = nil
+	UI.FarmX.currentZone = name
+	UI.FarmX.status = string.format("Event: pinned to %s (%d breakables)", name, cnt)
+	EV.zoneStatus = string.format("%s - %d breakables", name, cnt)
+	return true
 end
 
 -- Full event scan. Cheap enough to run every few seconds.
@@ -7712,8 +8007,31 @@ function EV.scan(force)
 	d.rainbow = EV.search({ "rainbow" }, 1, true)[1]
 	d.rainbowAll = EV.search({ "rainbow" }, 12, true)
 	d.machine = EV.search({ "gumball" }, 6, true)
-	d.gift = EV.search({ "anniversary", "gift pad", "giftpad" }, 8, true)
-	d.party = EV.search({ "street party", "streetparty", "party" }, 6, true)
+	d.instance = EV.instanceRoot()
+	-- The gift pad and the party meter live inside the event instance, so they
+	-- are searched there first and only then across the whole map.
+	local giftKeys = { "anniversary", "gift", "present", "party" }
+	local unpackFn = table.unpack or unpack
+	d.gift = {}
+	local root = d.instance
+	if root then
+		for _, d2 in ipairs(root:GetDescendants()) do
+			if (d2:IsA("Model") or d2:IsA("BasePart")) and EV.has(d2.Name, unpackFn(giftKeys)) then
+				d.gift[#d.gift + 1] = d2
+			end
+			if #d.gift >= 8 then break end
+		end
+	end
+	if #d.gift == 0 then
+		d.gift = EV.search(giftKeys, 8, true)
+	end
+	d.party = {}
+	for _, d2 in ipairs(d.gift) do
+		if EV.has(d2.Name, "party") then d.party[#d.party + 1] = d2 end
+	end
+	if #d.party == 0 then
+		d.party = EV.search({ "street party", "streetparty" }, 6, true)
+	end
 	d.store = EV.search({ "mysterystore", "mystery store" }, 6, true)
 	d.zones = EV.storeZones()
 	d.tokens = nil
@@ -7860,9 +8178,9 @@ function EV.farmZone(level)
 	end
 	if not picked then
 		-- fall back to the highest zone that actually has breakables
-		for i = #zones, 1, -1 do
-			if zones[i].count > 0 then
-				picked = zones[i]
+		for i2 = #zones, 1, -1 do
+			if zones[i2].count > 0 and not zones[i2].isEnd then
+				picked = zones[i2]
 				break
 			end
 		end
@@ -7871,41 +8189,21 @@ function EV.farmZone(level)
 		EV.zoneStatus = "zone " .. tostring(level) .. " not unlocked"
 		return false
 	end
-	-- Pin the farm engine to that AreaID and jump the character to its centre.
-	local sum, cnt = nil, 0
-	for _, inst in ipairs(UI.FarmX.allBreakables()) do
-		if UI.FarmX.zoneOf(inst) == picked.name then
-			local p = UI.FarmX.posOf(inst)
-			if p then
-				sum = sum and (sum + p) or p
-				cnt = cnt + 1
-			end
-		end
-	end
-	UI.FarmX.savedZone = picked.name
-	UI.FarmX.savedZonePos = (sum and cnt > 0) and (sum / cnt) or nil
-	UI.FarmX.savedZoneN = cnt
-	UI.FarmX.useSavedZone = true
-	UI.FarmX.zoneLock = true
-	UI.FarmX.zoneHop = false
-	UI.FarmX.curTarget = nil
-	UI.FarmX.currentZone = picked.name
-	UI.FarmX.status = string.format("Event: pinned to %s (%d breakables)", picked.name, cnt)
+	local ok = EV.farmZoneByName(picked.name)
 	local root = getRoot()
-	if root and UI.FarmX.savedZonePos then
+	if ok and root and UI.FarmX.savedZonePos then
 		pcall(function()
 			root.CFrame = CFrame.new(UI.FarmX.savedZonePos + Vector3.new(0, 4, 0))
 			root.AssemblyLinearVelocity = Vector3.zero
 		end)
 	end
-	EV.zoneStatus = string.format("%s - %d breakables", picked.name, cnt)
-	if not UI.FarmX.on then
+	if ok and not UI.FarmX.on then
 		pcall(UI.FarmX.start)
 		if UI.farmXSwitch then
 			pcall(UI.farmXSwitch.set, true, true)
 		end
 	end
-	return true
+	return ok
 end
 
 -- ---------------------------------------------------------------- gift pad
@@ -7981,7 +8279,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.11 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.12 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -8015,22 +8313,29 @@ function EV.dump()
 	end
 	add("")
 	add("--- LEVEL PADS ---")
-	local pads = workspace:FindFirstChild("MysteryStoreLevelPads")
-	if pads then
-		local t = {}
-		for _, p2 in ipairs(pads:GetChildren()) do
-			t[#t + 1] = p2.Name
+	local pads = EV.padList()
+	if #pads > 0 then
+		for _, p2 in ipairs(pads) do
+			local cost, src = EV.padCost(p2.inst)
+			add(string.format("  Level%d  cost=%s  src=%s", p2.level,
+				cost and abbr(cost) or "?", tostring(src)))
 		end
-		add("  " .. table.concat(t, ", "))
 	else
 		add("  MysteryStoreLevelPads NOT FOUND")
 	end
+	add("  my diamonds = " .. abbr(EV.diamonds()))
+	add("  highest unlocked level = " .. tostring(EV.maxLevel()))
 	add("")
 	add("--- LIVE ---")
 	add("rainbow=" .. tostring(EV.rainbowOn) .. " (" .. tostring(EV.rainbowStatus) .. ")")
 	add("zone=" .. tostring(EV.zoneStatus))
 	add("pin=" .. tostring(EV.pinTarget and EV.pinTarget.Name))
 	add("farm=" .. tostring(UI.FarmX.on) .. " zone=" .. tostring(UI.FarmX.savedZone))
+	add("autoUpgrade=" .. tostring(EV.autoUpgradeOn) .. " (" .. tostring(EV.upgradeStatus) .. ")")
+	add("hardLock=" .. tostring(EV.hardLockOn) .. " (" .. tostring(EV.lockStatus) .. ")")
+	add("useSavedZone=" .. tostring(UI.FarmX.useSavedZone)
+		.. " zoneLock=" .. tostring(UI.FarmX.zoneLock)
+		.. " zoneHop=" .. tostring(UI.FarmX.zoneHop))
 	add("=== END ===")
 	return table.concat(out, "\n")
 end
@@ -8094,10 +8399,39 @@ function UI.Event.build()
 	addText(cRb, "Chests are broken with pet damage, not clicks. The character stands on each chest in turn and the pets follow - that is the only mechanism the server accepts.", C.muted)
 
 	-- 3) MYSTERY STORE ZONE LEVELS
-	local cZn = newCard(page, "MYSTERY STORE - ZONE LEVELS (1 .. 7)")
+	local cZn = newCard(page, "MYSTERY STORE - ZONE LEVELS + AUTO UPGRADE + ZONE LOCK")
 	addText(cZn, "Update 105 added 3 more shop levels. Each level is packed with safes and vaults and opens another decor pedestal. Zones are read live from the AreaID attribute (MysteryStoreZone_N).", C.muted)
 	addStepper(cZn, "Store Zone Level", 7, 1, function(v)
 		EV.zoneLevel = v
+	end)
+	-- AUTO UPGRADE: walks onto the next Level pad only when the diamonds for it
+	-- are actually in the account. Cost is read from the pad, never guessed.
+	UI.evUpSwitch = addSwitch(cZn, "Auto Upgrade Zone (spend diamonds)", false, function(v)
+		EV.autoUpgradeOn = v
+		EV.upgradeStatus = v and "waiting for scan" or "off"
+	end)
+	UI.evUpStatus = addInfoRow(cZn, "Upgrade Status")
+	-- HARD LOCK: pull the character back the instant it leaves the saved zone.
+	UI.evLockSwitch = addSwitch(cZn, "Hard Zone Lock (never leave my zone)", false, function(v)
+		EV.hardLockOn = v
+		EV.lockStatus = v and "arming" or "off"
+	end)
+	UI.evLockStatus = addInfoRow(cZn, "Lock Status")
+	local znSave, znUnsave = addButtonPair(cZn, "Save My Zone", "Unlock Zone", C.gold, C.red)
+	connect(znSave.Activated, function()
+		local ok = EV.saveMyZone()
+		EV.status = ok and ("saved zone " .. tostring(UI.FarmX.savedZone)) or EV.zoneStatus
+		EV.refresh()
+	end)
+	connect(znUnsave.Activated, function()
+		pcall(UI.FarmX.clearSavedZone)
+		EV.hardLockOn = false
+		if UI.evLockSwitch then
+			pcall(UI.evLockSwitch.set, false, true)
+		end
+		EV.lockStatus = "off"
+		EV.zoneStatus = "zone pin cleared"
+		EV.refresh()
 	end)
 	UI.evZoneRow = addInfoRow(cZn, "Zones Found")
 	UI.evZoneStatus = addInfoRow(cZn, "Zone Status")
@@ -8171,6 +8505,10 @@ function UI.Event.build()
 	task.spawn(function()
 		while State.Alive do
 			pcall(EV.refresh)
+			-- Both ticks are throttled internally, so calling them every second
+			-- is safe and keeps the switch responsive.
+			pcall(EV.upgradeTick)
+			pcall(EV.lockTick)
 			task.wait(1)
 		end
 	end)
@@ -8215,6 +8553,8 @@ function EV.refresh()
 		end
 	end
 	set(UI.evZoneCount, cnt)
+	set(UI.evUpStatus, (EV.autoUpgradeOn and "" or "off - ") .. tostring(EV.upgradeStatus))
+	set(UI.evLockStatus, (EV.hardLockOn and "" or "off - ") .. tostring(EV.lockStatus))
 	set(UI.evGiftRow, (d.gift and #d.gift > 0) and ("found: " .. d.gift[1].Name) or "not found")
 	set(UI.evGiftClaimed, EV.claimed)
 	set(UI.evPartyRow, (d.party and #d.party > 0) and "present" or "not active")
@@ -11064,7 +11404,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.11",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.12",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
