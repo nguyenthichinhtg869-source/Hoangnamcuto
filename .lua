@@ -53,6 +53,13 @@
         instead of the decorative Gumball towers / giant Street model.
 ]]
 
+-- SINGLE SOURCE OF TRUTH FOR THE VERSION.
+-- Every visible label (menu header, welcome screen, both dumps) reads this, so
+-- the script can never again show an old version after an update. Bump this one
+-- line and the whole hub follows.
+HN_VERSION = "v14.21"
+HN_BUILD   = "2026-12-06"
+
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
 HN_STAGE = "start"
@@ -3370,7 +3377,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.21",
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v14.21"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -8008,7 +8015,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.20 ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v14.21") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -8377,6 +8384,58 @@ EV.allowHop = false      -- opt-in only, never automatic
 EV.homePos = nil
 EV.lastHomeCheck = 0
 EV.homeFixCount = 0
+EV.lastOnToggle = 0
+
+-- ONE place that turns Event Mode on/off. The EVENT MODE switch and the AUTO
+-- RAINBOW switch both call this, so EV.on can never disagree with what the two
+-- switches show. The v14.21 dump had eventMode=false while myZone was still set,
+-- because AUTO RAINBOW silently flipped the EVENT MODE switch UI without ever
+-- touching EV.on.
+function EV.setEventMode(on, silent)
+	on = on and true or false
+	if EV.on == on then
+		-- Keep the UI in sync even when the state did not change.
+		if not silent then
+			if UI.evSwitch and UI.evSwitch.set then pcall(UI.evSwitch.set, on, true) end
+			if UI.evAutoSw and UI.evAutoSw.set then pcall(UI.evAutoSw.set, on, true) end
+		end
+		return
+	end
+	EV.on = on
+	EV.lastOnToggle = os.clock()
+	if on then
+		-- Capture MY zone the instant Event Mode is switched on.
+		local zone, src = EV.resolveHomeZone()
+		EV.homeZone = zone
+		EV.homePos = UI.FarmX.savedZonePos
+		EV.dryTicks = 0
+		EV.homeFixCount = 0
+		EV.status = zone
+			and string.format("event mode ON - my zone %s (%s)", zone, src)
+			or "event mode ON - walk into a store zone to pick one"
+		-- Rainbow up -> chest run (this teleports to the chests).
+		-- Rainbow down -> do NOT teleport anywhere; farm / return to MY zone.
+		EV.startRainbow()
+		if not EV.rainbowOn then
+			EV.startEventFarm()
+			if EV.homeZone then
+				pcall(EV.goHome, true)
+			end
+			EV.status = EV.homeZone
+				and ("no rainbow chest - staying in my zone " .. tostring(EV.homeZone))
+				or "no rainbow chest - walk into a store zone to pick my zone"
+		end
+	else
+		EV.stopRainbow()
+		EV.eventFarmStatus = "off"
+		EV.homeZone = nil
+		EV.status = "event mode OFF"
+	end
+	if not silent then
+		if UI.evSwitch and UI.evSwitch.set then pcall(UI.evSwitch.set, on, true) end
+		if UI.evAutoSw and UI.evAutoSw.set then pcall(UI.evAutoSw.set, on, true) end
+	end
+end
 
 -- The store level is the ONLY reliable upgrade signal PS99 sends to the
 -- client. The v14.17 COIN HUNT dump proved the coin wallet is not replicated
@@ -10468,8 +10527,8 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.20 - UPDATE 105 GUMBALL RUSH ===")
-	add(os.date("%Y-%m-%d %H:%M:%S"))
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v14.21") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
 	local function ck(label, ok, detail)
@@ -10555,6 +10614,10 @@ function EV.dump()
 		.. "  screen=" .. tostring(screenOn))
 	add("eventMode=" .. tostring(EV.on) .. "  myZone=" .. tostring(EV.homeZone)
 		.. "  hop=" .. tostring(EV.allowHop) .. "  returned=" .. tostring(EV.homeFixCount or 0))
+	add("switches: eventModeUI=" .. tostring(UI.evSwitch and UI.evSwitch.on)
+		.. "  autoRainbowUI=" .. tostring(UI.evRainbowSw and UI.evRainbowSw.on)
+		.. "  eventAutoUI=" .. tostring(UI.evAutoSw and UI.evAutoSw.on)
+		.. "  (these must match eventMode)")
 	add("padSignal=" .. tostring(EV.padHasSignal()) .. "  (false = touch-pad build)")
 	add("hardLock=" .. tostring(EV.hardLockOn) .. " (" .. tostring(EV.lockStatus) .. ")")
 	add("useSavedZone=" .. tostring(UI.FarmX.useSavedZone)
@@ -10595,37 +10658,10 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v14.21") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
-		EV.on = on and true or false
-		if on then
-			-- Capture MY zone the instant the switch is flipped, so nothing can
-			-- move the character somewhere else afterwards.
-			local zone, src = EV.resolveHomeZone()
-			EV.homeZone = zone
-			EV.homePos = UI.FarmX.savedZonePos
-			EV.dryTicks = 0
-			EV.homeFixCount = 0
-			EV.status = zone
-				and string.format("event mode ON - my zone %s (%s)", zone, src)
-				or "event mode ON - walk into a store zone to pick one"
-			-- Rainbow up -> chest run (this teleports to the chests).
-			-- Rainbow down -> do NOT teleport anywhere; farm / return to MY zone.
-			EV.startRainbow()
-			if not EV.rainbowOn then
-				EV.startEventFarm()
-				if EV.homeZone then
-					pcall(EV.goHome, true)
-				end
-				EV.status = EV.homeZone
-					and ("no rainbow chest - staying in my zone " .. tostring(EV.homeZone))
-					or "no rainbow chest - walk into a store zone to pick my zone"
-			end
-		else
-			EV.stopRainbow()
-			EV.eventFarmStatus = "off"
-			EV.homeZone = nil
-		end
+		EV.setEventMode(on)
 	end)
 	-- MY ZONE row + optional hop. Hopping is OFF by default: the player asked
 	-- for Event Mode to stay in their own zone and come back to it.
@@ -10686,14 +10722,12 @@ function UI.Event.build()
 
 	-- 2) GIANT RAINBOW
 	local cRb = newCard(page, "GIANT RAINBOW - 10 CHESTS IN ORDER")
-	addSwitch(cRb, "AUTO RAINBOW (break chests 1 -> 10)", false, function(on)
-		if on then
-			EV.startRainbow()
-		else
-			EV.stopRainbow()
-		end
-		if UI.evSwitch and UI.evSwitch.set then
-			pcall(UI.evSwitch.set, on, true)
+	UI.evRainbowSw = addSwitch(cRb, "AUTO RAINBOW (break chests 1 -> 10)", false, function(on)
+		-- AUTO RAINBOW is just Event Mode focused on the rainbow: drive it through
+		-- the same setter so EV.on and both switches always agree.
+		EV.setEventMode(on)
+		if on and not EV.rainbowOn then
+			EV.rainbowStatus = "no rainbow chest right now - will start when it opens"
 		end
 	end)
 	UI.evRbStatus = addInfoRow(cRb, "Rainbow Status")
@@ -13840,7 +13874,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.20",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v14.21"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
@@ -14032,5 +14066,13 @@ if not HN_OK then
 		end
 	end)
 else
-	print("[HN SCRIPT] loaded OK - menu should be visible (RightShift toggles)")
+	print("[HN SCRIPT] " .. tostring(HN_VERSION) .. " (build " .. tostring(HN_BUILD)
+		.. ") loaded OK - menu should be visible (RightShift toggles)")
+	pcall(function()
+		game:GetService("StarterGui"):SetCore("SendNotification", {
+			Title = "HN SCRIPT " .. tostring(HN_VERSION),
+			Text = "Loaded OK - build " .. tostring(HN_BUILD),
+			Duration = 5,
+		})
+	end)
 end
