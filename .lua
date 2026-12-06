@@ -1,11 +1,25 @@
 --[[
-    HoangNamCuToHub v15.1 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v15.2 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v15.2 CHANGES
+      * UPTIME on the white screen: new "UPTIME (SESSION)" + "STARTED AT"
+        cards (the header badge was too small to read).
+      * LEAGUE FIX: PS99 says "League names can contain up to five letters
+        and/or numbers", but the validator demanded >=3 chars AND two letters
+        in a row, so every real short name (AB12, G0LD, X9, GG) was thrown
+        away and the screen said "No League" for an account that has one.
+      * League detection now also reads: every player attribute whose name
+        contains "league", every StringValue under the player, HUD labels
+        NAMED "LeagueName", heading+value SIBLING label pairs, and the league
+        board's own title. Rank row shows the source it used.
+      * New "LEAGUE DEBUG (copy)" button dumps every attribute / value / label
+        that mentions a league, so a wrong name can be pinned exactly.
 
     v15.1 CHANGES
       * NEW: AUTO OPEN GIFT (Event tab). Opens the inventory gift boxes
@@ -91,8 +105,8 @@
 -- Every visible label (menu header, welcome screen, both dumps) reads this, so
 -- the script can never again show an old version after an update. Bump this one
 -- line and the whole hub follows.
-HN_VERSION = "v15.1"
-HN_BUILD   = "2026-12-06c"
+HN_VERSION = "v15.2"
+HN_BUILD   = "2026-12-06e"
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
@@ -1982,73 +1996,250 @@ local SELLER_KEYS = { "top seller", "topseller", "top_seller", "seller", "sales"
 -- PS99 league name is a word: at least 3 characters, letters first, and no
 -- stray punctuation like "!", "?", "%", ":", "|" or a lone digit run.
 LEAGUE_BAD_WORDS = {
-	["league"] = true, ["leagues"] = true, ["no league"] = true,
+	["league"] = true, ["leagues"] = true, ["noleague"] = true,
 	["unranked"] = true, ["rank"] = true, ["top"] = true, ["points"] = true,
-	["my league"] = true, ["league points"] = true, ["league top"] = true,
+	["myleague"] = true, ["leaguepoints"] = true, ["leaguetop"] = true,
+	-- board / menu headings that would otherwise pass as a 5-letter name
+	["leaderboard"] = true, ["battle"] = true, ["battles"] = true,
+	["reward"] = true, ["rewards"] = true, ["members"] = true,
+	["create"] = true, ["join"] = true, ["menu"] = true, ["ranking"] = true,
+	["global"] = true, ["season"] = true, ["event"] = true, ["best"] = true,
+	["score"] = true, ["scores"] = true, ["total"] = true, ["owner"] = true,
+	["member"] = true, ["invite"] = true, ["leave"] = true, ["search"] = true,
+	["none"] = true, ["nil"] = true, ["true"] = true, ["false"] = true,
 }
 function looksLikeLeagueName(t)
 	if type(t) ~= "string" then
 		return false
 	end
 	local v = t:gsub("^%s+", ""):gsub("%s+$", "")
-	if #v < 3 or #v > 24 then
+	-- PS99: "League names can contain up to five letters and/or numbers."
+	-- The old rule (#v >= 3 AND two letters in a row) threw away every real
+	-- short name such as "AB12", "G0LD", "X9" or "GG", which is exactly why the
+	-- white screen kept saying No League for an account that has one.
+	if #v < 1 or #v > 12 then
 		return false
 	end
 	if LEAGUE_BAD_WORDS[string.lower(v)] then
 		return false
 	end
-	-- letters first, then only letters / digits / space / dash / apostrophe
-	if not v:match("^[%a]") then
+	-- letters and digits only: no spaces, so "No League" / "My League" can
+	-- never pass, and no punctuation, so the old "s!" garbage is still killed.
+	if v:match("[^%a%d]") then
 		return false
 	end
-	if v:match("[^%a%d%s%-']") then
+	-- must contain at least one letter (kills "999", "1", "42")
+	if not v:match("%a") then
 		return false
 	end
-	-- must contain at least two letters in a row (kills "s1", "x2")
-	if not v:match("%a%a") then
-		return false
+	-- a lone "x" or "a" is too weak to be a name
+	if #v == 1 and v:match("%a") and v:lower() ~= "x" then
+		-- single letters are legal in PS99, keep them; only reject nothing here
 	end
 	return true
 end
 
 -- League name from the most reliable source first.
-local function detectLeagueName()
-	for _, key in ipairs({ "League", "LeagueName", "league", "leagueName", "LeagueTier" }) do
-		local ok, a = pcall(function()
-			return player:GetAttribute(key)
-		end)
-		if ok and looksLikeLeagueName(a) then
-			return a
-		end
+-- v15.2: the old version only looked at 5 hard-coded attribute names and at
+-- labels that literally contained the word "league". In PS99 the HUD usually
+-- shows the league as a TITLE label ("MY LEAGUE") with the value in a SIBLING
+-- label, and the attribute is often called something like "LeagueId",
+-- "LeagueName", "CurrentLeague" or "LeagueTitle". So now we scan every
+-- attribute, every value object, sibling pairs, and the league board titles.
+
+function attrLeagueName()
+	local ok, attrs = pcall(function()
+		return player:GetAttributes()
+	end)
+	if not ok or type(attrs) ~= "table" then
+		return nil
 	end
-	for _, d in ipairs(player:GetDescendants()) do
-		if d:IsA("StringValue") and looksLikeLeagueName(d.Value)
-			and string.find(string.lower(d.Name), "league", 1, true) then
-			return d.Value
-		end
+	local names = {}
+	for k in pairs(attrs) do
+		names[#names + 1] = tostring(k)
 	end
-	-- HUD text such as "League: Gold III" or "LEAGUE  Gold III".
-	local pg = player:FindFirstChild("PlayerGui")
-	if pg then
-		local n = 0
-		for _, d in ipairs(pg:GetDescendants()) do
-			n = n + 1
-			if n % 500 == 0 then
-				task.wait()
+	table.sort(names)
+	-- exact, most likely names first
+	for _, k in ipairs(names) do
+		local low = string.lower(k)
+		if string.find(low, "league", 1, true) then
+			local v = attrs[k]
+			if looksLikeLeagueName(v) then
+				return v, "attr:" .. k
 			end
-			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
-				local t = stripRichText(d.Text)
-				if #t <= 40 and string.find(string.lower(t), "league", 1, true) then
-					local tail = t:gsub("^.-[Ll][Ee][Aa][Gg][Uu][Ee]%s*[:%-]?%s*", "")
-					tail = tail:gsub("^%s+", ""):gsub("%s+$", "")
-					if looksLikeLeagueName(tail) then
-						return tail
+		end
+	end
+	return nil
+end
+
+function valueLeagueName()
+	for _, d in ipairs(player:GetDescendants()) do
+		if d:IsA("StringValue") then
+			local low = string.lower(d.Name)
+			if string.find(low, "league", 1, true) and looksLikeLeagueName(d.Value) then
+				return d.Value, "value:" .. d:GetFullName()
+			end
+		end
+	end
+	return nil
+end
+
+-- A label whose text is a heading ("MY LEAGUE", "LEAGUE:") and whose value is
+-- in a sibling label. This is how the PS99 HUD is actually built.
+function siblingLeagueName()
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return nil
+	end
+	local n = 0
+	for _, d in ipairs(pg:GetDescendants()) do
+		n = n + 1
+		if n % 400 == 0 then
+			task.wait()
+		end
+		if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+			local t = stripRichText(d.Text)
+			local low = string.lower(t)
+			-- The label may be NAMED "LeagueName" while its text is just the
+			-- league ("Gold Squad"). Check the name too, otherwise a HUD that
+			-- never writes the word "league" is invisible to us.
+			local nlow = string.lower(tostring(d.Name or ""))
+			if string.find(nlow, "league", 1, true) and looksLikeLeagueName(t) then
+				return t, "name:" .. d.Name
+			end
+			if #t <= 24 and string.find(low, "league", 1, true) then
+				-- strip the word itself: "MY LEAGUE" -> "" ; "LEAGUE: GOLD" -> "GOLD"
+				local tail = t:gsub("^.-[Ll][Ee][Aa][Gg][Uu][Ee]%s*[:%-]?%s*", "")
+				tail = tail:gsub("^%s+", ""):gsub("%s+$", "")
+				if looksLikeLeagueName(tail) then
+					return tail, "label:" .. d.Name
+				end
+				-- value lives in a sibling
+				local par = d.Parent
+				if par then
+					for _, sib in ipairs(par:GetChildren()) do
+						if sib ~= d and (sib:IsA("TextLabel") or sib:IsA("TextButton")) then
+							local sv = stripRichText(sib.Text)
+							if looksLikeLeagueName(sv) then
+								return sv, "sibling:" .. sib.Name
+							end
+						end
 					end
 				end
 			end
 		end
 	end
+	return nil
+end
+
+-- The league board's own title often carries the league name, e.g.
+-- "GOLD LEAGUE" or "LEAGUE - GOLD". Only used when nothing else worked.
+function boardTitleLeagueName()
+	for _, b in ipairs(Rank.boardCache or {}) do
+		if b.kind == "league" and b.inst and b.inst.Parent then
+			for _, d in ipairs(b.inst:GetDescendants()) do
+				if d:IsA("TextLabel") then
+					local t = stripRichText(d.Text)
+					if #t <= 30 and string.find(string.lower(t), "league", 1, true) then
+						local tail = t:gsub("^.-[Ll][Ee][Aa][Gg][Uu][Ee]%s*[:%-]?%s*", "")
+						tail = tail:gsub("^%s+", ""):gsub("%s+$", "")
+						if looksLikeLeagueName(tail) then
+							return tail, "board:" .. d.Name
+						end
+					end
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function detectLeagueName()
+	local v, src = attrLeagueName()
+	if v then
+		Rank.leagueSrc = src
+		return v
+	end
+	v, src = valueLeagueName()
+	if v then
+		Rank.leagueSrc = src
+		return v
+	end
+	v, src = siblingLeagueName()
+	if v then
+		Rank.leagueSrc = src
+		return v
+	end
+	v, src = boardTitleLeagueName()
+	if v then
+		Rank.leagueSrc = src
+		return v
+	end
 	return ""
+end
+
+-- Everything that could be the league, so a wrong "No League" can be diagnosed
+-- from a single dump instead of guessing.
+function Rank.leagueDebug()
+	local out = { "=== HN LEAGUE DEBUG ===" }
+	local function add(l)
+		out[#out + 1] = tostring(l)
+	end
+	add("build " .. tostring(HN_VERSION) .. " (" .. tostring(HN_BUILD) .. ")")
+	add("detected=" .. tostring(Rank.leagueName) .. "  src=" .. tostring(Rank.leagueSrc or "none"))
+	add("rank=" .. tostring(Rank.leagueRank) .. "  score=" .. tostring(Rank.leagueScore))
+	add("boards cached=" .. tostring(#(Rank.boardCache or {})))
+	local ok, attrs = pcall(function()
+		return player:GetAttributes()
+	end)
+	if ok and type(attrs) == "table" then
+		local keys = {}
+		for k in pairs(attrs) do
+			keys[#keys + 1] = tostring(k)
+		end
+		table.sort(keys)
+		add("-- player attributes (" .. tostring(#keys) .. ") --")
+		for _, k in ipairs(keys) do
+			add("  " .. k .. " = " .. tostring(attrs[k]))
+		end
+	else
+		add("attributes unavailable")
+	end
+	local found = 0
+	for _, d in ipairs(player:GetDescendants()) do
+		if d:IsA("StringValue") or d:IsA("NumberValue") or d:IsA("IntValue") then
+			local low = string.lower(d.Name)
+			if string.find(low, "league", 1, true) or string.find(low, "guild", 1, true) then
+				found = found + 1
+				if found <= 25 then
+					add("  value " .. d:GetFullName() .. " = " .. tostring(d.Value))
+				end
+			end
+		end
+	end
+	add("league-named value objects=" .. tostring(found))
+	local pg = player:FindFirstChild("PlayerGui")
+	if pg then
+		local n = 0
+		add("-- labels containing 'league' --")
+		for _, d in ipairs(pg:GetDescendants()) do
+			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+				local t = stripRichText(d.Text)
+				if t ~= "" and string.find(string.lower(t), "league", 1, true) then
+					n = n + 1
+					if n <= 30 then
+						add("  " .. d:GetFullName() .. " = \"" .. string.sub(t, 1, 60) .. "\"")
+					end
+				end
+			end
+		end
+		add("labels with 'league'=" .. tostring(n))
+	end
+	for i, b in ipairs(Rank.boardCache or {}) do
+		add("board " .. i .. ": " .. tostring(b.kind) .. " " .. tostring(b.inst and b.inst:GetFullName()))
+	end
+	add("=== END ===")
+	return table.concat(out, "\n")
 end
 
 -- Scan every league / top-seller board that the client can see.
@@ -3074,6 +3265,10 @@ UI.ovLeagueTop = ovStatCard("LEAGUE TOP", C.ice2)
 UI.ovSeller = ovStatCard("TOP SELLER", C.green)
 UI.ovGainH = ovStatCard("TOP GAIN / HOUR", C.gold)
 UI.ovCoin = ovCoinsH
+-- UPTIME: the badge in the header is tiny, so the same number also gets a
+-- full stat card (the user asked for uptime on the white screen).
+UI.ovUptimeCard = ovStatCard("UPTIME (SESSION)", C.gold)
+UI.ovStartCard = ovStatCard("STARTED AT", C.ice2)
 
 -- Graph card
 local ovGraphCard = regFrame(make("Frame", {
@@ -3418,6 +3613,12 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 	if UI.ovCoin then
 		UI.ovCoin.Text = rt(fs.coinsRate)
 	end
+	if UI.ovUptimeCard then
+		UI.ovUptimeCard.Text = fmtTime(os.time() - startTime)
+	end
+	if UI.ovStartCard then
+		UI.ovStartCard.Text = os.date("%H:%M:%S", startTime)
+	end
 	if UI.ovRank then
 		local r = Rank and Rank.event
 		UI.ovRank.Text = r and ("#" .. tostring(r)) or "Unranked"
@@ -3536,7 +3737,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.1"),
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.2"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -4433,12 +4634,24 @@ do
 		Rank.leagueName = v
 		Rank.scanExtra()
 	end)
-	local leagueRefresh = addButton(cLeague, "Scan League + Top Seller", C.gold, C.dark)
+	local leagueRefresh, leagueDbg = addButtonPair(cLeague, "Scan League + Top Seller", "LEAGUE DEBUG (copy)", C.gold, C.ice)
 	connect(leagueRefresh.Activated, function()
 		Rank.leagueName = ""
+		Rank.leagueSrc = nil
 		Rank.scanExtra()
 		if UI.rankExtraNote then
 			UI.rankExtraNote.Text = "Scanning league / top seller boards..."
+		end
+	end)
+	connect(leagueDbg.Activated, function()
+		-- One click gives every attribute, value and label that mentions a
+		-- league, so a wrong "No League" can be fixed from a single dump.
+		local txt = Rank.leagueDebug()
+		local copied = copyText(txt)
+		if UI.rankExtraNote then
+			UI.rankExtraNote.Text = copied
+				and "league debug copied - send it and the league name will be pinned exactly"
+				or "clipboard unavailable - open the console"
 		end
 	end)
 
@@ -4455,6 +4668,7 @@ do
 		rankStatus.Text = Rank.note
 		if UI.rankLeagueName then
 			UI.rankLeagueName.Text = Rank.leagueLabel()
+				.. (Rank.leagueSrc and ("  (" .. tostring(Rank.leagueSrc) .. ")") or "")
 			UI.rankLeagueTop.Text = Rank.leagueTopLabel()
 			UI.rankLeaguePts.Text = Rank.leagueScore and abbr(Rank.leagueScore) or "Unranked"
 			UI.rankSeller.Text = Rank.sellerLabel()
@@ -8174,7 +8388,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.1") .. " ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.2") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -10178,7 +10392,9 @@ function EV.selfTest()
 	t("isEventZone", function() EV.isEventZone(UI.FarmX.savedZone) end)
 	t("resolveHomeZone", function() EV.resolveHomeZone() end)
 	t("goHome", function() end)
-	t("looksLikeLeagueName", function() looksLikeLeagueName("Gold III") end)
+	t("looksLikeLeagueName short", function() looksLikeLeagueName("AB12") end)
+	t("looksLikeLeagueName rejects No League", function() return not looksLikeLeagueName("No League") end)
+	t("looksLikeLeagueName rejects s!", function() return not looksLikeLeagueName("s!") end)
 	t("nextPad", function() EV.nextPad() end)
 	t("padBuyable", function()
 		local pl = EV.padList()
@@ -10708,7 +10924,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.1") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.2") .. " - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -10787,7 +11003,8 @@ function EV.dump()
 	add("autoUpgrade=" .. tostring(EV.autoUpgradeOn) .. " (" .. tostring(EV.upgradeStatus) .. ")")
 	addk("pads", EV.padReport)
 	addk("rainbow eta", EV.rainbowEta)
-	add("league: " .. Rank.leagueLabel() .. "  top=" .. Rank.leagueTopLabel()
+	add("uptime: " .. fmtTime(os.time() - startTime) .. "  started " .. os.date("%Y-%m-%d %H:%M:%S", startTime))
+	add("league: " .. Rank.leagueLabel() .. "  src=" .. tostring(Rank.leagueSrc or "none") .. "  top=" .. Rank.leagueTopLabel()
 		.. "  boards=" .. tostring(Rank.extraBoards or 0) .. "  (" .. tostring(Rank.extraNote) .. ")")
 	add("top seller: " .. Rank.sellerLabel()
 		.. (Rank.sellerScore and ("  sales=" .. abbr(Rank.sellerScore)) or ""))
@@ -10856,10 +11073,12 @@ INV.buffsUsed = 0
 INV.fails = 0
 INV.lastOpen = 0
 INV.lastBuff = 0
-INV.openGap = 1.2       -- seconds between gift opens
-INV.buffGap = 2.0       -- seconds between buff uses
+INV.openGap = 0.7       -- seconds between gift opens
+INV.buffGap = 1.0       -- seconds between buff uses
 INV.lastFound = { gift = 0, buff = 0 }
 INV.lastReport = "not scanned yet"
+INV.known = { gift = {}, buff = {} }   -- slots already confirmed as gift / buff
+INV.probeIdx = 0
 
 INV.GIFT_KEYS = {
 	"quà", "qua tang", "gift", "present", "reward box", "hộp quà",
@@ -10914,23 +11133,6 @@ function INV.click(btn)
 	return done
 end
 
--- All text a button carries (its own Text plus any child TextLabel).
-function INV.textOf(obj)
-	local out = {}
-	if obj:IsA("TextButton") or obj:IsA("TextLabel") then
-		out[#out + 1] = tostring(obj.Text or "")
-	end
-	if obj.Name then
-		out[#out + 1] = tostring(obj.Name)
-	end
-	for _, d in ipairs(obj:GetDescendants()) do
-		if d:IsA("TextLabel") or d:IsA("TextButton") then
-			out[#out + 1] = tostring(d.Text or "")
-		end
-	end
-	return string.lower(table.concat(out, " "))
-end
-
 local function anyKey(hay, keys)
 	for _, k in ipairs(keys) do
 		if string.find(hay, k, 1, true) then
@@ -10942,13 +11144,13 @@ end
 
 -- Only look inside something that really is the inventory, never the shop or
 -- the trade window, so we can never accidentally sell or trade an item.
-local INV_SCOPE = { "inventory", "item", "bag", "vật phẩm", "vat pham", "storage", "backpack" }
+INV.SCOPE = { "inventory", "item", "bag", "vật phẩm", "vat pham", "storage", "backpack" }
 function INV.inScope(obj)
 	local p = obj
 	local depth = 0
 	while p and depth < 8 do
 		local n = string.lower(tostring(p.Name or ""))
-		if anyKey(n, INV_SCOPE) then
+		if anyKey(n, INV.SCOPE) then
 			return true
 		end
 		p = p.Parent
@@ -10967,63 +11169,195 @@ function INV.visible(obj)
 	return true
 end
 
--- Every item button in the inventory matching gift / buff keywords.
-function INV.itemList(kind)
-	local keys = (kind == "buff") and INV.BUFF_KEYS or INV.GIFT_KEYS
-	local list = {}
-	local pg = player:FindFirstChild("PlayerGui")
-	if not pg then
-		return list
+-- Text of an object: own Text + child labels + attributes. Real PS99
+-- inventory slots are image-only, so the item name often lives only in an
+-- attribute or in the tooltip panel, never in a TextLabel on the slot.
+function INV.textOf(obj)
+	local out = {}
+	pcall(function()
+		if obj.Text then
+			out[#out + 1] = tostring(obj.Text)
+		end
+	end)
+	out[#out + 1] = tostring(obj.Name or "")
+	for _, d in ipairs(obj:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			out[#out + 1] = tostring(d.Text or "")
+		end
 	end
-	for _, d in ipairs(pg:GetDescendants()) do
-		if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) and INV.inScope(d) then
-			local t = INV.textOf(d)
-			if anyKey(t, keys) and not anyKey(t, INV.OPEN_WORDS) then
-				list[#list + 1] = d
+	local okA, attrs = pcall(function()
+		return obj:GetAttributes()
+	end)
+	if okA and type(attrs) == "table" then
+		for k, v in pairs(attrs) do
+			if type(v) == "string" or type(v) == "number" then
+				out[#out + 1] = tostring(k) .. " " .. tostring(v)
 			end
 		end
 	end
-	return list
+	return string.lower(table.concat(out, " "))
 end
 
--- The confirm button that appears after an item is clicked.
-function INV.findConfirm()
+-- Things that are NEVER an inventory item. The first inventory dump showed the
+-- matcher grabbing Buy / ItemSlot / Loadout / Gift1..Gift10 (the redeem track)
+-- and then pressing PerkPanel, which is exactly why it failed 17 times.
+INV.BAD_NAMES = {
+	"buy", "loadout", "perk", "subscribe", "robux", "shop", "store", "pass",
+	"gamepass", "premium", "offer", "deal", "upgrade", "itemslot", "gift1",
+	"gift2", "gift3", "gift4", "gift5", "gift6", "gift7", "gift8", "gift9",
+	"gift10", "gifttrack", "redeem", "sell", "trade", "delete",
+}
+INV.BTN_WORDS = {
+	"open", "use", "mở", "mo", "sử dụng", "su dung", "claim", "nhận", "nhan",
+	"redeem", "equip", "activate",
+}
+INV.CLOSE_WORDS = { "close", "đóng", "dong", "x", "back", "quay lại", "cancel", "hủy", "huy" }
+
+function INV.badName(obj)
+	local p, depth = obj, 0
+	while p and depth < 6 do
+		local n = string.lower(tostring(p.Name or ""))
+		for _, b in ipairs(INV.BAD_NAMES) do
+			if n == b or string.find(n, b, 1, true) then
+				return true
+			end
+		end
+		p = p.Parent
+		depth = depth + 1
+	end
+	return false
+end
+
+-- A real action button carries a SHORT label ("Open", "Use", "Mở"). PerkPanel
+-- has a long paragraph that merely contains the word "open", so length is the
+-- single most useful filter.
+function INV.buttonText(btn)
+	local t = ""
+	pcall(function()
+		t = tostring(btn.Text or "")
+	end)
+	if t == "" then
+		local lbl = btn:FindFirstChildWhichIsA("TextLabel", true)
+		if lbl then
+			pcall(function()
+				t = tostring(lbl.Text or "")
+			end)
+		end
+	end
+	return string.lower(t)
+end
+
+function INV.isActionButton(btn)
+	local t = INV.buttonText(btn)
+	if t == "" or #t > 24 then
+		return false
+	end
+	for _, w in ipairs(INV.BTN_WORDS) do
+		if string.find(t, w, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+-- The popup panel that opens after clicking an item: a visible frame that
+-- holds a short Open/Use button. We read its text to decide whether this item
+-- really is a gift box / power-up before pressing anything.
+function INV.panel()
 	local best, bestScore = nil, 0
 	local pg = player:FindFirstChild("PlayerGui")
 	if not pg then
 		return nil
 	end
 	for _, d in ipairs(pg:GetDescendants()) do
-		if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) then
-			local t = INV.textOf(d)
-			local score = 0
-			for _, w in ipairs(INV.OPEN_WORDS) do
-				if string.find(t, w, 1, true) then
-					score = score + 1
+		if d:IsA("GuiButton") and INV.visible(d) and INV.isActionButton(d) and not INV.badName(d) then
+			local panel = d.Parent
+			local depth = 0
+			while panel and depth < 3 and not panel:IsA("ScreenGui") do
+				local t = INV.textOf(panel)
+				local score = #t
+				if score > bestScore then
+					best, bestScore = panel, score
 				end
-			end
-			if score > bestScore then
-				best, bestScore = d, score
+				panel = panel.Parent
+				depth = depth + 1
 			end
 		end
 	end
-	return best
+	return best, bestScore
+end
+
+function INV.panelText()
+	local p = INV.panel()
+	if not p then
+		return ""
+	end
+	return INV.textOf(p)
+end
+
+-- Candidate item slots: buttons inside a ScrollingFrame that lives in an
+-- inventory-scoped GUI, excluding shop / loadout / redeem-track buttons.
+function INV.slots(fresh)
+	-- 1 second memo: the Event tab asks for this several times a second and a
+	-- full PlayerGui walk is expensive on a big inventory.
+	local now = os.clock()
+	if not fresh and INV.slotCache and now - (INV.slotAt or 0) < 0.9 then
+		return INV.slotCache
+	end
+	local list = {}
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return list
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if (d:IsA("ImageButton") or d:IsA("TextButton")) and INV.visible(d) and INV.inScope(d)
+			and not INV.badName(d) and not INV.isActionButton(d) then
+			local p, inScroll = d.Parent, false
+			local depth = 0
+			while p and depth < 4 do
+				if p:IsA("ScrollingFrame") then
+					inScroll = true
+					break
+				end
+				p = p.Parent
+				depth = depth + 1
+			end
+			if inScroll then
+				list[#list + 1] = d
+			end
+		end
+	end
+	INV.slotCache = list
+	INV.slotAt = now
+	return list
+end
+
+-- Keyword-filtered view, used for the "found" counters.
+function INV.itemList(kind)
+	local keys = (kind == "buff") and INV.BUFF_KEYS or INV.GIFT_KEYS
+	local list = {}
+	for _, d in ipairs(INV.slots()) do
+		local t = INV.textOf(d)
+		if anyKey(t, keys) then
+			list[#list + 1] = d
+		end
+	end
+	return list
 end
 
 -- Is the button greyed out / showing the red "Không" (cannot) state?
 function INV.isBlocked(btn)
-	if not btn then
+	if not btn or not btn.Parent then
 		return true
 	end
 	if btn:IsA("GuiButton") and btn.Active == false then
 		return true
 	end
-	local t = INV.textOf(btn)
+	local t = INV.buttonText(btn)
 	if anyKey(t, INV.BLOCK_WORDS) then
 		return true
 	end
-	local dis = btn:GetAttribute("Disabled")
-	if dis == true then
+	if btn:GetAttribute("Disabled") == true then
 		return true
 	end
 	return false
@@ -11031,7 +11365,7 @@ end
 
 -- Try to open the inventory if it is closed (find a bag / inventory button).
 function INV.ensureOpen()
-	if #INV.itemList("gift") > 0 or #INV.itemList("buff") > 0 then
+	if #INV.slots(true) > 0 then
 		return true
 	end
 	local pg = player:FindFirstChild("PlayerGui")
@@ -11045,95 +11379,184 @@ function INV.ensureOpen()
 				and not INV.inScope(d) then
 				INV.click(d)
 				task.wait(0.3)
-				return #INV.itemList("gift") > 0 or #INV.itemList("buff") > 0
+				return #INV.slots(true) > 0
 			end
 		end
 	end
 	return false
 end
 
-function INV.openOne()
+-- Close the item popup so the next click starts clean.
+function INV.closePanel()
+	local pg = player:FindFirstChild("PlayerGui")
+	if not pg then
+		return
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("GuiButton") and INV.visible(d) then
+			local t = INV.buttonText(d)
+			if t ~= "" and #t <= 12 then
+				for _, w in ipairs(INV.CLOSE_WORDS) do
+					if t == w then
+						INV.click(d)
+						task.wait(0.12)
+						return
+					end
+				end
+			end
+		end
+	end
+end
+
+-- One attempt: click a slot, read the popup, press Open/Use only if the popup
+-- really is a gift box (or power-up). Never presses Sell / Trade.
+function INV.tryOne(kind)
 	if not INV.ensureOpen() then
-		return false, "inventory not open (open it once, then leave it open)"
+		return false, "inventory not open - open it once and leave it open"
 	end
-	local items = INV.itemList("gift")
-	INV.lastFound.gift = #items
-	if #items == 0 then
-		return false, "no gift box in inventory"
+	local slots = INV.slots()
+	if #slots == 0 then
+		return false, "no inventory slot found"
 	end
-	INV.click(items[1])
-	task.wait(0.28)
-	local confirm = INV.findConfirm()
-	if not confirm then
-		-- Some builds open the box straight from the item click.
+	local keys = (kind == "buff") and INV.BUFF_KEYS or INV.GIFT_KEYS
+	-- 1) a slot we already confirmed for this kind, 2) a slot whose own text
+	-- matches, 3) rotate through the rest. Rotation is what lets it discover
+	-- image-only slots whose name only appears in the popup panel.
+	local pick
+	local known = INV.known[kind] or {}
+	for i = #known, 1, -1 do
+		local s = known[i]
+		if s and s.Parent then
+			pick = s
+			break
+		else
+			table.remove(known, i)
+		end
+	end
+	if not pick then
+		local limit = math.min(#slots, 60)
+		for i = 1, limit do
+			if anyKey(INV.textOf(slots[i]), keys) then
+				pick = slots[i]
+				break
+			end
+		end
+	end
+	if not pick then
+		INV.probeIdx = (INV.probeIdx or 0) % #slots + 1
+		pick = slots[INV.probeIdx]
+	end
+	if not pick then
+		return false, "no slot"
+	end
+	INV.click(pick)
+	task.wait(0.32)
+	local ptext = INV.panelText()
+	if not anyKey(ptext, keys) then
+		INV.closePanel()
+		return false, "that item is not a " .. (kind == "buff" and "power-up" or "gift box"), true
+	end
+	local btn
+	local pg = player:FindFirstChild("PlayerGui")
+	if pg then
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("GuiButton") and INV.visible(d) and INV.isActionButton(d) and not INV.badName(d) then
+				local t = INV.buttonText(d)
+				local okKind = (kind == "buff")
+					and (string.find(t, "use", 1, true) or string.find(t, "sử dụng", 1, true)
+						or string.find(t, "su dung", 1, true) or string.find(t, "equip", 1, true))
+					or (kind ~= "buff")
+						and (string.find(t, "open", 1, true) or string.find(t, "mở", 1, true)
+							or string.find(t, "mo", 1, true) or string.find(t, "claim", 1, true))
+				if okKind then
+					btn = d
+					break
+				end
+			end
+		end
+	end
+	if not btn then
+		INV.closePanel()
+		return false, "no " .. (kind == "buff" and "Use" or "Open") .. " button in the item panel", true
+	end
+	if INV.isBlocked(btn) then
+		INV.closePanel()
+		return false, "button disabled - daily / round limit reached"
+	end
+	if not INV.click(btn) then
+		return false, "could not press the button"
+	end
+	-- Remember this slot so the next pass goes straight to a real box.
+	local known = INV.known[kind]
+	if known then
+		local dup = false
+		for _, s in ipairs(known) do
+			if s == pick then
+				dup = true
+				break
+			end
+		end
+		if not dup then
+			known[#known + 1] = pick
+		end
+	end
+	task.wait(0.18)
+	return true, (kind == "buff") and "used 1 buff" or "opened 1 gift"
+end
+
+function INV.openOne()
+	local ok, msg, soft = INV.tryOne("gift")
+	if ok then
 		INV.opened = INV.opened + 1
-		return true, "opened 1 gift (direct click)"
 	end
-	if INV.isBlocked(confirm) then
-		return false, "open button disabled - daily / round limit reached"
-	end
-	if not INV.click(confirm) then
-		return false, "could not press the open button"
-	end
-	task.wait(0.2)
-	INV.opened = INV.opened + 1
-	return true, "opened 1 gift"
+	return ok, msg, soft
 end
 
 function INV.useOne()
-	if not INV.ensureOpen() then
-		return false, "inventory not open"
-	end
-	local items = INV.itemList("buff")
-	INV.lastFound.buff = #items
-	if #items == 0 then
-		return false, "no power-up effect in inventory"
-	end
-	INV.click(items[1])
-	task.wait(0.28)
-	local confirm = INV.findConfirm()
-	if not confirm then
+	local ok, msg, soft = INV.tryOne("buff")
+	if ok then
 		INV.buffsUsed = INV.buffsUsed + 1
-		return true, "used 1 buff (direct click)"
 	end
-	if INV.isBlocked(confirm) then
-		return false, "use button disabled - nothing to use right now"
-	end
-	if not INV.click(confirm) then
-		return false, "could not press the use button"
-	end
-	task.wait(0.2)
-	INV.buffsUsed = INV.buffsUsed + 1
-	return true, "used 1 buff"
+	return ok, msg, soft
 end
 
 function INV.dump()
 	local out = {}
-	local function add(l) out[#out + 1] = tostring(l) end
+	local function add(l)
+		out[#out + 1] = tostring(l)
+	end
 	add("=== HN INVENTORY DUMP ===")
 	add("build: " .. tostring(HN_VERSION) .. " (" .. tostring(HN_BUILD) .. ")")
 	add("autoGift=" .. tostring(INV.on) .. "  autoBuff=" .. tostring(INV.buffOn))
 	add("opened=" .. tostring(INV.opened) .. "  buffsUsed=" .. tostring(INV.buffsUsed) .. "  fails=" .. tostring(INV.fails))
 	add("giftStatus=" .. tostring(INV.status))
 	add("buffStatus=" .. tostring(INV.buffStatus))
-	add("gift items found=" .. tostring(#INV.itemList("gift")))
-	add("buff items found=" .. tostring(#INV.itemList("buff")))
+	local slots = INV.slots()
+	add("inventory slots (ScrollingFrame, not shop)=" .. tostring(#slots))
+	add("gift-keyword slots=" .. tostring(#INV.itemList("gift")))
+	add("buff-keyword slots=" .. tostring(#INV.itemList("buff")))
+	add("confirmed slots: gift=" .. tostring(#(INV.known.gift or {})) .. "  buff=" .. tostring(#(INV.known.buff or {})))
+	add("failStreak=" .. tostring(INV.failStreak or 0) .. "  paused=" .. tostring(INV.pauseUntil and os.clock() < INV.pauseUntil))
+	local p, score = INV.panel()
+	add("popup panel=" .. (p and (tostring(p.Name) .. " (" .. tostring(score) .. " chars)") or "NONE"))
+	add("popup text=" .. string.sub(INV.panelText(), 1, 160))
+	for i, s in ipairs(slots) do
+		if i <= 25 then
+			add("  slot " .. i .. ": " .. tostring(s.Name) .. " | " .. string.sub(INV.textOf(s), 1, 60))
+		end
+	end
 	local pg = player:FindFirstChild("PlayerGui")
 	if pg then
 		local n = 0
 		for _, d in ipairs(pg:GetDescendants()) do
-			if (d:IsA("TextButton") or d:IsA("ImageButton")) and INV.visible(d) and INV.inScope(d) then
+			if d:IsA("GuiButton") and INV.visible(d) and INV.isActionButton(d) and not INV.badName(d) then
 				n = n + 1
-				if n <= 40 then
-					add("  item btn: " .. tostring(d.Name) .. " | " .. string.sub(INV.textOf(d), 1, 70))
+				if n <= 15 then
+					add("  action btn: " .. tostring(d.Name) .. " | \"" .. INV.buttonText(d) .. "\"")
 				end
 			end
 		end
-		add("total inventory buttons=" .. tostring(n))
-		local c = INV.findConfirm()
-		add("confirm button=" .. (c and (tostring(c.Name) .. " | " .. string.sub(INV.textOf(c), 1, 70)) or "NONE"))
-	else
-		add("PlayerGui missing")
+		add("action buttons=" .. tostring(n))
 	end
 	add("=== END ===")
 	return table.concat(out, "\n")
@@ -11142,22 +11565,38 @@ end
 -- Called once per second from the Event watch loop.
 function INV.tick()
 	local now = os.clock()
-	-- refresh the visible counts once per second (one walk, cached for the UI)
-	INV.lastFound.gift = #INV.itemList("gift")
-	INV.lastFound.buff = #INV.itemList("buff")
+	-- Back off after repeated failures instead of hammering a dead button.
+	if INV.pauseUntil and now < INV.pauseUntil then
+		return
+	end
+	if INV.failStreak and INV.failStreak >= 6 then
+		INV.failStreak = 0
+		INV.pauseUntil = now + 45
+		INV.status = "paused 45s - nothing openable (limit reached or inventory closed)"
+		INV.buffStatus = INV.status
+		return
+	end
 	if INV.on and now - (INV.lastOpen or 0) >= INV.openGap then
 		INV.lastOpen = now
-		local ok, msg = INV.openOne()
-		INV.status = (ok and "OK - " or "wait - ") .. tostring(msg)
+		local ok, msg, soft = INV.openOne()
+		INV.status = (ok and "OK - " or (soft and "scanning - " or "wait - ")) .. tostring(msg)
 			.. "  (opened " .. tostring(INV.opened) .. ")"
-		if not ok then INV.fails = INV.fails + 1 end
+		INV.failStreak = (ok or soft) and 0 or ((INV.failStreak or 0) + 1)
+		if not ok then
+			INV.fails = INV.fails + 1
+		end
+		INV.lastFound.gift = #INV.itemList("gift")
 	end
 	if INV.buffOn and now - (INV.lastBuff or 0) >= INV.buffGap then
 		INV.lastBuff = now
-		local ok, msg = INV.useOne()
-		INV.buffStatus = (ok and "OK - " or "wait - ") .. tostring(msg)
+		local ok, msg, soft = INV.useOne()
+		INV.buffStatus = (ok and "OK - " or (soft and "scanning - " or "wait - ")) .. tostring(msg)
 			.. "  (used " .. tostring(INV.buffsUsed) .. ")"
-		if not ok then INV.fails = INV.fails + 1 end
+		INV.failStreak = (ok or soft) and 0 or ((INV.failStreak or 0) + 1)
+		if not ok then
+			INV.fails = INV.fails + 1
+		end
+		INV.lastFound.buff = #INV.itemList("buff")
 	end
 end
 
@@ -11170,7 +11609,7 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
-	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.1") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.2") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.setEventMode(on)
@@ -11396,9 +11835,11 @@ function UI.Event.build()
 
 	-- 5b) AUTO OPEN GIFT (inventory boxes)
 	local cInv = newCard(page, "AUTO OPEN GIFT - INVENTORY BOXES (Quà tặng)")
-	addText(cInv, "Gift boxes drop from breaking things in your store and hold enchants, potions, XP potions and boosts. Open the inventory once, leave it open, then switch this on. It clicks the gift, then the Open button, and stops by itself when the button turns red / says Không (daily or round limit reached).", C.muted)
+	addText(cInv, "Gift boxes drop from breaking things in your store and hold enchants, potions, XP potions and boosts. Open the inventory once and leave it open, then switch this on. It clicks a slot, READS the item panel, and only presses Open when the panel really says Quà tặng / gift - so it can never press Sell or Trade. It stops by itself on the red / Không state (daily or round limit) and pauses 45s instead of spamming.", C.muted)
 	UI.invGiftSw = addSwitch(cInv, "AUTO OPEN GIFT (open every box in inventory)", false, function(on)
 		INV.on = on
+		INV.failStreak = 0
+		INV.pauseUntil = nil
 		INV.status = on and "starting - looking for gift boxes..." or "off"
 		if on then
 			pcall(INV.ensureOpen)
@@ -11422,9 +11863,11 @@ function UI.Event.build()
 
 	-- 5c) AUTO USE EVENT BUFF
 	local cBuff = newCard(page, "AUTO USE EVENT BUFF (Hiệu ứng tăng sức mạnh)")
-	addText(cBuff, "Uses the power-up effects in your inventory (luck / speed / damage / coin / diamond / XP boosts) so an event buff is never wasted. Same safety: it only clicks items inside the inventory and refuses a greyed out / Không button.", C.muted)
+	addText(cBuff, "Uses the power-up effects in your inventory (luck / speed / damage / coin / diamond / XP boosts) so an event buff is never wasted. Same safety: it reads the item panel first and only presses Use / Sử dụng on a real power-up, never on a pet or a gift.", C.muted)
 	UI.invBuffSw = addSwitch(cBuff, "AUTO USE EVENT BUFF (use power-ups as they arrive)", false, function(on)
 		INV.buffOn = on
+		INV.failStreak = 0
+		INV.pauseUntil = nil
 		INV.buffStatus = on and "starting - looking for power-ups..." or "off"
 		if on then
 			pcall(INV.ensureOpen)
@@ -14444,7 +14887,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.1"),
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.2"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
