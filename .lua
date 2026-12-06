@@ -1,11 +1,32 @@
 --[[
-    HoangNamCuToHub v15.3 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v15.4 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v15.4 CHANGES
+      * "Reading pets..." FIXED. The equipped-pet reader ran on the 1 Hz tick
+        and called require()/getgc on the main thread; when the game's Save /
+        PetCmds module was still loading (or the getgc scan was huge) the call
+        never returned, so the white screen stayed on "Reading pets..." forever
+        and the whole tick stalled with it.
+      * The reader now runs on its own worker thread with an 8 second timeout.
+        If it does not answer in time it drops to a FAST world-only scan
+        (no require, no getgc) and always writes a visible status line, so the
+        panel can never sit on the placeholder again.
+      * Equipped pets are now also read from the per-player folder
+        workspace.__THINGS.Pets.<YourName> (or <UserId>), which some PS99
+        builds use instead of an owner attribute.
+      * getgc fallback capped at 400k objects and cached for 120s so it cannot
+        freeze the client.
+      * Pet panel layout fixed: the status label has a fixed 30px height and
+        the pet grid fills the rest, so a long status can no longer push the
+        pet cards out of the card.
+      * Dedicated 4s pet-refresh thread, independent of tickSecond.
+      * Refresh Equipped Pets button now forces a full (non-fast) re-read.
 
     v15.3 CHANGES
       * LEAGUE STATE, not just a name. The debug dump proved the account has
@@ -123,8 +144,8 @@
 -- Every visible label (menu header, welcome screen, both dumps) reads this, so
 -- the script can never again show an old version after an update. Bump this one
 -- line and the whole hub follows.
-HN_VERSION = "v15.3"
-HN_BUILD   = "2026-12-06f"
+HN_VERSION = "v15.4"
+HN_BUILD   = "2026-12-06g"
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
@@ -1120,10 +1141,10 @@ do
 			return nil
 		end
 		local now = os.time()
-		if gcCache.data and now - gcCache.t < 60 then
+		if gcCache.data and now - gcCache.t < 120 then
 			return gcCache.data
 		end
-		if not gcCache.data and now - gcCache.t < 30 then
+		if not gcCache.data and now - gcCache.t < 45 then
 			return nil
 		end
 		gcCache.t = now
@@ -1132,7 +1153,12 @@ do
 		if not ok or type(objs) ~= "table" then
 			return nil
 		end
-		for i = 1, #objs do
+		-- Hard cap: a huge heap must never freeze the client for seconds.
+		local lim = #objs
+		if lim > 400000 then
+			lim = 400000
+		end
+		for i = 1, lim do
 			local t = objs[i]
 			if type(t) == "table" then
 				local okI, inv = pcall(rawget, t, "Inventory")
@@ -1323,12 +1349,24 @@ do
 			return nil
 		end
 		local list = {}
+		local function addPet(item)
+			local okN, n = pcall(function()
+				return item:GetAttribute("PetName") or item:GetAttribute("DisplayName")
+			end)
+			list[#list + 1] = { id = (okN and n) or item.Name }
+		end
+		-- PS99 keeps a per-player folder under __THINGS.Pets for some builds.
+		local mine = wsPets:FindFirstChild(player.Name) or wsPets:FindFirstChild(tostring(player.UserId))
+		if mine then
+			for _, item in ipairs(mine:GetDescendants()) do
+				if item:IsA("Model") then
+					addPet(item)
+				end
+			end
+		end
 		for _, item in ipairs(wsPets:GetChildren()) do
 			if (item:IsA("Model") or item:IsA("Folder")) and ownedByMe(item) then
-				local okN, n = pcall(function()
-					return item:GetAttribute("PetName") or item:GetAttribute("DisplayName")
-				end)
-				list[#list + 1] = { id = (okN and n) or item.Name }
+				addPet(item)
 			end
 		end
 		return list
@@ -1349,17 +1387,24 @@ do
 	end
 
 	-- Returns: displayString, totalEquippedCount, countsMap  (also fills PetDiag.list)
-	function getEquippedPets()
-		local data, via = getSaveData()
+	-- fast = true skips require()/getgc completely and only reads the world, so
+	-- it can never hang on a module that the game is still loading.
+	function getEquippedPets(fast)
+		local data, via
 		local invPets = nil
-		if data and type(data.Inventory) == "table" and type(data.Inventory.Pet) == "table" then
-			invPets = data.Inventory.Pet
+		if not fast then
+			data, via = getSaveData()
+			if data and type(data.Inventory) == "table" and type(data.Inventory.Pet) == "table" then
+				invPets = data.Inventory.Pet
+			end
 		end
 
 		local list, source
-		local l1 = equippedFromCmds(invPets)
-		if l1 and #l1 > 0 then
-			list, source = l1, "PetCmds.GetEquipped"
+		if not fast then
+			local l1 = equippedFromCmds(invPets)
+			if l1 and #l1 > 0 then
+				list, source = l1, "PetCmds.GetEquipped"
+			end
 		end
 		if not list and data then
 			local l2, key = equippedFromSave(data, invPets)
@@ -1382,7 +1427,9 @@ do
 		end
 
 		local saveTxt
-		if data then
+		if fast then
+			saveTxt = "Save: skipped (fast world scan)"
+		elseif data then
 			saveTxt = "Save: OK (" .. tostring(via) .. (invPets and ", pet inventory found)" or ", no Inventory.Pet)")
 		else
 			saveTxt = "Save: not readable"
@@ -1422,6 +1469,9 @@ do
 		PetDiag.total = total
 
 		if total == 0 then
+			if fast then
+				return "Fast scan: no equipped pets found in the world.", 0, {}
+			end
 			if not data and not list then
 				return "No Data: the game's pet save is not readable on this client.", 0, {}
 			end
@@ -3588,8 +3638,7 @@ local ovPetsHeader = regTitle(make("TextLabel", {
 }, ovPetsCard))
 local ovPets = regValue(make("TextLabel", {
 	ZIndex = 55,
-	Size = UDim2.new(1, 0, 0, 14),
-	AutomaticSize = Enum.AutomaticSize.Y,
+	Size = UDim2.new(1, 0, 0, 30),
 	BackgroundTransparency = 1,
 	Text = "Reading pets...",
 	TextColor3 = C.text,
@@ -3604,7 +3653,7 @@ UI.ovPets = ovPets
 
 local ovPetGrid = make("ScrollingFrame", {
 	ZIndex = 55,
-	Size = UDim2.new(1, 0, 1, -56),
+	Size = UDim2.new(1, 0, 1, -70),
 	BackgroundTransparency = 1,
 	BorderSizePixel = 0,
 	ScrollBarThickness = 3,
@@ -3925,7 +3974,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.3"),
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.4"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -4696,35 +4745,32 @@ do
 	end
 
 	UI.lastPets = ""
-	function UI.refreshPets()
-		local ok, text = pcall(getEquippedPets)
-		if not ok then
-			text = "Unable to read equipped pets: " .. tostring(text)
-		end
-		local okInv, inv = pcall(getPetInventorySummary)
-		if not okInv then
-			inv = nil
-		end
-		local full = text
-		if inv and inv ~= "" then
-			full = full .. "\n" .. inv
-		end
-		UI.lastPets = full
-		if UI.petsLabel then
-			UI.petsLabel.Text = full
-		end
-		if UI.petsDiag and not UI.petsDumpShown then
-			UI.petsDiag.Text = PetDiag.text
-		end
-		-- White / black screen: status line + grid of pet cards
+	-- Pet reading runs on its own worker thread. A slow (or stuck) require() /
+	-- getgc scan can therefore never freeze the 1 Hz tick, and the white screen
+	-- can never sit on "Reading pets..." forever: after 8s the reader drops to a
+	-- fast world-only scan and always writes a visible status line.
+	UI.petState = { busy = false, started = 0, attempts = 0, fastOnly = false, lastOk = 0 }
+
+	local function petApply(text, total, inv)
 		local status
-		if PetDiag.total > 0 then
-			status = tostring(PetDiag.total) .. " equipped"
+		if type(total) == "number" and total > 0 then
+			status = tostring(total) .. " equipped"
 		else
-			status = text .. "\n(Info tab > Copy Pet Debug Info)"
+			status = tostring(text or "no equipped pets found")
 		end
 		if inv and inv ~= "" then
 			status = status .. "\n" .. inv
+		end
+		-- Keep the header short: the pet grid lives below this label.
+		if #status > 140 then
+			status = string.sub(status, 1, 137) .. "..."
+		end
+		UI.lastPets = status
+		if UI.petsLabel then
+			UI.petsLabel.Text = status
+		end
+		if UI.petsDiag and not UI.petsDumpShown then
+			UI.petsDiag.Text = PetDiag.text
 		end
 		if UI.ovPets then
 			UI.ovPets.Text = status
@@ -4735,9 +4781,53 @@ do
 		end
 	end
 
+	function UI.refreshPets(force)
+		local st = UI.petState
+		if force then
+			st.busy = false
+			st.fastOnly = false
+		end
+		-- Debounce: the world pet folder fires ChildAdded/ChildRemoved a lot.
+		if not force and st.lastOk > 0 and (os.clock() - st.lastOk) < 2 then
+			return
+		end
+		st.attempts = st.attempts + 1
+		if st.busy then
+			local waited = os.clock() - st.started
+			if waited < 8 then
+				if UI.ovPets then
+					UI.ovPets.Text = "Reading pets... (" .. string.format("%.0f", waited) .. "s)"
+				end
+				return
+			end
+			-- Heavy reader is stuck (usually require() on a module still loading).
+			st.busy = false
+			st.fastOnly = true
+		end
+		st.busy = true
+		st.started = os.clock()
+		local fast = st.fastOnly
+		task.spawn(function()
+			local ok, text, total = pcall(getEquippedPets, fast)
+			if not ok then
+				text, total = "Pet reader error: " .. tostring(text), 0
+			end
+			local inv = nil
+			if not fast then
+				local okInv, got = pcall(getPetInventorySummary)
+				if okInv then
+					inv = got
+				end
+			end
+			st.busy = false
+			st.lastOk = os.clock()
+			pcall(petApply, text, total, inv)
+		end)
+	end
+
 	connect(petsBtn.Activated, function()
 		UI.petsDumpShown = false
-		UI.refreshPets()
+		UI.refreshPets(true)
 	end)
 	connect(dumpBtn.Activated, function()
 		local okD, txt = pcall(PetDiag.dump)
@@ -8576,7 +8666,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.3") .. " ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.4") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -11112,7 +11202,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.3") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.4") .. " - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -11797,7 +11887,7 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
-	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.3") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.4") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.setEventMode(on)
@@ -14535,9 +14625,9 @@ local function tickSecond()
 		or "Status: OFF"
 
 	petTimer = petTimer + 1
-	if petTimer >= 6 or UI.lastPets == "" then
+	if UI.refreshPets and (petTimer >= 6 or UI.lastPets == "") then
 		petTimer = 0
-		UI.refreshPets()
+		pcall(UI.refreshPets)
 	end
 
 	-- Farm: live zone + real analytics read from the game every second.
@@ -14846,6 +14936,19 @@ task.spawn(function()
 	end
 end)
 
+-- Dedicated equipped-pet refresh thread. It is deliberately independent of
+-- tickSecond: even if a scan inside tickSecond throws, the pet panel keeps
+-- updating and can never stay stuck on "Reading pets...".
+task.spawn(function()
+	task.wait(3)
+	while State.Alive do
+		if UI.refreshPets then
+			pcall(UI.refreshPets)
+		end
+		task.wait(4)
+	end
+end)
+
 -- Event-driven rank refresh: only react to new leaderboard-style GUIs.
 task.spawn(function()
 	local pg = player:WaitForChild("PlayerGui", 15)
@@ -14868,7 +14971,9 @@ end)
 -- Initial background scans
 task.spawn(function()
 	task.wait(2)
-	UI.refreshPets()
+	if UI.refreshPets then
+		pcall(UI.refreshPets)
+	end
 	scanRanks()
 end)
 
@@ -15085,7 +15190,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.3"),
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.4"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
