@@ -1,11 +1,32 @@
 --[[
-    HoangNamCuToHub v15.4 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v15.5 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v15.5 CHANGES
+      * LIVE WEB LEADERBOARDS. BIG Games publishes the real Update 105
+        standings on a public, key-free JSON API (the same one the biggames.io
+        blog widgets use): /v1/leagues, /v1/leagues/seasons,
+        /v1/leagues/seasons/{id}, /v1/leagues/{name}, /v1/leaderboards,
+        /v1/leaderboards/{id} and /v1/leaderboards/{id}/players/{userId}.
+        The script now polls it every 30s and shows the TRUE numbers:
+        your league place + points, the top 5 leagues, your Top Tier Sellers
+        rank + value, the top 5 sellers, your rainbow-board rank, the prize
+        tier you are currently inside, how many points/places you need for the
+        next tier, and the season countdown.
+      * The Update 105 prize tables (Squishy Trading League 1st .. 2001-5000,
+        Top Tier Sellers 1-3 .. 1004-10000) are built in, so the screen always
+        says which pet your current place would pay out.
+      * White screen: MY LEAGUE / LEAGUE TOP / TOP SELLER now prefer the web
+        row and fall back to the 3D billboard scan. New SEASON ENDS IN card.
+      * Rank tab: new "LIVE WEB LEADERBOARDS (BIGGAMES API)" card with
+        Refresh Web Now + COPY WEB DUMP, and a league-name override box.
+      * Every response is cached; if a request fails the last good value is
+        kept and the status line says "no HTTP access" instead of blanking.
 
     v15.4 CHANGES
       * "Reading pets..." FIXED. The equipped-pet reader ran on the 1 Hz tick
@@ -144,8 +165,8 @@
 -- Every visible label (menu header, welcome screen, both dumps) reads this, so
 -- the script can never again show an old version after an update. Bump this one
 -- line and the whole hub follows.
-HN_VERSION = "v15.4"
-HN_BUILD   = "2026-12-06g"
+HN_VERSION = "v15.5"
+HN_BUILD   = "2026-12-06h"
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
@@ -3027,6 +3048,515 @@ connect(TeleportService.TeleportInitFailed, function(_, result, msg)
 	setServerStatus("Teleport failed: " .. tostring(msg or result))
 end)
 
+-- ================================================================
+-- WEB LEADERBOARDS - LIVE DATA FROM ps99.biggamesapi.io
+-- ================================================================
+-- BIG Games publishes the real Update 105 standings through a public, key-free
+-- JSON API (the same one the biggames.io blog widgets use):
+--
+--   GET /v1/leagues                      -> top 100 leagues (Name, Rank, Points)
+--   GET /v1/leagues/seasons              -> active season + placement rewards
+--   GET /v1/leagues/seasons/{id}         -> meta, stats, topLeagues, topPlayers
+--   GET /v1/leagues/{name}               -> one league: Place, Points, Members
+--   GET /v1/leaderboards                 -> every board (id, state, ends at)
+--   GET /v1/leaderboards/{id}?pageSize=N -> top N rows
+--   GET /v1/leaderboards/{id}/players/{userId} -> MY row (Rank + Value)
+--
+-- This module polls it on a timer, caches every response, and exposes the
+-- numbers to the Rank tab and to the white screen. Nothing is invented: if the
+-- request fails the last good value is kept and the status line says so.
+WEB = WEB or {}
+WEB.api = "https://ps99.biggamesapi.io"
+WEB.enabled = true
+WEB.status = "starting..."
+WEB.err = nil
+WEB.last = 0
+WEB.gap = 30          -- seconds between full polls
+WEB.hits = 0
+WEB.fails = 0
+WEB.cache = {}
+
+WEB.seasonId = nil
+WEB.season = nil      -- meta: title, startTime, finishTime, state, rewards
+WEB.stats = nil       -- totalLeagues, totalPoints, totalContributors
+WEB.topLeagues = nil  -- top 100 leagues of the season
+WEB.topPlayers = nil  -- top 200 contributors
+WEB.leagues = nil     -- /v1/leagues list
+WEB.boards = nil      -- /v1/leaderboards list
+
+WEB.myLeagueName = "" -- manual override (Rank tab textbox)
+WEB.myLeague = nil    -- /v1/leagues/{name} payload
+WEB.myLeagueSrc = ""
+
+WEB.sellerId = nil
+WEB.sellerState = nil
+WEB.sellerEnds = nil
+WEB.sellerEntry = nil
+WEB.sellerTop = nil
+
+WEB.leagueBoardId = nil
+WEB.leagueBoardEntry = nil
+WEB.leagueBoardTop = nil
+
+-- Prize tiers exactly as published in the Update 105 post (Gumball Rush).
+WEB.PRIZES = {
+	league = {
+		{ best = 1,    worst = 1,     label = "1st",       pet = "Gargantuan Crystal Dumpling Monkey" },
+		{ best = 2,    worst = 3,     label = "2-3",       pet = "Rainbow Shiny Titanic Swirl Frog" },
+		{ best = 4,    worst = 10,    label = "4-10",      pet = "Rainbow Titanic Swirl Frog" },
+		{ best = 11,   worst = 25,    label = "11-25",     pet = "Golden Titanic Swirl Frog" },
+		{ best = 26,   worst = 100,   label = "26-100",    pet = "Titanic Swirl Frog" },
+		{ best = 101,  worst = 500,   label = "101-500",   pet = "Rainbow Huge Puffy Piggy" },
+		{ best = 501,  worst = 2000,  label = "501-2000",  pet = "Golden Huge Puffy Piggy" },
+		{ best = 2001, worst = 5000,  label = "2001-5000", pet = "Huge Puffy Piggy" },
+	},
+	seller = {
+		{ best = 1,    worst = 3,     label = "1-3",       pet = "Gargantuan Crystal Dumpling Monkey" },
+		{ best = 4,    worst = 6,     label = "4-6",       pet = "Rainbow Shiny Titanic Swirl Frog" },
+		{ best = 7,    worst = 13,    label = "7-13",      pet = "Golden Shiny Titanic Swirl Frog" },
+		{ best = 14,   worst = 103,   label = "14-103",    pet = "Rainbow Titanic Swirl Frog" },
+		{ best = 104,  worst = 253,   label = "104-253",   pet = "Shiny Titanic Swirl Frog" },
+		{ best = 254,  worst = 503,   label = "254-503",   pet = "Golden Titanic Swirl Frog" },
+		{ best = 504,  worst = 1003,  label = "504-1003",  pet = "Titanic Swirl Frog" },
+		{ best = 1004, worst = 10000, label = "1004-10000", pet = "Huge Puffy Piggy" },
+	},
+}
+
+-- How the two contests are scored, straight from the Update 105 notes.
+WEB.RULES = {
+	league = "Break rainbow chests + end zone breakables to score for your squad (4 players, 6 days).",
+	seller = "Every sale to a collector climbs the board. VIP / MVP collectors score WAY more.",
+}
+
+-- HTTP through whatever the executor exposes. request() bypasses CORS, which
+-- is why this works from inside Roblox.
+function WEB.http(url)
+	local req = (syn and syn.request) or (http and http.request) or http_request
+		or request or (fluxus and fluxus.request) or (krnl and krnl.request)
+		or (getgenv and getgenv().request)
+	if type(req) == "function" then
+		local ok, res = pcall(req, {
+			Url = url,
+			Method = "GET",
+			Headers = { ["Accept"] = "application/json" },
+		})
+		if ok and type(res) == "table" then
+			local body = res.Body or res.body
+			if type(body) == "string" and #body > 2 then
+				return body
+			end
+		end
+	end
+	if type(game.HttpGet) == "function" then
+		local ok, body = pcall(function()
+			return game:HttpGet(url, true)
+		end)
+		if ok and type(body) == "string" and #body > 2 then
+			return body
+		end
+	end
+	return nil
+end
+
+function WEB.decode(body)
+	if type(body) ~= "string" or body == "" then
+		return nil
+	end
+	local ok, obj = pcall(function()
+		return HttpService:JSONDecode(body)
+	end)
+	if ok and type(obj) == "table" then
+		return obj
+	end
+	return nil
+end
+
+-- Cached GET. On failure the previous payload is returned so the UI keeps
+-- showing the last good numbers instead of blanking out.
+function WEB.get(path, ttl)
+	ttl = ttl or 25
+	local now = os.time()
+	local c = WEB.cache[path]
+	if c and (now - c.t) < ttl then
+		return c.data
+	end
+	local body = WEB.http(WEB.api .. path)
+	if not body then
+		WEB.fails = WEB.fails + 1
+		return c and c.data or nil
+	end
+	local obj = WEB.decode(body)
+	if not obj then
+		WEB.fails = WEB.fails + 1
+		return c and c.data or nil
+	end
+	WEB.cache[path] = { t = now, data = obj }
+	WEB.hits = WEB.hits + 1
+	return obj
+end
+
+function WEB.prizeFor(kind, rank)
+	if type(rank) ~= "number" or rank <= 0 then
+		return nil
+	end
+	for _, t in ipairs(WEB.PRIZES[kind] or {}) do
+		if rank >= t.best and rank <= t.worst then
+			return t
+		end
+	end
+	return nil
+end
+
+-- The next better tier: how many places / points are needed to move up.
+-- The tiers are listed best-first, so the NEAREST better tier is the one with
+-- the LARGEST worst-rank that is still below our rank (not the first match).
+function WEB.nextTier(kind, rank)
+	if type(rank) ~= "number" or rank <= 0 then
+		return nil
+	end
+	local best = nil
+	for _, t in ipairs(WEB.PRIZES[kind] or {}) do
+		if t.worst < rank and (not best or t.worst > best.worst) then
+			best = t
+		end
+	end
+	return best
+end
+
+function WEB.endsText(ts)
+	if type(ts) ~= "number" then
+		return "--"
+	end
+	local left = ts - os.time()
+	if left <= 0 then
+		return "ended"
+	end
+	return fmtTime(left)
+end
+
+-- Compact countdown for the small white screen card: "5d 10h" / "3h 12m".
+function WEB.endsShort(ts)
+	if type(ts) ~= "number" then
+		return "--"
+	end
+	local left = ts - os.time()
+	if left <= 0 then
+		return "ended"
+	end
+	local d = math.floor(left / 86400)
+	local h = math.floor((left % 86400) / 3600)
+	local m = math.floor((left % 3600) / 60)
+	if d > 0 then
+		return tostring(d) .. "d " .. tostring(h) .. "h"
+	end
+	if h > 0 then
+		return tostring(h) .. "h " .. tostring(m) .. "m"
+	end
+	return tostring(m) .. "m"
+end
+
+-- Find the league that contains our userId among the top contributors, so the
+-- web panel can name the league even when the in-game HUD does not expose it.
+function WEB.leagueFromTopPlayers()
+	local uid = player and player.UserId
+	if not uid or not WEB.topPlayers then
+		return nil
+	end
+	for _, p in ipairs(WEB.topPlayers) do
+		if tonumber(p.userId) == uid and p.league and type(p.league.name) == "string" then
+			return p.league.name
+		end
+	end
+	return nil
+end
+
+function WEB.myLeagueNameResolved()
+	local manual = WEB.myLeagueName
+	if type(manual) == "string" and manual ~= "" then
+		return manual, "manual"
+	end
+	local g = Rank and Rank.leagueName
+	if type(g) == "string" and g ~= "" then
+		-- Only trust a name that passes the same validator the HUD scan uses,
+		-- otherwise a stray label ("League", "Top") would be sent to the API.
+		local okName = true
+		if type(looksLikeLeagueName) == "function" then
+			okName = looksLikeLeagueName(g)
+		end
+		if okName then
+			return g, "in-game"
+		end
+	end
+	local w = WEB.leagueFromTopPlayers()
+	if w then
+		return w, "web top players"
+	end
+	return "", "none"
+end
+
+function WEB.pickBoard(want)
+	if not WEB.boards then
+		return nil
+	end
+	local live, any
+	for _, b in ipairs(WEB.boards) do
+		if type(b.id) == "string" and string.find(string.lower(b.id), want, 1, true) then
+			if b.state == "live" then
+				live = live or b
+			end
+			any = any or b
+		end
+	end
+	return live or any
+end
+
+function WEB.refresh(force)
+	if not WEB.enabled then
+		WEB.status = "disabled"
+		return
+	end
+	local now = os.time()
+	if not force and (now - WEB.last) < 3 then
+		return
+	end
+	WEB.last = now
+	WEB.err = nil
+
+	-- 1) Season + its standings (this is the Squishy Trading League board).
+	local seasons = WEB.get("/v1/leagues/seasons", 60)
+	if seasons and seasons.data then
+		if type(seasons.data.active) == "string" and seasons.data.active ~= "" then
+			WEB.seasonId = seasons.data.active
+		end
+	end
+	if WEB.seasonId then
+		local sd = WEB.get("/v1/leagues/seasons/" .. WEB.seasonId, 25)
+		if sd and sd.data then
+			WEB.season = sd.data.meta
+			WEB.stats = sd.data.stats
+			WEB.topLeagues = sd.data.topLeagues
+			WEB.topPlayers = sd.data.topPlayers
+		end
+	end
+
+	-- 2) Flat league list (cheap fallback for the top-5 list).
+	local lg = WEB.get("/v1/leagues", 45)
+	if lg and lg.data then
+		WEB.leagues = lg.data.leagues
+		if not WEB.seasonId and type(lg.data.season) == "string" then
+			WEB.seasonId = lg.data.season
+		end
+	end
+
+	-- 3) My league (name -> place / points / members / reward).
+	local name, src = WEB.myLeagueNameResolved()
+	WEB.myLeagueSrc = src
+	if name ~= "" then
+		local one = WEB.get("/v1/leagues/" .. tostring(name), 25)
+		if one and one.data and one.data.Name then
+			WEB.myLeague = one.data
+		elseif one and one.data and one.data.Place then
+			WEB.myLeague = one.data
+		end
+	end
+
+	-- 4) The two scoreboards we care about.
+	local lbs = WEB.get("/v1/leaderboards", 60)
+	if lbs and lbs.data and lbs.data.leaderboards then
+		WEB.boards = lbs.data.leaderboards
+
+		local sb = WEB.pickBoard("sales")
+		if sb then
+			WEB.sellerId = sb.id
+			WEB.sellerState = sb.state
+			WEB.sellerEnds = sb.scoringEndsAt
+			local top = WEB.get("/v1/leaderboards/" .. sb.id .. "?pageSize=10", 20)
+			if top and top.data then
+				WEB.sellerTop = top.data.entries
+			end
+			local uid = player and player.UserId
+			if uid then
+				local me = WEB.get("/v1/leaderboards/" .. sb.id .. "/players/" .. tostring(uid), 20)
+				if me and me.data and me.data.entry then
+					WEB.sellerEntry = me.data.entry
+				end
+			end
+		end
+
+		local rb = WEB.pickBoard("rainbow")
+		if rb then
+			WEB.leagueBoardId = rb.id
+			WEB.leagueBoardEnds = rb.scoringEndsAt
+			local top = WEB.get("/v1/leaderboards/" .. rb.id .. "?pageSize=10", 20)
+			if top and top.data then
+				WEB.leagueBoardTop = top.data.entries
+			end
+			local uid = player and player.UserId
+			if uid then
+				local me = WEB.get("/v1/leaderboards/" .. rb.id .. "/players/" .. tostring(uid), 20)
+				if me and me.data and me.data.entry then
+					WEB.leagueBoardEntry = me.data.entry
+				end
+			end
+		end
+	end
+
+	if WEB.hits > 0 then
+		WEB.status = "live (" .. tostring(WEB.hits) .. " ok / " .. tostring(WEB.fails) .. " fail)"
+	else
+		WEB.status = "no HTTP access (executor blocked requests)"
+	end
+end
+
+-- Short strings used by the white screen cards.
+function WEB.leagueCardText()
+	local lg = WEB.myLeague
+	if lg and lg.Place then
+		local nm = tostring(lg.Name or "?")
+		return nm .. "  #" .. tostring(lg.Place)
+	end
+	local name = WEB.myLeagueNameResolved()
+	if name ~= "" then
+		return tostring(name) .. "  (no web row)"
+	end
+	return "No League"
+end
+
+function WEB.leagueSubText()
+	local lg = WEB.myLeague
+	if lg and lg.Place then
+		local pts = tonumber(lg.Points) or 0
+		local mem = tonumber(lg.Members and #lg.Members or 0) or 0
+		local cap = tonumber(lg.MemberCapacity) or 4
+		return abbr(pts) .. " pts  " .. tostring(mem) .. "/" .. tostring(cap)
+	end
+	local t = WEB.topLeagues and WEB.topLeagues[1]
+	if t then
+		return "#1 " .. tostring(t.name) .. " " .. abbr(tonumber(t.points) or 0)
+	end
+	return "--"
+end
+
+function WEB.sellerCardText()
+	local e = WEB.sellerEntry
+	if e and tonumber(e.Rank) then
+		local txt = "#" .. tostring(e.Rank) .. "  " .. abbr(tonumber(e.Value) or 0)
+		if WEB.sellerState and WEB.sellerState ~= "live" then
+			txt = txt .. " (" .. tostring(WEB.sellerState) .. ")"
+		end
+		return txt
+	end
+	if WEB.sellerState then
+		return "Unranked (" .. tostring(WEB.sellerState) .. ")"
+	end
+	return "Unranked"
+end
+
+function WEB.sellerSubText()
+	local e = WEB.sellerEntry
+	if not e then
+		return WEB.sellerId and ("board " .. tostring(WEB.sellerId)) or "--"
+	end
+	local t = WEB.prizeFor("seller", tonumber(e.Rank))
+	if t then
+		return "prize " .. t.label .. ": " .. t.pet
+	end
+	return "outside prize tiers"
+end
+
+function WEB.seasonCardText()
+	local s = WEB.season
+	if s then
+		return WEB.endsShort(s.finishTime)
+	end
+	return "--"
+end
+
+-- The live rainbow board is what actually feeds league points, so it gets its
+-- own line: "me #1198 1.96M".
+function WEB.rainbowCardText()
+	local e = WEB.leagueBoardEntry
+	if e and tonumber(e.Rank) then
+		return "#" .. tostring(e.Rank) .. "  " .. abbr(tonumber(e.Value) or 0)
+	end
+	return "--"
+end
+
+-- Full text dump for the Rank tab + clipboard.
+function WEB.dump()
+	local out = {}
+	local function add(s)
+		out[#out + 1] = s
+	end
+	add("=== HN WEB LEADERBOARDS DUMP " .. tostring(HN_VERSION or "?") .. " ===")
+	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
+	add("api=" .. WEB.api .. "  status=" .. tostring(WEB.status))
+	add("hits=" .. tostring(WEB.hits) .. "  fails=" .. tostring(WEB.fails))
+	add("season=" .. tostring(WEB.seasonId) .. "  state=" .. tostring(WEB.season and WEB.season.state))
+	if WEB.season then
+		add("season title=" .. tostring(WEB.season.title))
+		add("starts=" .. tostring(WEB.season.startTime and os.date("%Y-%m-%d %H:%M", WEB.season.startTime)))
+		add("ends=" .. tostring(WEB.season.finishTime and os.date("%Y-%m-%d %H:%M", WEB.season.finishTime)))
+		add("left=" .. WEB.endsText(WEB.season.finishTime))
+	end
+	if WEB.stats then
+		add("stats: leagues=" .. tostring(WEB.stats.totalLeagues)
+			.. " points=" .. tostring(WEB.stats.totalPoints)
+			.. " contributors=" .. tostring(WEB.stats.totalContributors))
+	end
+	local nm, src = WEB.myLeagueNameResolved()
+	add("-- my league --")
+	add("name=" .. tostring(nm) .. "  src=" .. tostring(src))
+	if WEB.myLeague then
+		local lg = WEB.myLeague
+		add("place=" .. tostring(lg.Place) .. "  points=" .. tostring(lg.Points)
+			.. "  members=" .. tostring(lg.Members and #lg.Members or 0) .. "/" .. tostring(lg.MemberCapacity))
+		if lg.Reward then
+			add("reward=" .. tostring(lg.Reward.placement) .. " " .. tostring(lg.Reward.items and lg.Reward.items[1] and lg.Reward.items[1].id))
+		end
+	end
+	if WEB.topLeagues then
+		add("-- top leagues (season) --")
+		for i = 1, math.min(10, #WEB.topLeagues) do
+			local t = WEB.topLeagues[i]
+			add(string.format("#%d %s  %s pts  %d/%d", tonumber(t.rank) or i, tostring(t.name),
+				tostring(t.points), tonumber(t.members) or 0, tonumber(t.memberCapacity) or 0))
+		end
+	end
+	add("-- seller board --")
+	add("id=" .. tostring(WEB.sellerId) .. "  state=" .. tostring(WEB.sellerState)
+		.. "  ends=" .. WEB.endsText(WEB.sellerEnds))
+	if WEB.sellerEntry then
+		add("me: #" .. tostring(WEB.sellerEntry.Rank) .. "  " .. tostring(WEB.sellerEntry.Value))
+	else
+		add("me: no row")
+	end
+	if WEB.sellerTop then
+		for i = 1, math.min(10, #WEB.sellerTop) do
+			local e = WEB.sellerTop[i]
+			add(string.format("#%d %s  %s", tonumber(e.Rank) or i, tostring(e.DisplayName or e.Name), tostring(e.Value)))
+		end
+	end
+	add("-- rainbow board (league points source) --")
+	add("id=" .. tostring(WEB.leagueBoardId) .. "  ends=" .. WEB.endsText(WEB.leagueBoardEnds))
+	if WEB.leagueBoardEntry then
+		add("me: #" .. tostring(WEB.leagueBoardEntry.Rank) .. "  " .. tostring(WEB.leagueBoardEntry.Value))
+	end
+	add("=== END ===")
+	return table.concat(out, "\n")
+end
+
+-- 1 Hz-safe driver: only actually polls every WEB.gap seconds.
+function WEB.tick()
+	if not WEB.enabled then
+		return
+	end
+	local now = os.time()
+	if now - WEB.last >= WEB.gap then
+		pcall(WEB.refresh)
+	end
+end
+
 ------------------------------------------------------------------
 -- 7. GUI Construction (CHILLING: Deep Violet & Mint, Mobile-Responsive)
 ------------------------------------------------------------------
@@ -3483,6 +4013,7 @@ UI.ovLeague = ovStatCard("MY LEAGUE", C.ice)
 UI.ovLeagueTop = ovStatCard("LEAGUE TOP", C.ice2)
 UI.ovSeller = ovStatCard("TOP SELLER", C.green)
 UI.ovGainH = ovStatCard("TOP GAIN / HOUR", C.gold)
+UI.ovSeason = ovStatCard("SEASON ENDS IN", C.red)
 UI.ovCoin = ovCoinsH
 -- UPTIME: the badge in the header is tiny, so the same number also gets a
 -- full stat card (the user asked for uptime on the white screen).
@@ -3842,14 +4373,32 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 		UI.ovRank.Text = r and ("#" .. tostring(r)) or "Unranked"
 	end
 	-- LEAGUE / TOP SELLER / TOP GAIN (Update 105)
+	-- The 3D billboards are only a fallback: the BIG Games API gives the real
+	-- place + points, so prefer it whenever a web row exists.
 	if UI.ovLeague then
-		UI.ovLeague.Text = Rank.leagueLabel()
+		local web = WEB.leagueCardText()
+		if web ~= "No League" then
+			UI.ovLeague.Text = web
+			UI.ovLeague.TextColor3 = C.ice
+		else
+			UI.ovLeague.Text = Rank.leagueLabel()
+		end
 	end
 	if UI.ovLeagueTop then
-		UI.ovLeagueTop.Text = Rank.leagueTopLabel()
+		local sub = WEB.leagueSubText()
+		UI.ovLeagueTop.Text = (sub ~= "--") and sub or Rank.leagueTopLabel()
 	end
 	if UI.ovSeller then
-		UI.ovSeller.Text = Rank.sellerLabel()
+		local web = WEB.sellerCardText()
+		if web ~= "Unranked" then
+			UI.ovSeller.Text = web
+			UI.ovSeller.TextColor3 = C.green
+		else
+			UI.ovSeller.Text = Rank.sellerLabel()
+		end
+	end
+	if UI.ovSeason then
+		UI.ovSeason.Text = WEB.seasonCardText()
 	end
 	if UI.ovGainH then
 		-- "TOP GAIN / HOUR" used to fall back to the COIN rate, so an account
@@ -3974,7 +4523,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.4"),
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.5"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -4933,6 +5482,49 @@ do
 		end
 	end)
 
+	-- LIVE WEB LEADERBOARDS (ps99.biggamesapi.io) ---------------------
+	-- The same public JSON API that powers the biggames.io blog widgets.
+	-- Polls every 30s, so the league place / points and the seller rank on
+	-- this screen are the REAL standings, not a guess from a 3D billboard.
+	local cWeb = newCard(pRank, "LIVE WEB LEADERBOARDS (BIGGAMES API)")
+	addText(cWeb, "Real Update 105 standings pulled from ps99.biggamesapi.io every 30s: Squishy Trading League place + points, Top Tier Sellers rank, prize tier and season countdown.", C.muted)
+	UI.webStatus = addInfoRow(cWeb, "Web Status")
+	UI.webSeason = addInfoRow(cWeb, "Season")
+	UI.webSeasonEnds = addInfoRow(cWeb, "Season Ends In")
+	UI.webLeague = addInfoRow(cWeb, "My League (web)")
+	UI.webLeaguePts = addInfoRow(cWeb, "League Place / Pts")
+	UI.webLeaguePrize = addInfoRow(cWeb, "League Prize")
+	UI.webLeagueNext = addInfoRow(cWeb, "Next League Tier")
+	UI.webSeller = addInfoRow(cWeb, "My Seller Rank")
+	UI.webSellerPrize = addInfoRow(cWeb, "Seller Prize")
+	UI.webSellerNext = addInfoRow(cWeb, "Next Seller Tier")
+	UI.webRainbow = addInfoRow(cWeb, "Rainbow Board (my rank)")
+	UI.webTopLeagues = addText(cWeb, "Top leagues: loading...", C.muted)
+	UI.webTopSellers = addText(cWeb, "Top sellers: loading...", C.muted)
+	UI.webRules = addText(cWeb, "League: " .. WEB.RULES.league .. "\nSeller: " .. WEB.RULES.seller, C.muted)
+	addTextBox(cWeb, "My League Name (override)", "auto-detect", function(text)
+		WEB.myLeagueName = (text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		WEB.cache = {}
+		WEB.refresh(true)
+		refreshRankUI()
+	end)
+	local webNow, webDump = addButtonPair(cWeb, "Refresh Web Now", "COPY WEB DUMP", C.green, C.ice)
+	connect(webNow.Activated, function()
+		WEB.cache = {}
+		WEB.refresh(true)
+		refreshRankUI()
+	end)
+	connect(webDump.Activated, function()
+		local txt = WEB.dump()
+		local copied = copyText(txt)
+		if UI.webStatus then
+			UI.webStatus.Text = copied and "web dump copied" or "clipboard unavailable - see console"
+		end
+		if not copied and type(print) == "function" then
+			print(txt)
+		end
+	end)
+
 	local cPts = newCard(pRank, "Points / Hour Tracker")
 	UI.ptsStat = addInfoRow(cPts, "Tracked Stat")
 	UI.ptsRate = addInfoRow(cPts, "Points / Hour")
@@ -4958,6 +5550,87 @@ do
 			end
 			if UI.rankSellerRows then
 				UI.rankSellerRows.Text = "Top Seller board: " .. Rank.rowsText(Rank.sellerRows)
+			end
+		end
+		-- LIVE WEB PANEL (ps99.biggamesapi.io)
+		if UI.webStatus then
+			UI.webStatus.Text = WEB.status
+			UI.webSeason.Text = WEB.season and tostring(WEB.season.title) or "unknown"
+			UI.webSeasonEnds.Text = WEB.seasonCardText()
+			local nm, src = WEB.myLeagueNameResolved()
+			UI.webLeague.Text = (nm ~= "" and (tostring(nm) .. "  (" .. tostring(src) .. ")") or "not joined / not found")
+			local lg = WEB.myLeague
+			if lg and lg.Place then
+				UI.webLeaguePts.Text = "#" .. tostring(lg.Place) .. "  " .. abbr(tonumber(lg.Points) or 0) .. " pts"
+				local pr = WEB.prizeFor("league", tonumber(lg.Place))
+				UI.webLeaguePrize.Text = pr and (pr.label .. " -> " .. pr.pet) or "outside prize tiers"
+				local nx = WEB.nextTier("league", tonumber(lg.Place))
+				if nx then
+					local t = WEB.topLeagues and WEB.topLeagues[nx.worst]
+					local need = t and (tonumber(t.points) or 0) or 0
+					local mine = tonumber(lg.Points) or 0
+					UI.webLeagueNext.Text = "#" .. tostring(nx.worst) .. " (" .. nx.label .. ") needs "
+						.. abbr(math.max(0, need - mine + 1)) .. " more pts"
+				else
+					UI.webLeagueNext.Text = "already top tier"
+				end
+			else
+				UI.webLeaguePts.Text = "no web row"
+				UI.webLeaguePrize.Text = "--"
+				UI.webLeagueNext.Text = "--"
+			end
+			local se = WEB.sellerEntry
+			if se and tonumber(se.Rank) then
+				UI.webSeller.Text = "#" .. tostring(se.Rank) .. "  " .. abbr(tonumber(se.Value) or 0)
+				local sp = WEB.prizeFor("seller", tonumber(se.Rank))
+				UI.webSellerPrize.Text = sp and (sp.label .. " -> " .. sp.pet) or "outside prize tiers"
+				local sn = WEB.nextTier("seller", tonumber(se.Rank))
+				if sn and WEB.sellerTop then
+					local row
+					for _, e in ipairs(WEB.sellerTop) do
+						if tonumber(e.Rank) == sn.worst then
+							row = e
+						end
+					end
+					if row then
+						UI.webSellerNext.Text = "#" .. tostring(sn.worst) .. " (" .. sn.label .. ") needs "
+							.. abbr(math.max(0, (tonumber(row.Value) or 0) - (tonumber(se.Value) or 0) + 1)) .. " more"
+					else
+						UI.webSellerNext.Text = "#" .. tostring(sn.worst) .. " (" .. sn.label .. ")"
+					end
+				else
+					UI.webSellerNext.Text = sn and ("#" .. tostring(sn.worst) .. " (" .. sn.label .. ")") or "already top tier"
+				end
+			else
+				UI.webSeller.Text = WEB.sellerId and ("no row (" .. tostring(WEB.sellerState) .. ")") or "no board"
+				UI.webSellerPrize.Text = "--"
+				UI.webSellerNext.Text = "--"
+			end
+			-- Top 5 lists
+			local tl = {}
+			local srcList = WEB.topLeagues or WEB.leagues
+			if srcList then
+				for i = 1, math.min(5, #srcList) do
+					local t = srcList[i]
+					tl[#tl + 1] = string.format("#%d %s - %s pts (%s/%s)",
+						tonumber(t.rank or t.Rank) or i, tostring(t.name or t.Name),
+						abbr(tonumber(t.points or t.Points) or 0),
+						tostring(t.members or t.Members or 0), tostring(t.memberCapacity or t.MemberCapacity or 4))
+				end
+			end
+			UI.webTopLeagues.Text = #tl > 0 and ("TOP LEAGUES\n" .. table.concat(tl, "\n")) or "Top leagues: no data"
+			local ts = {}
+			if WEB.sellerTop then
+				for i = 1, math.min(5, #WEB.sellerTop) do
+					local e = WEB.sellerTop[i]
+					ts[#ts + 1] = string.format("#%d %s - %s", tonumber(e.Rank) or i,
+						tostring(e.DisplayName or e.Name or "?"), abbr(tonumber(e.Value) or 0))
+				end
+			end
+			UI.webTopSellers.Text = #ts > 0 and ("TOP SELLERS\n" .. table.concat(ts, "\n")) or "Top sellers: no data"
+			if UI.webRainbow then
+				UI.webRainbow.Text = WEB.rainbowCardText()
+					.. (WEB.leagueBoardId and ("  (" .. tostring(WEB.leagueBoardId) .. ", ends " .. WEB.endsShort(WEB.leagueBoardEnds) .. ")") or "")
 			end
 		end
 	end
@@ -8666,7 +9339,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.4") .. " ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.5") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -11202,7 +11875,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.4") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.5") .. " - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -11887,7 +12560,7 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
-	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.4") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.5") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.setEventMode(on)
@@ -14666,6 +15339,10 @@ local function tickSecond()
 		Rank.scheduleScan(1)
 	end
 
+	-- Live web leaderboards (ps99.biggamesapi.io). WEB.tick only actually
+	-- polls every 30s, so this is cheap on the 1 Hz thread.
+	pcall(WEB.tick)
+
 	-- Real-data analytics engine (1 Hz).
 	pcall(UI.FarmData.update)
 	local fs = UI.FarmData.summary()
@@ -14977,6 +15654,21 @@ task.spawn(function()
 	scanRanks()
 end)
 
+-- Live web leaderboards: first poll a few seconds after load, then every 30s.
+-- The Rank tab is repainted on the same beat so the numbers move on screen.
+task.spawn(function()
+	task.wait(5)
+	while State.Alive do
+		if WEB.enabled then
+			pcall(WEB.refresh)
+			if refreshRankUI then
+				pcall(refreshRankUI)
+			end
+		end
+		task.wait(WEB.gap)
+	end
+end)
+
 -- Smooth open animation
 main.Size = UDim2.fromOffset(WIDTH, 40)
 TweenService:Create(main, TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
@@ -15190,7 +15882,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.4"),
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.5"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
