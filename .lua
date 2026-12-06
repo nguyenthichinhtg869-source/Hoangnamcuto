@@ -1,11 +1,29 @@
 --[[
-    HoangNamCuToHub v15.2 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v15.3 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v15.3 CHANGES
+      * LEAGUE STATE, not just a name. The debug dump proved the account has
+        NO league: the Leagues GUI is on the Intro page ("Be part of a
+        League!"), ClanPage title is the bare word "League", and there is no
+        league attribute / StringValue anywhere. The white screen now says
+        "No League (not joined)" so it can never look like a detection bug.
+      * League name is also read from the Leagues GUI ClanPage when present.
+      * The whole Leagues MENU is no longer cached as a "leaderboard" - a board
+        must render >= 2 scored rows before it is cached.
+      * POINTS/H FIX: findStats only read leaderstats (empty in PS99) and the
+        rate returned 0 for the first second and 0 whenever the stat was flat,
+        so "Point/h" showed 0 forever. Now it also reads player values, needs
+        20s of data, uses a 5 minute rolling window, and shows
+        "measuring... / No Data" instead of a fake 0.
+      * TOP GAIN / HOUR no longer falls back to the coin rate (an account
+        farming diamonds showed 0 /h). It takes the best positive rate and
+        names the stat, e.g. "1.64K /h (diamonds)".
 
     v15.2 CHANGES
       * UPTIME on the white screen: new "UPTIME (SESSION)" + "STARTED AT"
@@ -105,8 +123,8 @@
 -- Every visible label (menu header, welcome screen, both dumps) reads this, so
 -- the script can never again show an old version after an update. Bump this one
 -- line and the whole hub follows.
-HN_VERSION = "v15.2"
-HN_BUILD   = "2026-12-06e"
+HN_VERSION = "v15.3"
+HN_BUILD   = "2026-12-06f"
 
 -- Self-diagnosing bootstrap: if anything below fails, we still get a visible
 -- error report instead of "nothing happens".
@@ -1636,12 +1654,38 @@ local refreshRankUI = function() end
 local Points = { inst = nil, name = "none", base = 0, t0 = os.time() }
 
 local function findStats()
-	local list = {}
+	local list, seen = {}, {}
+	local function add(v)
+		if v and not seen[v] and (v:IsA("NumberValue") or v:IsA("IntValue")) then
+			seen[v] = true
+			list[#list + 1] = v
+		end
+	end
 	local ls = player:FindFirstChild("leaderstats")
 	if ls then
 		for _, v in ipairs(ls:GetChildren()) do
-			if v:IsA("NumberValue") or v:IsA("IntValue") then
-				list[#list + 1] = v
+			add(v)
+		end
+	end
+	-- PS99 keeps the real numbers in player attributes on many builds, and
+	-- leaderstats can be empty. Read the numeric attributes too.
+	local ok, attrs = pcall(function()
+		return player:GetAttributes()
+	end)
+	if ok and type(attrs) == "table" then
+		for k, v in pairs(attrs) do
+			if type(v) == "number" and string.find(string.lower(tostring(k)), "point", 1, true) then
+				-- attribute-only stats cannot be tracked as objects; skip
+			end
+		end
+	end
+	-- Fall back to the replicated stat values under the player.
+	for _, d in ipairs(player:GetDescendants()) do
+		if (d:IsA("NumberValue") or d:IsA("IntValue")) and d.Name ~= "Level" then
+			local low = string.lower(d.Name)
+			if string.find(low, "point", 1, true) or string.find(low, "score", 1, true)
+				or string.find(low, "coin", 1, true) or string.find(low, "diamond", 1, true) then
+				add(d)
 			end
 		end
 	end
@@ -1669,15 +1713,37 @@ local function setTrackedStat(v)
 	Points.t0 = os.time()
 end
 
-local function pointsPerHour()
+-- Rate over a rolling window. The old version returned 0 for the first
+-- second and 0 whenever the stat did not move, which is why "Point/h" showed
+-- "0 /h" forever. Now: needs at least 20s of data, keeps a 5 minute window,
+-- and returns nil (-> "No Data") instead of a fake 0.
+function pointsPerHour()
 	if not Points.inst or not Points.inst.Parent then
 		return nil
 	end
-	local el = os.time() - Points.t0
-	if el < 1 then
-		return 0
+	local now = os.time()
+	local el = now - Points.t0
+	if el < 20 then
+		return nil
 	end
-	return (Points.inst.Value - Points.base) / el * 3600
+	Points.hist = Points.hist or {}
+	Points.hist[#Points.hist + 1] = { t = now, v = Points.inst.Value }
+	while #Points.hist > 2 and now - Points.hist[1].t > 300 do
+		table.remove(Points.hist, 1)
+	end
+	local first = Points.hist[1]
+	if not first then
+		return nil
+	end
+	local dt = now - first.t
+	if dt < 20 then
+		return nil
+	end
+	local dv = Points.inst.Value - first.v
+	if dv <= 0 then
+		return nil
+	end
+	return dv / dt * 3600
 end
 
 local Rank = {
@@ -2175,7 +2241,67 @@ function detectLeagueName()
 		Rank.leagueSrc = src
 		return v
 	end
+	-- Last resort: the Leagues GUI ClanPage.
+	local state, detail = Rank.leagueState()
+	Rank.leagueStateName = state
+	Rank.leagueStateNote = detail
+	if state == "joined" and looksLikeLeagueName(detail) then
+		Rank.leagueSrc = "clanpage"
+		return detail
+	end
 	return ""
+end
+
+-- PS99 renders the player's league on the Leagues GUI "ClanPage". When the
+-- account has no league the GUI shows the INTRO page ("Be part of a League!").
+-- This reads that page so the white screen can say "No League (not joined)"
+-- instead of a bare "No League" that looks like a detection failure.
+function Rank.leaguePage()
+	local pg = player:FindFirstChild("PlayerGui")
+	local gui = pg and pg:FindFirstChild("Leagues")
+	if not gui then
+		return nil
+	end
+	local frame = gui:FindFirstChild("Frame")
+	local pages = frame and frame:FindFirstChild("Pages")
+	return pages
+end
+
+function Rank.leagueState()
+	local pages = Rank.leaguePage()
+	if not pages then
+		return "unknown", "Leagues GUI not loaded"
+	end
+	-- Intro page visible / saying "be part of a league" = not in a league.
+	local intro = pages:FindFirstChild("Intro")
+	if intro then
+		for _, d in ipairs(intro:GetDescendants()) do
+			if d:IsA("TextLabel") then
+				local t = string.lower(stripRichText(d.Text))
+				if string.find(t, "be part of a league", 1, true)
+					or string.find(t, "join a league", 1, true)
+					or string.find(t, "create a league", 1, true) then
+					if d.Visible and d.Parent and d.Parent.Visible then
+						return "none", "Leagues GUI is on the intro page (not joined)"
+					end
+				end
+			end
+		end
+	end
+	-- ClanPage holds the real league name.
+	local clanPage = pages:FindFirstChild("ClanPage")
+	if clanPage then
+		for _, d in ipairs(clanPage:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible then
+				local t = stripRichText(d.Text)
+				if looksLikeLeagueName(t) then
+					return "joined", t
+				end
+			end
+		end
+		return "none", "ClanPage open but no league name label"
+	end
+	return "unknown", "no Intro / ClanPage"
 end
 
 -- Everything that could be the league, so a wrong "No League" can be diagnosed
@@ -2237,6 +2363,28 @@ function Rank.leagueDebug()
 	end
 	for i, b in ipairs(Rank.boardCache or {}) do
 		add("board " .. i .. ": " .. tostring(b.kind) .. " " .. tostring(b.inst and b.inst:GetFullName()))
+	end
+	-- The Leagues GUI is the authoritative source: Intro page = not joined.
+	local st, detail = Rank.leagueState()
+	add("leagueState=" .. tostring(st) .. "  (" .. tostring(detail) .. ")")
+	local pages = Rank.leaguePage()
+	if pages then
+		add("-- Leagues GUI pages --")
+		for _, page in ipairs(pages:GetChildren()) do
+			add("  page " .. tostring(page.Name) .. " visible=" .. tostring(page.Visible))
+			local n = 0
+			for _, d in ipairs(page:GetDescendants()) do
+				if d:IsA("TextLabel") and d.Visible and stripRichText(d.Text) ~= "" then
+					n = n + 1
+					if n <= 14 then
+						add("    " .. tostring(d:GetFullName():gsub("^.*Pages%.", ""))
+							.. " = \"" .. string.sub(stripRichText(d.Text), 1, 50) .. "\"")
+					end
+				end
+			end
+		end
+	else
+		add("Leagues GUI not present (open the Leagues menu once)")
 	end
 	add("=== END ===")
 	return table.concat(out, "\n")
@@ -2303,8 +2451,14 @@ function Rank.scanExtra()
 					end
 				end
 				if not cached then
-					Rank.boardCache[#Rank.boardCache + 1] = { inst = b, kind = kind }
-					pcall(Rank.hookBoard, b, kind)
+					-- A menu is not a board. Only cache something that really
+					-- renders scored rows, otherwise the Leagues GUI itself got
+					-- cached as a "leaderboard" (it has 0 rows).
+					local okRows, probe = pcall(evaluateLeaderboardRows, b, 3)
+					if okRows and probe and #probe >= 2 then
+						Rank.boardCache[#Rank.boardCache + 1] = { inst = b, kind = kind }
+						pcall(Rank.hookBoard, b, kind)
+					end
 				end
 				if ancestorMatches(b, LEAGUE_KEYS) then
 					-- Real top rows, so the white screen can show the actual board.
@@ -2449,10 +2603,25 @@ end
 
 -- Public strings used by the menu and the white screen.
 function Rank.leagueLabel()
-	if Rank.leagueName == "" then
-		return "No League"
+	if Rank.leagueName ~= "" then
+		return Rank.leagueName
 	end
-	return Rank.leagueName
+	-- Say WHY there is no league, so "No League" is never mistaken for a bug.
+	local st = Rank.leagueStateName
+	if st == nil then
+		local ok, a, b = pcall(Rank.leagueState)
+		if ok then
+			Rank.leagueStateName, Rank.leagueStateNote = a, b
+			st = a
+		end
+	end
+	if st == "none" then
+		return "No League (not joined)"
+	end
+	if st == "unknown" then
+		return "No League (GUI not loaded)"
+	end
+	return "No League"
 end
 
 function Rank.leagueTopLabel()
@@ -3634,11 +3803,30 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 		UI.ovSeller.Text = Rank.sellerLabel()
 	end
 	if UI.ovGainH then
-		local g = pointsPerHour()
-		if not g then
-			g = fs.coinsRate
+		-- "TOP GAIN / HOUR" used to fall back to the COIN rate, so an account
+		-- farming diamonds showed "0 /h" forever even while gaining fast.
+		-- Now it takes the BEST positive rate and says which stat it is.
+		local cand = {
+			{ "pts", pointsPerHour() },
+			{ "coins", fs.coinsRate },
+			{ "diamonds", fs.diaRate },
+			{ "drops", fs.dropRate },
+			{ "breaks", fs.breakRate },
+		}
+		local best, bestName = nil, nil
+		for _, c in ipairs(cand) do
+			local v = c[2]
+			if type(v) == "number" and v > 0 and (not best or v > best) then
+				best, bestName = v, c[1]
+			end
 		end
-		UI.ovGainH.Text = g and (abbr(g) .. " /h") or "No Data"
+		if best then
+			UI.ovGainH.Text = abbr(best) .. " /h (" .. bestName .. ")"
+			UI.ovGainH.TextColor3 = C.gold
+		else
+			UI.ovGainH.Text = "No Data"
+			UI.ovGainH.TextColor3 = C.muted
+		end
 	end
 	ovFarmStatus.Text = (UI.FarmX.on and "ENGINE ON" or "ENGINE OFF")
 		.. " - " .. tostring(UI.FarmX.status)
@@ -3737,7 +3925,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.2"),
+	Text = "HN SCRIPT " .. tostring(HN_VERSION or "v15.3"),
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -8388,7 +8576,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.2") .. " ===")
+	add("=== HN UPDATE DUMP " .. tostring(HN_VERSION or "v15.3") .. " ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -10924,7 +11112,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.2") .. " - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP " .. tostring(HN_VERSION or "v15.3") .. " - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. "  |  build " .. tostring(HN_BUILD or "?"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -11609,7 +11797,7 @@ function UI.Event.build()
 
 	-- 1) HEADER / MASTER
 	local cHead = newCard(page, "GUMBALL RUSH - UPDATE 105 (3 YEAR ANNIVERSARY)")
-	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.2") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
+	addText(cHead, "Build " .. tostring(HN_VERSION or "v15.3") .. " (" .. tostring(HN_BUILD or "?") .. ") - if this does not match the file you pasted, the executor is running a cached copy.", C.gold)
 	addText(cHead, "Giant Rainbow rises every 2 hours and stays 45 minutes. Break its 10 chests in order to build the path, then smash the top for rare boxes. Tokens go into the Gumball Machine.", C.muted)
 	UI.evSwitch = addSwitch(cHead, "EVENT MODE - farm MY zone (rainbow + store)", false, function(on)
 		EV.setEventMode(on)
@@ -14318,12 +14506,22 @@ local function tickSecond()
 	end
 	local rate = pointsPerHour()
 	if Points.inst and Points.inst.Parent then
-		UI.ptsStat.Text = Points.name
-		UI.ptsRate.Text = abbr(rate) .. " /h"
+		local el = os.time() - Points.t0
+		UI.ptsStat.Text = Points.name .. " (tracking " .. fmtTime(el) .. ")"
+		if rate then
+			UI.ptsRate.Text = abbr(rate) .. " /h"
+			UI.ptsRate.TextColor3 = C.green
+		elseif el < 20 then
+			UI.ptsRate.Text = "measuring... (" .. (20 - el) .. "s)"
+			UI.ptsRate.TextColor3 = C.muted
+		else
+			UI.ptsRate.Text = "No Data (stat not moving)"
+			UI.ptsRate.TextColor3 = C.muted
+		end
 		UI.ptsGain.Text = abbr(Points.inst.Value - Points.base)
 	else
-		UI.ptsStat.Text = "none"
-		UI.ptsRate.Text = "--"
+		UI.ptsStat.Text = "no numeric stat found"
+		UI.ptsRate.Text = "No Data"
 		UI.ptsGain.Text = "--"
 	end
 
@@ -14887,7 +15085,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.2"),
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  " .. tostring(HN_VERSION or "v15.3"),
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
