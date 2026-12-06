@@ -1,11 +1,24 @@
 --[[
-    HoangNamCuToHub v14.19 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
+    HoangNamCuToHub v14.20 REAL DATA  -  HN SCRIPT (auto farm/analytics/screen)
     Platform : Roblox - Pet Simulator 99 (Client-Side)
     Theme    : CHILLING (Deep Violet & Mint)
     Tabs     : Main | Info | Server | Rank | Optimize | Settings | Webhook | Farm | Event
     Controls :
       PC     : F = Toggle Fly | RightShift = Show/Hide Menu | Space/E = Up | Q/Ctrl = Down
       Mobile : "-" hides menu -> Floating "HN" button reopens menu / exits Screen Saver
+
+    v14.20 CHANGES
+      * Auto Upgrade rebuilt: pads are gated by their own ProximityPrompt /
+        ClickDetector state (not by the store-level attribute, which reads 31
+        while the pads only go to 8), with per-pad backoff + stuck detection.
+      * Rank: LEAGUE leaderboard + TOP SELLER (Update 105) detection, league
+        name auto-read from attributes / HUD, "No League" + "Unranked" when
+        the account has none.
+      * White screen now shows LEAGUE, LEAGUE TOP, TOP SELLER and TOP GAIN/H.
+      * White screen force-enables the PS99 anti-AFK and shortens the pulse
+        interval to 60s, so the 20-minute kick cannot happen with 3D off.
+      * Event AUTO: rainbow ETA countdown, 2s watch, auto zone-hop when the
+        pinned store zone runs dry, gift claim no longer blocked by the rainbow.
 
     v14.19 CHANGES
       * Anti-AFK rebuilt for PS99: auto-ON at load, Idled + VirtualUser,
@@ -404,6 +417,10 @@ RunService:BindToRenderStep("HoangNamCuToHubLoop", Enum.RenderPriority.Camera.Va
 --   * It never calls Humanoid:MoveTo while the farm / fly / speed is
 --     driving, so it cannot fight the farm or trip PS99 movement checks.
 --   * Auto-enabled on script load (setAntiAfk(true) after the UI builds).
+-- Set by applyScreenMode(). Declared here so the anti-AFK closures below can
+-- read it: while the white/black screen is on, the pulse interval is halved.
+local screenOn = false
+
 local afkActive = false
 local afkConn
 local afkInputConn
@@ -426,7 +443,7 @@ local function pulseAntiAfk(reason)
 	afkPulseCount = afkPulseCount + 1
 	afkLastPulse = os.time()
 	afkLastReason = reason or "Keepalive"
-	afkNextPulse = os.clock() + 90
+	afkNextPulse = os.clock() + (screenOn and 60 or 90)
 
 	-- 1) VirtualUser is the engine's own input simulator. ClickButton1/2
 	-- take a Vector2 only; a CFrame second argument fails silently.
@@ -471,7 +488,7 @@ local function setAntiAfk(on)
 	if afkActive then
 		afkStartedAt = os.clock()
 		afkLastRealInput = os.clock()
-		afkNextPulse = os.clock() + 90
+		afkNextPulse = os.clock() + (screenOn and 60 or 90)
 		-- Idled is the event PS99 actually uses for the 20-minute kick.
 		if not afkConn and player and player.Idled then
 			afkConn = player.Idled:Connect(function(idleTime)
@@ -488,18 +505,21 @@ local function setAntiAfk(on)
 		if not afkInputConn then
 			afkInputConn = UserInputService.InputBegan:Connect(function()
 				afkLastRealInput = os.clock()
-				afkNextPulse = os.clock() + 90
+				afkNextPulse = os.clock() + (screenOn and 60 or 90)
 			end)
 		end
-		-- Heartbeat guard: 90s of no real input -> pulse.
+		-- Heartbeat guard: 90s of no real input -> pulse. While the screen
+		-- saver is on the window drops to 60s, because PS99 stops receiving
+		-- real input entirely once 3D rendering is disabled.
 		if not afkHeartbeatConn then
 			afkHeartbeatConn = RunService.Heartbeat:Connect(function()
 				if not afkActive or not State.Alive then
 					return
 				end
 				local now = os.clock()
-				if now >= afkNextPulse and now - afkLastRealInput >= 90 then
-					pulseAntiAfk("Heartbeat")
+				local window = screenOn and 60 or 90
+				if now >= afkNextPulse and now - afkLastRealInput >= window then
+					pulseAntiAfk(screenOn and "Heartbeat-Screen" or "Heartbeat")
 				end
 			end)
 		end
@@ -518,9 +538,12 @@ local function setAntiAfk(on)
 			afkWatchdogOn = true
 			task.spawn(function()
 				while afkActive and State.Alive do
-					task.wait(30)
+					-- 25s with the screen saver on, 30s otherwise. This thread
+					-- never touches rendering, so it keeps pulsing even when
+					-- RunService:Set3dRenderingEnabled(false) is active.
+					task.wait(screenOn and 25 or 30)
 					if afkActive and State.Alive then
-						pcall(pulseAntiAfk, "Watchdog")
+						pcall(pulseAntiAfk, screenOn and "Watchdog-Screen" or "Watchdog")
 					end
 				end
 				afkWatchdogOn = false
@@ -1732,6 +1755,96 @@ local function evaluateLeaderboardGui(board, targetNames, requireScore)
 	return nil, nil
 end
 
+-- ================================================================
+-- TOP-N ROW READER
+-- ================================================================
+-- evaluateLeaderboardGui() above answers "where am I?". This answers
+-- "who is on top?" by returning the real rows of the board, sorted by the
+-- score the game itself printed. Rows without a real score are dropped, and a
+-- board needs at least 2 scored rows before anything is returned, so a single
+-- decorative label can never become a fake leaderboard.
+--
+-- Returns: { {rank=1, name="...", score=123}, ... } or nil
+local function evaluateLeaderboardRows(board, maxRows)
+	maxRows = maxRows or 5
+	local containers = { board }
+	for _, d in ipairs(board:GetDescendants()) do
+		if (d:IsA("ScrollingFrame") or d:IsA("Frame"))
+			and (d:FindFirstChildOfClass("UIListLayout") or d:FindFirstChildOfClass("UIGridLayout"))
+		then
+			containers[#containers + 1] = d
+		end
+	end
+
+	local best = nil
+	for _, container in ipairs(containers) do
+		local rows = {}
+		for _, child in ipairs(container:GetChildren()) do
+			if child:IsA("GuiObject") and child.Visible then
+				local texts = {}
+				if isTextObj(child) and child.Text ~= "" then
+					texts[#texts + 1] = stripRichText(child.Text)
+				end
+				for _, sub in ipairs(child:GetDescendants()) do
+					if isTextObj(sub) and sub.Visible and sub.Text ~= "" then
+						texts[#texts + 1] = stripRichText(sub.Text)
+					end
+				end
+
+				if #texts >= 2 then
+					local badge, score, name = nil, nil, nil
+					for _, raw in ipairs(texts) do
+						local low = string.lower(raw)
+						local rMatch = low:match("^#%s*(%d+)$")
+						if rMatch then
+							local rn = tonumber(rMatch)
+							if rn and rn >= 1 and rn <= 500 then
+								badge = rn
+							end
+						else
+							local sc = parseFormattedNumber(raw)
+							if sc and sc >= 0 then
+								if not score or sc > score then
+									score = sc
+								end
+							elseif raw:match("[%a]") and #raw <= 32 and not name then
+								-- First text that is not a number and not a rank badge.
+								name = raw:gsub("^@%s*", "")
+							end
+						end
+					end
+					if name and score ~= nil then
+						rows[#rows + 1] = { name = name, score = score, badge = badge }
+					end
+				end
+			end
+		end
+
+		if #rows >= 2 then
+			-- Sort by the printed score, highest first. Ties keep GUI order, which
+			-- is the only thing the game guarantees for equal scores.
+			table.sort(rows, function(a, b)
+				return a.score > b.score
+			end)
+			for i, r in ipairs(rows) do
+				r.rank = r.badge or i
+			end
+			if not best or #rows > #best then
+				best = rows
+			end
+		end
+	end
+
+	if not best then
+		return nil
+	end
+	local out = {}
+	for i = 1, math.min(#best, maxRows) do
+		out[i] = best[i]
+	end
+	return out
+end
+
 local function detectClanName()
 	for _, key in ipairs({ "Clan", "ClanName", "clan", "clanName", "Guild", "GuildName" }) do
 		local ok, a = pcall(function()
@@ -1748,6 +1861,215 @@ local function detectClanName()
 	end
 	return ""
 end
+
+-- ================================================================
+-- LEAGUE + TOP SELLER LEADERBOARDS (PS99 Update 105)
+-- ================================================================
+-- Two extra boards exist in Update 105:
+--   LEAGUE      : the account is in a league (Bronze/Silver/Gold/...), and the
+--                 board ranks LEAGUES by league points. Rows are league names.
+--   TOP SELLER  : the Squishy shop board, rows are player names by sales.
+--
+-- Rules requested:
+--   * account HAS a league  -> show the league name together with its rank
+--   * account has NO league -> "No League" and "Unranked" (never a fake rank)
+--   * no board replicated   -> "Unranked" (never a guessed position)
+--
+-- The league name is read from the player (attributes / StringValues / HUD
+-- text). If it cannot be read, the league rank stays Unranked instead of
+-- matching a random row.
+Rank.leagueName = ""
+Rank.leagueRank = nil
+Rank.leagueScore = nil
+Rank.sellerRank = nil
+Rank.sellerScore = nil
+Rank.extraBoards = 0
+Rank.extraAt = 0
+Rank.extraNote = "waiting for scan"
+Rank.extraBusy = false
+Rank.leagueRows = nil
+Rank.sellerRows = nil
+Rank.rowsAt = 0
+
+local LEAGUE_KEYS = { "league" }
+local SELLER_KEYS = { "top seller", "topseller", "top_seller", "seller", "sales" }
+
+-- League name from the most reliable source first.
+local function detectLeagueName()
+	for _, key in ipairs({ "League", "LeagueName", "league", "leagueName", "LeagueTier" }) do
+		local ok, a = pcall(function()
+			return player:GetAttribute(key)
+		end)
+		if ok and type(a) == "string" and a ~= "" and #a <= 32 then
+			return a
+		end
+	end
+	for _, d in ipairs(player:GetDescendants()) do
+		if d:IsA("StringValue") and d.Value ~= "" and #d.Value <= 32
+			and string.find(string.lower(d.Name), "league", 1, true) then
+			return d.Value
+		end
+	end
+	-- HUD text such as "League: Gold III" or "LEAGUE  Gold III".
+	local pg = player:FindFirstChild("PlayerGui")
+	if pg then
+		local n = 0
+		for _, d in ipairs(pg:GetDescendants()) do
+			n = n + 1
+			if n % 500 == 0 then
+				task.wait()
+			end
+			if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Visible then
+				local t = stripRichText(d.Text)
+				if #t <= 40 and string.find(string.lower(t), "league", 1, true) then
+					local tail = t:gsub("^.-[Ll][Ee][Aa][Gg][Uu][Ee]%s*[:%-]?%s*", "")
+					tail = tail:gsub("^%s+", ""):gsub("%s+$", "")
+					if #tail >= 2 and #tail <= 24 and tail:match("[%a]") then
+						return tail
+					end
+				end
+			end
+		end
+	end
+	return ""
+end
+
+-- Scan every league / top-seller board that the client can see.
+-- Boards are accepted from PlayerGui and workspace; a board needs at least two
+-- real rows with scores (enforced by evaluateLeaderboardGui), so a lone label
+-- is never mistaken for a leaderboard.
+function Rank.scanExtra()
+	if Rank.extraBusy or not State.Alive then
+		return
+	end
+	Rank.extraBusy = true
+	task.spawn(function()
+		pcall(function()
+			local leagueName = Rank.leagueName
+			if leagueName == "" then
+				leagueName = detectLeagueName()
+				Rank.leagueName = leagueName
+			end
+			local leagueRank, leagueScore, sellerRank, sellerScore
+			local leagueRows, sellerRows
+			local list, seen = {}, {}
+			local function consider(inst)
+				if not inst or seen[inst] then
+					return
+				end
+				seen[inst] = true
+				if inst:IsA("SurfaceGui") or inst:IsA("BillboardGui") or inst:IsA("ScreenGui") then
+					if ancestorMatches(inst, LEAGUE_KEYS) or ancestorMatches(inst, SELLER_KEYS) then
+						list[#list + 1] = inst
+					end
+				end
+			end
+			local n = 0
+			local pg = player:FindFirstChild("PlayerGui")
+			if pg then
+				for _, d in ipairs(pg:GetDescendants()) do
+					consider(d)
+					n = n + 1
+					if n % 500 == 0 then
+						task.wait()
+					end
+				end
+			end
+			for _, d in ipairs(workspace:GetDescendants()) do
+				consider(d)
+				n = n + 1
+				if n % 600 == 0 then
+					task.wait()
+				end
+			end
+
+			for _, b in ipairs(list) do
+				if ancestorMatches(b, LEAGUE_KEYS) then
+					-- Real top rows, so the white screen can show the actual board.
+					local rows = evaluateLeaderboardRows(b, 5)
+					if rows and (not leagueRows or #rows > #leagueRows) then
+						leagueRows = rows
+					end
+					if leagueName ~= "" then
+						local r, sc = evaluateLeaderboardGui(b, { leagueName }, true)
+						if r and (not leagueRank or r < leagueRank) then
+							leagueRank, leagueScore = r, sc
+						end
+					end
+				end
+				if ancestorMatches(b, SELLER_KEYS) then
+					local rows = evaluateLeaderboardRows(b, 5)
+					if rows and (not sellerRows or #rows > #sellerRows) then
+						sellerRows = rows
+					end
+					local r, sc = evaluateLeaderboardGui(b, { player.Name, player.DisplayName }, true)
+					if r and (not sellerRank or r < sellerRank) then
+						sellerRank, sellerScore = r, sc
+					end
+				end
+			end
+
+			Rank.leagueRank, Rank.leagueScore = leagueRank, leagueScore
+			Rank.sellerRank, Rank.sellerScore = sellerRank, sellerScore
+			Rank.leagueRows, Rank.sellerRows = leagueRows, sellerRows
+			Rank.rowsAt = os.time()
+			Rank.extraBoards = #list
+			Rank.extraAt = os.time()
+			if #list == 0 then
+				Rank.extraNote = "no league / top-seller board replicated"
+			else
+				Rank.extraNote = string.format(
+					"%d board(s) | league %s (%d rows) | seller %s (%d rows)",
+					#list,
+					leagueRank and ("#" .. leagueRank) or (leagueName ~= "" and "unranked" or "no league"),
+					leagueRows and #leagueRows or 0,
+					sellerRank and ("#" .. sellerRank) or "unranked",
+					sellerRows and #sellerRows or 0)
+			end
+		end)
+		Rank.extraBusy = false
+		refreshRankUI()
+	end)
+end
+
+-- Public strings used by the menu and the white screen.
+function Rank.leagueLabel()
+	if Rank.leagueName == "" then
+		return "No League"
+	end
+	return Rank.leagueName
+end
+
+function Rank.leagueTopLabel()
+	if Rank.leagueName == "" then
+		return "Unranked"
+	end
+	return Rank.leagueRank and ("#" .. tostring(Rank.leagueRank)) or "Unranked"
+end
+
+function Rank.sellerLabel()
+	return Rank.sellerRank and ("#" .. tostring(Rank.sellerRank)) or "Unranked"
+end
+
+-- "1. Gold III 12.5K | 2. Silver 8.1K | ..." for a board row list.
+function Rank.rowsText(rows)
+	if not rows or #rows == 0 then
+		return "not replicated (Unranked)"
+	end
+	local bits = {}
+	for _, r in ipairs(rows) do
+		bits[#bits + 1] = string.format("%d. %s %s",
+			r.rank or 0, tostring(r.name), abbr(r.score or 0))
+	end
+	return table.concat(bits, "  |  ")
+end
+
+-- Exposed for other scripts / the console:
+--   HN_Rank.leagueLabel()  -> "No League" or the league name
+--   HN_Rank.leagueTopLabel() -> "Unranked" or "#N"
+--   HN_Rank.sellerLabel()  -> "Unranked" or "#N"
+--   HN_Rank.scanExtra()    -> force a fresh league / top-seller scan
+env.HN_Rank = Rank
 
 -- Models that make up the live EVENT area. The rank is only ever read from a
 -- board standing inside these models, so a board outside the event area can
@@ -2466,8 +2788,8 @@ local ovStatsGrid = make("Frame", {
 	LayoutOrder = 1,
 }, ovLeft)
 make("UIGridLayout", {
-	CellSize = UDim2.new(0.5, -5, 0, 58),
-	CellPadding = UDim2.fromOffset(8, 8),
+	CellSize = UDim2.new(0.5, -5, 0, 48),
+	CellPadding = UDim2.fromOffset(6, 6),
 	SortOrder = Enum.SortOrder.LayoutOrder,
 }, ovStatsGrid)
 
@@ -2502,13 +2824,13 @@ local function ovStatCard(title, accent)
 	}, card))
 	return regValue(make("TextLabel", {
 		ZIndex = 56,
-		Size = UDim2.new(1, -18, 0, 26),
-		Position = UDim2.fromOffset(12, 26),
+		Size = UDim2.new(1, -16, 0, 22),
+		Position = UDim2.fromOffset(10, 22),
 		BackgroundTransparency = 1,
 		Text = "--",
 		TextColor3 = C.text,
 		Font = FONT_BLACK,
-		TextSize = 17,
+		TextSize = 14,
 		TextXAlignment = LEFT,
 		TextTruncate = Enum.TextTruncate.AtEnd,
 	}, card))
@@ -2522,14 +2844,17 @@ local ovDropsH = ovStatCard("DROPS / HOUR", C.gold)
 local ovSession = ovStatCard("SESSION COINS", C.ice)
 local ovBest = ovStatCard("BEST COINS / HOUR", C.ice2)
 UI.ovZone = ovStatCard("CURRENT ZONE", C.green)
-UI.ovRank = ovStatCard("LEADERBOARD RANK", C.gold)
-UI.ovRankScore = ovStatCard("LEADERBOARD SCORE", C.ice2)
+UI.ovRank = ovStatCard("EVENT RANK", C.gold)
+UI.ovLeague = ovStatCard("MY LEAGUE", C.ice)
+UI.ovLeagueTop = ovStatCard("LEAGUE TOP", C.ice2)
+UI.ovSeller = ovStatCard("TOP SELLER", C.green)
+UI.ovGainH = ovStatCard("TOP GAIN / HOUR", C.gold)
 UI.ovCoin = ovCoinsH
 
 -- Graph card
 local ovGraphCard = regFrame(make("Frame", {
 	ZIndex = 54,
-	Size = UDim2.new(1, 0, 0, 118),
+	Size = UDim2.new(1, 0, 0, 100),
 	BackgroundColor3 = Color3.fromRGB(18, 16, 38),
 	BorderSizePixel = 0,
 	LayoutOrder = 2,
@@ -2549,8 +2874,8 @@ regTitle(make("TextLabel", {
 }, ovGraphCard))
 local ovGraph = make("Frame", {
 	ZIndex = 55,
-	Size = UDim2.new(1, -24, 0, 74),
-	Position = UDim2.fromOffset(12, 30),
+	Size = UDim2.new(1, -24, 0, 58),
+	Position = UDim2.fromOffset(12, 28),
 	BackgroundTransparency = 1,
 }, ovGraphCard)
 local ovBars = {}
@@ -2602,6 +2927,34 @@ local ovFarmStatus = regValue(make("TextLabel", {
 	TextColor3 = C.text,
 	Font = FONT_MED,
 	TextSize = 11,
+	TextWrapped = true,
+	TextXAlignment = LEFT,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = ord(ovStatusCard),
+}, ovStatusCard))
+local ovBoard = regValue(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 14),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "League board: waiting...",
+	TextColor3 = C.ice,
+	Font = FONT_MED,
+	TextSize = 10,
+	TextWrapped = true,
+	TextXAlignment = LEFT,
+	TextYAlignment = Enum.TextYAlignment.Top,
+	LayoutOrder = ord(ovStatusCard),
+}, ovStatusCard))
+local ovBoardSeller = regValue(make("TextLabel", {
+	ZIndex = 55,
+	Size = UDim2.new(1, 0, 0, 14),
+	AutomaticSize = Enum.AutomaticSize.Y,
+	BackgroundTransparency = 1,
+	Text = "Top Seller board: waiting...",
+	TextColor3 = C.green,
+	Font = FONT_MED,
+	TextSize = 10,
 	TextWrapped = true,
 	TextXAlignment = LEFT,
 	TextYAlignment = Enum.TextYAlignment.Top,
@@ -2685,7 +3038,7 @@ local ovFooter = regMuted(make("TextLabel", {
 	ZIndex = 53,
 	Size = UDim2.new(1, 0, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "Live data refresh: every 1s   -   Anti-AFK keeps running with the screen on   -   Tap the floating HN button to exit",
+	Text = "Live 1s refresh   -   League + Top Seller live   -   PS99 anti-AFK forced ON with the screen   -   Tap the floating HN button to exit",
 	TextColor3 = C.muted,
 	Font = FONT_REG,
 	TextSize = 10,
@@ -2708,7 +3061,7 @@ function UI.updateOvGraph()
 		if v == nil then
 			v = 0
 		end
-		local h = math.clamp((v / maxV) * 72, 2, 72)
+		local h = math.clamp((v / maxV) * 56, 2, 56)
 		ovBars[i].Size = UDim2.new(1 / BAR_N, -2, 0, h)
 		ovBars[i].BackgroundColor3 = (i == BAR_N) and th.accent or th.accent2
 	end
@@ -2744,12 +3097,37 @@ function applyScreenMode()
 	ovGlowA.BackgroundColor3 = th.accent
 	ovGlowB.BackgroundColor3 = th.accent2
 
+	screenOn = on
 	pcall(function()
 		RunService:Set3dRenderingEnabled(not on)
 	end)
-	-- Anti-AFK is self-contained and deliberately NOT touched here.
-	if on and afkActive then
+	-- PS99 ANTI-AFK IS FORCED ON WITH THE SCREEN SAVER.
+	-- With 3D rendering off the client sends no input at all, so the 20-minute
+	-- idle kick is guaranteed unless the anti-AFK keeps pulsing. Turning the
+	-- screen on therefore also turns the anti-AFK on and syncs the switch.
+	if on then
+		if not afkActive then
+			pcall(setAntiAfk, true)
+			if UI.afkSwitch and UI.afkSwitch.set then
+				pcall(UI.afkSwitch.set, true, true)
+			end
+		end
 		pcall(pulseAntiAfk, "ScreenSaver")
+		-- Second, independent keepalive thread: it lives only while the screen
+		-- saver is on and pulses every 60s, so even if Heartbeat is throttled
+		-- by the engine the account never reaches the 20-minute idle limit.
+		if not UI.screenAfkThread then
+			UI.screenAfkThread = true
+			task.spawn(function()
+				while ScreenMode ~= nil and State.Alive do
+					task.wait(60)
+					if ScreenMode ~= nil and afkActive and State.Alive then
+						pcall(pulseAntiAfk, "ScreenLoop")
+					end
+				end
+				UI.screenAfkThread = false
+			end)
+		end
 	end
 	if float then
 		float.Visible = on or not main.Visible
@@ -2778,7 +3156,7 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 	ovUptime.Text = upText
 	ovFps.Text = tostring(curFps) .. " FPS"
 	ovPing.Text = pingText
-	ovAfk.Text = afkOn and "ANTI-AFK ON" or "ANTI-AFK OFF"
+	ovAfk.Text = afkOn and (screenOn and "PS99 AFK ON (SCREEN)" or "PS99 AFK ON") or "PS99 AFK OFF"
 	ovAfk.TextColor3 = afkOn and C.green or C.red
 	ovCoinsH.Text = rt(fs.coinsRate)
 	ovDiamondsH.Text = rt(fs.diaRate)
@@ -2797,19 +3175,41 @@ function UI.refreshOverlay(fs, upText, curFps, pingText, afkOn, zoneName)
 		local r = Rank and Rank.event
 		UI.ovRank.Text = r and ("#" .. tostring(r)) or "Unranked"
 	end
-	if UI.ovRankScore then
-		local sc = Rank and Rank.eventScore
-		UI.ovRankScore.Text = sc and abbr(sc) or "Unranked"
+	-- LEAGUE / TOP SELLER / TOP GAIN (Update 105)
+	if UI.ovLeague then
+		UI.ovLeague.Text = Rank.leagueLabel()
+	end
+	if UI.ovLeagueTop then
+		UI.ovLeagueTop.Text = Rank.leagueTopLabel()
+	end
+	if UI.ovSeller then
+		UI.ovSeller.Text = Rank.sellerLabel()
+	end
+	if UI.ovGainH then
+		local g = pointsPerHour()
+		if not g then
+			g = fs.coinsRate
+		end
+		UI.ovGainH.Text = g and (abbr(g) .. " /h") or "No Data"
 	end
 	ovFarmStatus.Text = (UI.FarmX.on and "ENGINE ON" or "ENGINE OFF")
 		.. " - " .. tostring(UI.FarmX.status)
 		.. "\nTarget: " .. tostring(UI.FarmX.targetName)
 		.. "  -  Drops: " .. tostring(UI.FarmX.dropsCollected)
 		.. "  -  Hatches: " .. tostring(UI.FarmX.hatchesFired)
+	if ovBoard then
+		ovBoard.Text = "League board: " .. Rank.rowsText(Rank.leagueRows)
+	end
+	if ovBoardSeller then
+		ovBoardSeller.Text = "Top Seller board: " .. Rank.rowsText(Rank.sellerRows)
+	end
 	ovDiag.Text = "Data: coins " .. (fs.coinsRate and "OK" or "No Data")
 		.. "  -  diamonds " .. (fs.diaRate and "OK" or "No Data")
 		.. "  -  breakables " .. tostring(fs.breakCount)
-		.. "  -  anti-afk " .. (afkOn and "active" or "off")
+		.. "  -  anti-afk " .. (afkOn and (screenOn and "active (screen 60s)" or "active") or "off")
+		.. "\nLeague: " .. Rank.leagueLabel() .. " " .. Rank.leagueTopLabel()
+		.. "  -  Top Seller: " .. Rank.sellerLabel()
+		.. "  -  boards: " .. tostring(Rank.extraBoards or 0)
 	pcall(UI.updateOvGraph)
 end
 end
@@ -2889,7 +3289,7 @@ make("TextLabel", {
 	Size = UDim2.fromOffset(SIDEBAR_W - 50, 12),
 	Position = UDim2.fromOffset(46, 23),
 	BackgroundTransparency = 1,
-	Text = "HN SCRIPT v14.19",
+	Text = "HN SCRIPT v14.20",
 	TextColor3 = C.ice,
 	Font = FONT_MED,
 	TextSize = 8,
@@ -3770,6 +4170,31 @@ do
 	local rankRefreshBtn = addButton(cBoards, "Refresh Leaderboards", C.ice2, C.dark)
 	local rankStatus = addText(cBoards, "Waiting for initial scan...")
 
+	-- LEAGUE + TOP SELLER (Update 105)
+	local cLeague = newCard(pRank, "LEAGUE + TOP SELLER (UPDATE 105)")
+	addText(cLeague, "League board ranks leagues by league points. Top Seller ranks players by shop sales. If the account has no league the row says No League and Unranked - a rank is never invented.", C.muted)
+	UI.rankLeagueName = addInfoRow(cLeague, "My League")
+	UI.rankLeagueTop = addInfoRow(cLeague, "League Top")
+	UI.rankLeaguePts = addInfoRow(cLeague, "League Points")
+	UI.rankSeller = addInfoRow(cLeague, "Top Seller")
+	UI.rankSellerSales = addInfoRow(cLeague, "Seller Sales")
+	UI.rankLeagueRows = addText(cLeague, "League board: waiting...", C.muted)
+	UI.rankSellerRows = addText(cLeague, "Top Seller board: waiting...", C.muted)
+	UI.rankExtraNote = addText(cLeague, "League scan: waiting...", C.muted)
+	addTextBox(cLeague, "League Name (Optional)", "auto-detect", function(text)
+		local v = (text or ""):gsub("^%s+", ""):gsub("%s+$", "")
+		Rank.leagueName = v
+		Rank.scanExtra()
+	end)
+	local leagueRefresh = addButton(cLeague, "Scan League + Top Seller", C.gold, C.dark)
+	connect(leagueRefresh.Activated, function()
+		Rank.leagueName = ""
+		Rank.scanExtra()
+		if UI.rankExtraNote then
+			UI.rankExtraNote.Text = "Scanning league / top seller boards..."
+		end
+	end)
+
 	local cPts = newCard(pRank, "Points / Hour Tracker")
 	UI.ptsStat = addInfoRow(cPts, "Tracked Stat")
 	UI.ptsRate = addInfoRow(cPts, "Points / Hour")
@@ -3781,6 +4206,21 @@ do
 		rankEvent.Text = rankText(Rank.event)
 		rankClan.Text = rankText(Rank.clan)
 		rankStatus.Text = Rank.note
+		if UI.rankLeagueName then
+			UI.rankLeagueName.Text = Rank.leagueLabel()
+			UI.rankLeagueTop.Text = Rank.leagueTopLabel()
+			UI.rankLeaguePts.Text = Rank.leagueScore and abbr(Rank.leagueScore) or "Unranked"
+			UI.rankSeller.Text = Rank.sellerLabel()
+			UI.rankSellerSales.Text = Rank.sellerScore and abbr(Rank.sellerScore) or "Unranked"
+			UI.rankExtraNote.Text = "League scan: " .. tostring(Rank.extraNote)
+				.. "  (" .. tostring(Rank.extraBoards or 0) .. " board(s))"
+			if UI.rankLeagueRows then
+				UI.rankLeagueRows.Text = "League board: " .. Rank.rowsText(Rank.leagueRows)
+			end
+			if UI.rankSellerRows then
+				UI.rankSellerRows.Text = "Top Seller board: " .. Rank.rowsText(Rank.sellerRows)
+			end
+		end
 	end
 
 	connect(rankRefreshBtn.Activated, function()
@@ -7466,7 +7906,7 @@ function UI.Farm.updateDump()
 	for _, f in ipairs(bf) do bCount = bCount + #f:GetChildren() end
 
 	-- ---------------------------------------------------------------- 1
-	add("=== HN UPDATE DUMP v14.19 ===")
+	add("=== HN UPDATE DUMP v14.20 ===")
 	add(os.date("%Y-%m-%d %H:%M:%S") .. " | " .. tostring(game.Name)
 		.. " | PlaceId " .. tostring(game.PlaceId))
 	add("")
@@ -7880,7 +8320,7 @@ function EV.eventFarmTick()
 		return
 	end
 	local now = os.clock()
-	if now - (EV.lastEventFarm or 0) < 5 then
+	if now - (EV.lastEventFarm or 0) < 4 then
 		return
 	end
 	EV.lastEventFarm = now
@@ -7893,7 +8333,35 @@ function EV.eventFarmTick()
 		pcall(UI.FarmX.start)
 		if UI.farmXSwitch then pcall(UI.farmXSwitch.set, true, true) end
 	end
-	EV.eventFarmStatus = "farming " .. tostring(UI.FarmX.savedZone)
+
+	-- AUTO ZONE HOP: a store zone can run dry (all breakables broken and not
+	-- respawned yet). The old loop kept standing in an empty zone forever.
+	local cnt
+	for _, z in ipairs(EV.storeZones()) do
+		if z.name == UI.FarmX.savedZone then
+			cnt = z.count
+		end
+	end
+	if cnt == 0 then
+		EV.dryTicks = (EV.dryTicks or 0) + 1
+		if EV.dryTicks >= 3 then
+			EV.dryTicks = 0
+			local zone, zn = EV.bestEventZone()
+			if zone and zone ~= UI.FarmX.savedZone then
+				if EV.farmZoneByName(zone) then
+					pcall(UI.FarmX.returnToZone)
+					EV.eventFarmStatus = string.format("zone dry -> hopped to %s (%d)", zone, zn or 0)
+					return
+				end
+			end
+			EV.eventFarmStatus = "zone dry - no other event zone with breakables"
+			return
+		end
+	else
+		EV.dryTicks = 0
+	end
+	EV.eventFarmStatus = string.format("farming %s (%s)", tostring(UI.FarmX.savedZone),
+		cnt and (tostring(cnt) .. " breakables") or "count unknown")
 end
 EV.status = "idle"
 EV.rainbowOn = false
@@ -8463,15 +8931,138 @@ function EV.coinFromSign()
 end
 
 -- ---------------------------------------------------------------- auto upgrade
--- Walk onto the next Level pad when the diamonds are actually there.
--- The cost is never invented: it comes from a pad attribute or from the number
--- printed on the pad's billboard. If neither exists the pad is skipped and the
--- status says so.
+-- WHY THE OLD VERSION COULD NEVER WORK
+--   The dump proves the store level attribute is 31 while the pads only go
+--   Level2..Level8. The old code computed "next pad = store level + 1" = 32,
+--   found nothing, and stopped with "no pad above it". That is exactly what
+--   your dump shows.
+--
+-- HOW IT WORKS NOW
+--   A pad is the next upgrade if its OWN ProximityPrompt / ClickDetector is
+--   still Enabled. PS99 disables the prompt of a pad once it is bought, so the
+--   prompt state is the real, per-pad "still buyable" signal. The store level
+--   attribute is only used as a confirmation that a purchase landed.
+--
+--   Every pad gets its own backoff: 6s -> 12s -> 24s -> 48s, and after 6
+--   failed tries it is marked stuck and skipped, so the loop can never spam
+--   one pad forever while another pad is actually buyable.
 EV.autoUpgradeOn = false
 EV.upgradeStatus = "off"
 EV.lastUpgrade = 0
 EV.upgradeTries = 0
 EV.padNoPrice = {}
+EV.padState = {}
+EV.lastStoreLevel = nil
+
+-- How many live prompts / click detectors a pad still has.
+-- returns enabled, total
+function EV.padBuyable(pad)
+	if not pad or not pad.Parent then
+		return 0, 0
+	end
+	local enabled, total = 0, 0
+	for _, d in ipairs(pad:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			total = total + 1
+			if d.Enabled then
+				enabled = enabled + 1
+			end
+		elseif d:IsA("ClickDetector") then
+			total = total + 1
+			enabled = enabled + 1
+		end
+	end
+	return enabled, total
+end
+
+-- Fire every prompt / detector on a pad. Returns how many fired.
+function EV.firePad(pad)
+	local fired = 0
+	if not pad or not pad.Parent then
+		return fired
+	end
+	for _, d in ipairs(pad:GetDescendants()) do
+		if d:IsA("ProximityPrompt") then
+			if pcall(function()
+				fireproximityprompt(d)
+			end) then
+				fired = fired + 1
+			end
+		elseif d:IsA("ClickDetector") then
+			if pcall(function()
+				fireclickdetector(d)
+			end) then
+				fired = fired + 1
+			end
+		end
+	end
+	return fired
+end
+
+-- Compact pad report for the UI: "L2:1/1 L3:1/1 L4:0/1 ..."
+function EV.padReport()
+	local pads = EV.padList()
+	if #pads == 0 then
+		return "no pads"
+	end
+	local bits = {}
+	for _, p in ipairs(pads) do
+		local en, total = EV.padBuyable(p.inst)
+		bits[#bits + 1] = string.format("L%d:%d/%d", p.level, en, total)
+	end
+	return table.concat(bits, "  ")
+end
+
+-- Pick the pad that should be bought next.
+-- 1) store level + 1 when that pad exists and is still buyable
+-- 2) otherwise the LOWEST level pad that is still buyable
+function EV.nextPad()
+	local pads = EV.padList()
+	if #pads == 0 then
+		return nil, "no Level pads (MysteryStoreLevelPads missing)"
+	end
+	local lvl = EV.storeLevel()
+	local buyable = {}
+	for _, p in ipairs(pads) do
+		local en = EV.padBuyable(p.inst)
+		local st = EV.padState[p.level] or { tries = 0, gap = 6 }
+		EV.padState[p.level] = st
+		st.enabled = en
+		if en > 0 and not st.ok and not st.stuck then
+			buyable[#buyable + 1] = p
+		end
+	end
+	if #buyable == 0 then
+		-- Some builds use a plain touch pad with no prompt at all. Only then
+		-- fall back to pads that print a real price.
+		local priced = {}
+		for _, p in ipairs(pads) do
+			if EV.padCost(p.inst) then
+				priced[#priced + 1] = p
+			end
+		end
+		if #priced == 0 then
+			return nil, string.format(
+				"all pads bought (store level %s) - nothing left to upgrade",
+				tostring(lvl or "?"))
+		end
+		buyable = priced
+	end
+	if lvl then
+		for _, p in ipairs(buyable) do
+			if p.level == lvl + 1 then
+				return p, nil
+			end
+		end
+	end
+	local lowest
+	for _, p in ipairs(buyable) do
+		if not lowest or p.level < lowest.level then
+			lowest = p
+		end
+	end
+	return lowest, nil
+end
 
 function EV.upgradeTick()
 	if not EV.autoUpgradeOn then
@@ -8486,24 +9077,19 @@ function EV.upgradeTick()
 		EV.upgradeStatus = "paused - rainbow is running"
 		return
 	end
-	local pads = EV.padList()
-	if #pads == 0 then
-		EV.upgradeStatus = "no Level pads (MysteryStoreLevelPads missing)"
-		return
-	end
-	EV.padFired = EV.padFired or {}
-	EV.padCostCache = EV.padCostCache or {}
 
-	-- The coin wallet is NOT replicated to the client (proven by the COIN HUNT
-	-- dump: no coin ValueBase anywhere). So the balance can never gate the
-	-- upgrade. What IS replicated is the store level attribute:
-	--     attr MysteryStoreUpgradeLevel = 31
-	-- That is the authoritative "how far am I" value, and it is also the only
-	-- reliable success signal: if it goes up, the purchase went through.
+	-- Confirmation: the store level attribute going up means the last purchase
+	-- landed. Mark that pad as bought and clear every cached price.
 	local lvl = EV.storeLevel()
 	local prev = EV.lastStoreLevel
 	EV.lastStoreLevel = lvl
 	if lvl and prev and lvl > prev then
+		local st = EV.padState[EV.lastFiredLevel or -1]
+		if st then
+			st.ok = true
+			st.stuck = false
+			st.tries = 0
+		end
 		EV.upgradeStatus = string.format("store level %d -> %d (upgrade confirmed)", prev, lvl)
 		EV.padCostCache = {}
 		EV.padNoPrice = {}
@@ -8512,110 +9098,107 @@ function EV.upgradeTick()
 		return
 	end
 
-	-- Which pad is the NEXT one? If the attribute is readable, the next pad is
-	-- exactly level+1. Otherwise fall back to the cheapest pad that still shows
-	-- a price.
-	local target
-	if lvl then
-		for _, p in ipairs(pads) do
-			if p.level == lvl + 1 then target = p end
-		end
-		if not target then
-			local maxPad = 0
-			for _, p in ipairs(pads) do
-				if p.level > maxPad then maxPad = p.level end
-			end
-			EV.upgradeStatus = string.format(
-				"store level %d - no pad above it (pads go to %d)", lvl, maxPad)
-			return
-		end
-	else
-		local cheapest, cheapestCost
-		for _, p in ipairs(pads) do
-			local cost = EV.padCost(p.inst)
-			if cost and (not cheapestCost or cost < cheapestCost) then
-				cheapest, cheapestCost = p, cost
-			end
-		end
-		target = cheapest
-		if not target then
-			EV.upgradeStatus = "no readable pad price and no store level attribute"
-			return
-		end
-	end
-
-	-- Blind-fire with a cooldown. We cannot read the balance, so the only sane
-	-- behaviour is: stand on the pad, fire the prompt, wait, check the level
-	-- attribute. If it did not move, wait longer before trying again.
-	local gap = EV.upgradeGap or 6
-	if now - (EV.padFired[target.level] or 0) < gap then
-		EV.upgradeStatus = string.format("Level%d fired, waiting for server", target.level)
+	local target, why = EV.nextPad()
+	if not target then
+		EV.upgradeStatus = tostring(why)
 		return
 	end
-	EV.padFired[target.level] = now
+
+	local st = EV.padState[target.level] or { tries = 0, gap = 6 }
+	EV.padState[target.level] = st
+	local gap = st.gap or 6
+	local waited = now - (st.lastT or 0)
+	if waited < gap then
+		EV.upgradeStatus = string.format(
+			"Level%d queued - try %d in %ds (store level %s)",
+			target.level, math.ceil(gap - waited), st.tries or 0, tostring(lvl or "?"))
+		return
+	end
+
+	st.lastT = now
+	st.tries = (st.tries or 0) + 1
 	EV.lastFiredLevel = target.level
 	EV.upgradeTries = (EV.upgradeTries or 0) + 1
-	EV.upgradeStatus = string.format("trying Level%d (store level %s)",
-		target.level, lvl and tostring(lvl) or "?")
+	EV.upgradeStatus = string.format("trying Level%d (try %d, store level %s)",
+		target.level, st.tries, tostring(lvl or "?"))
+
 	EV.probing = true
 	EV.standOn(target.inst, 0.5)
-	task.wait(0.2)
-	local fired = 0
-	for _, d in ipairs(target.inst:GetDescendants()) do
-		if d:IsA("ProximityPrompt") then
-			if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
-		elseif d:IsA("ClickDetector") then
-			if pcall(function() fireclickdetector(d) end) then fired = fired + 1 end
-		end
-	end
+	task.wait(0.25)
+	local fired = EV.firePad(target.inst)
 	EV.probing = false
-	if fired > 0 then
-		EV.upgradeStatus = string.format("Level%d prompt fired x%d - checking level...",
-			target.level, fired)
+
+	-- Wait a moment, then look at the pad again. PS99 disables the prompt the
+	-- instant the purchase succeeds, so this is a real success signal even
+	-- when the store level attribute lags behind.
+	task.wait(0.5)
+	local enAfter = EV.padBuyable(target.inst)
+	if enAfter == 0 then
+		st.ok = true
+		st.tries = 0
+		EV.upgradeStatus = string.format("Level%d bought (prompt closed)", target.level)
+		EV.padCostCache = {}
+		EV.padNoPrice = {}
+		EV.probeOnce = {}
+		return
+	end
+
+	if fired == 0 then
+		-- No prompt fired at all: this pad is not clickable from the client.
+		st.stuck = true
+		EV.upgradeStatus = string.format(
+			"Level%d has no usable prompt - skipped (step on it by hand once)", target.level)
+		return
+	end
+
+	-- Failed attempt: exponential backoff, then give up on this pad.
+	st.gap = math.min((st.gap or 6) * 2, 48)
+	if st.tries >= 6 then
+		st.stuck = true
+		EV.upgradeStatus = string.format(
+			"Level%d did not open after %d tries - skipped, moving to the next pad",
+			target.level, st.tries)
 	else
 		EV.upgradeStatus = string.format(
-			"Level%d has no prompt - step on it once by hand", target.level)
+			"Level%d fired x%d - not enough coins yet, retry in %ds",
+			target.level, fired, st.gap)
 	end
 	pcall(EV.scan, true)
 end
 
--- Manual override: buy the cheapest priced pad even if the coin balance could
--- not be read. Useful when the wallet is hidden from the client.
+-- Manual override: buy the next buyable pad right now, ignoring the backoff.
 function EV.forceUpgrade()
 	local pads = EV.padList()
-	local best, bestCost
-	-- Prefer the pad that matches store level + 1; that is the real next one.
-	local lvl = EV.storeLevel()
-	if lvl then
-		for _, p in ipairs(pads) do
-			if p.level == lvl + 1 then best = p end
-		end
-	end
-	if not best then
-		for _, p in ipairs(pads) do
-			local c = EV.padCost(p.inst)
-			if c and (not bestCost or c < bestCost) then best, bestCost = p, c end
-		end
-	end
-	if not best then
-		EV.upgradeStatus = "no pad with a readable price - press EVENT DUMP"
+	if #pads == 0 then
+		EV.upgradeStatus = "no Level pads found"
 		return false
 	end
-	EV.probing = true
-	EV.standOn(best.inst, 0.5)
-	task.wait(0.25)
-	local fired = 0
-	for _, d in ipairs(best.inst:GetDescendants()) do
-		if d:IsA("ProximityPrompt") then
-			if pcall(function() fireproximityprompt(d) end) then fired = fired + 1 end
-		elseif d:IsA("ClickDetector") then
-			if pcall(function() fireclickdetector(d) end) then fired = fired + 1 end
+	-- Clear the backoff so the manual press is immediate.
+	for _, p in ipairs(pads) do
+		local st = EV.padState[p.level]
+		if st then
+			st.lastT = 0
+			st.stuck = false
+			st.tries = 0
+			st.gap = 6
 		end
 	end
+	local best, why = EV.nextPad()
+	if not best then
+		EV.upgradeStatus = tostring(why)
+		return false
+	end
+	local cost = EV.padCost(best.inst)
+	EV.probing = true
+	EV.standOn(best.inst, 0.5)
+	task.wait(0.3)
+	local fired = EV.firePad(best.inst)
 	EV.probing = false
-	EV.upgradeStatus = string.format("manual: Level%d (%s) fired x%d",
-		best.level, bestCost and abbr(bestCost) or "store level " .. tostring(lvl),
-		fired)
+	task.wait(0.5)
+	local enAfter = EV.padBuyable(best.inst)
+	EV.upgradeStatus = string.format("manual: Level%d (%s) fired x%d%s",
+		best.level, cost and abbr(cost) or "price hidden", fired,
+		enAfter == 0 and " - BOUGHT" or "")
 	EV.lastStoreLevel = EV.storeLevel()
 	return fired > 0
 end
@@ -8843,12 +9426,29 @@ function EV.liveChestCount()
 	return n
 end
 
+-- Rainbow cycle is fixed: rises every 2h, stays 45m. When we actually see it
+-- open or close we store the time, so the tab can show a real countdown
+-- instead of "waiting" forever.
+function EV.rainbowEta()
+	if EV.rainbowOn then
+		return "UP NOW"
+	end
+	if EV.rainbowClosedAt then
+		local left = (EV.rainbowClosedAt + 75 * 60) - os.time()
+		if left > 0 then
+			return string.format("next in ~%dm", math.ceil(left / 60))
+		end
+		return "due now - scanning"
+	end
+	return "unknown (2h cycle / 45m open)"
+end
+
 function EV.watch()
 	if not EV.autoOn then
 		return
 	end
 	local now = os.clock()
-	if now - (EV.lastWatch or 0) < 3 then
+	if now - (EV.lastWatch or 0) < 2 then
 		return
 	end
 	EV.lastWatch = now
@@ -8860,9 +9460,12 @@ function EV.watch()
 	local n = EV.liveChestCount()
 	if n > 0 and not EV.rainbowOn then
 		EV.returnZone = UI.FarmX.savedZone
+		EV.rainbowOpenedAt = os.time()
+		EV.rainbowClosedAt = nil
 		EV.startRainbow()
 		EV.watchStatus = string.format("rainbow opened -> started (%d chests)", n)
 	elseif n == 0 and EV.rainbowOn then
+		EV.rainbowClosedAt = os.time()
 		EV.stopRainbow()
 		-- Hand the character back to the zone that was saved before the event.
 		if UI.FarmX.savedZonePos then
@@ -8870,7 +9473,7 @@ function EV.watch()
 		end
 		EV.watchStatus = "rainbow closed -> stopped, back to " .. tostring(UI.FarmX.savedZone or "farm")
 	elseif n > 0 then
-		EV.watchStatus = string.format("running (%d chests left)", n)
+		EV.watchStatus = string.format("running (%d chests left) | %s", n, EV.rainbowEta())
 	else
 		-- Rainbow is down. If EVENT MODE is on, keep farming the event area
 		-- instead of idling for two hours.
@@ -8878,12 +9481,15 @@ function EV.watch()
 			EV.safe("eventFarm", EV.startEventFarm)
 			EV.watchStatus = "rainbow down - " .. tostring(EV.eventFarmStatus)
 		else
-			EV.watchStatus = "waiting for rainbow (EVENT MODE is off)"
+			EV.watchStatus = "waiting for rainbow (" .. EV.rainbowEta() .. ") - EVENT MODE is off"
 		end
 	end
 	-- Free anniversary gift: claim it whenever a pad is present, at most once a
-	-- minute, and never while the rainbow owns the character.
-	if EV.autoGift and not EV.rainbowOn and now - (EV.lastGift or 0) > 60 then
+	-- minute. It is allowed while the rainbow runs too, but only after the
+	-- chests are cleared, so it never interrupts a chest run.
+	local chestsLeft = EV.liveChestCount()
+	if EV.autoGift and (not EV.rainbowOn or chestsLeft == 0)
+		and now - (EV.lastGift or 0) > 60 then
 		local d = EV.data
 		if d and d.gift and #d.gift > 0 then
 			EV.lastGift = now
@@ -8937,6 +9543,21 @@ function EV.selfTest()
 	t("bestEventZone", function() EV.bestEventZone() end)
 	t("eventFarmTick", function() EV.eventFarmTick() end)
 	t("upgradeTick", function() EV.upgradeTick() end)
+	t("padReport", function() EV.padReport() end)
+	t("nextPad", function() EV.nextPad() end)
+	t("padBuyable", function()
+		local pl = EV.padList()
+		if pl[1] then EV.padBuyable(pl[1].inst) end
+	end)
+	t("firePad", function()
+		local pl = EV.padList()
+		if pl[1] then EV.firePad(pl[1].inst) end
+	end)
+	t("rainbowEta", function() EV.rainbowEta() end)
+	t("scanExtra", function() Rank.scanExtra() end)
+	t("leagueLabel", function() Rank.leagueLabel() end)
+	t("leagueTopLabel", function() Rank.leagueTopLabel() end)
+	t("sellerLabel", function() Rank.sellerLabel() end)
 	t("watch", function() EV.watch() end)
 	t("refresh", function() EV.refresh() end)
 	t("dump", function() EV.dump() end)
@@ -9415,7 +10036,7 @@ function EV.dump()
 		end
 		return (#t > 0) and table.concat(t, ", ") or "none"
 	end
-	add("=== HN EVENT DUMP v14.19 - UPDATE 105 GUMBALL RUSH ===")
+	add("=== HN EVENT DUMP v14.20 - UPDATE 105 GUMBALL RUSH ===")
 	add(os.date("%Y-%m-%d %H:%M:%S"))
 	add("")
 	add("--- SELF CHECK ---")
@@ -9456,8 +10077,10 @@ function EV.dump()
 	if #pads > 0 then
 		for _, p2 in ipairs(pads) do
 			local cost, src = EV.padCost(p2.inst)
-			add(string.format("  Level%d  cost=%s  src=%s", p2.level,
-				cost and abbr(cost) or "?", tostring(src)))
+			local en, total = EV.padBuyable(p2.inst)
+			add(string.format("  Level%d  cost=%s  src=%s  prompts=%d/%d%s", p2.level,
+				cost and abbr(cost) or "?", tostring(src), en, total,
+				(en == 0 and total > 0) and "  [BOUGHT]" or ""))
 		end
 	else
 		add("  MysteryStoreLevelPads NOT FOUND")
@@ -9490,6 +10113,14 @@ function EV.dump()
 	add("pin=" .. tostring(EV.pinTarget and EV.pinTarget.Name))
 	add("farm=" .. tostring(UI.FarmX.on) .. " zone=" .. tostring(UI.FarmX.savedZone))
 	add("autoUpgrade=" .. tostring(EV.autoUpgradeOn) .. " (" .. tostring(EV.upgradeStatus) .. ")")
+	add("pads: " .. EV.padReport())
+	add("rainbow eta: " .. EV.rainbowEta())
+	add("league: " .. Rank.leagueLabel() .. "  top=" .. Rank.leagueTopLabel()
+		.. "  boards=" .. tostring(Rank.extraBoards or 0) .. "  (" .. tostring(Rank.extraNote) .. ")")
+	add("top seller: " .. Rank.sellerLabel()
+		.. (Rank.sellerScore and ("  sales=" .. abbr(Rank.sellerScore)) or ""))
+	add("anti-afk: " .. (afkActive and "ON" or "OFF") .. "  pulses=" .. tostring(afkPulseCount)
+		.. "  screen=" .. tostring(screenOn))
 	add("hardLock=" .. tostring(EV.hardLockOn) .. " (" .. tostring(EV.lockStatus) .. ")")
 	add("useSavedZone=" .. tostring(UI.FarmX.useSavedZone)
 		.. " zoneLock=" .. tostring(UI.FarmX.zoneLock)
@@ -9556,6 +10187,7 @@ function UI.Event.build()
 	end)
 	UI.evWatchRow = addInfoRow(cHead, "Auto Watch")
 	UI.evRainbowRow = addInfoRow(cHead, "Giant Rainbow")
+	UI.evEtaRow = addInfoRow(cHead, "Rainbow ETA")
 	UI.evChestRow = addInfoRow(cHead, "Chests Left")
 	UI.evStatusRow = addInfoRow(cHead, "Event Status")
 	UI.evErrRow = addInfoRow(cHead, "Errors")
@@ -9611,13 +10243,19 @@ function UI.Event.build()
 	addStepper(cZn, "Store Zone Number (AreaID suffix)", 7, 1, function(v)
 		EV.zoneLevel = v
 	end)
-	-- AUTO UPGRADE: walks onto the next Level pad only when the diamonds for it
-	-- are actually in the account. Cost is read from the pad, never guessed.
-	UI.evUpSwitch = addSwitch(cZn, "Auto Upgrade Zone (spend COINS)", false, function(v)
+	-- AUTO UPGRADE v14.20: a pad counts as "next" while its own prompt is
+	-- still Enabled. The store-level attribute (31 in your dump) is NOT used
+	-- to pick the pad any more, because the pads only go Level2..Level8.
+	UI.evUpSwitch = addSwitch(cZn, "Auto Upgrade Store (prompt-gated, retry backoff)", false, function(v)
 		EV.autoUpgradeOn = v
-		EV.upgradeStatus = v and "waiting for scan" or "off"
+		EV.upgradeStatus = v and "scanning pads..." or "off"
+		if v then
+			EV.padState = {}
+			EV.lastStoreLevel = EV.storeLevel()
+		end
 	end)
 	UI.evUpStatus = addInfoRow(cZn, "Upgrade Status")
+	UI.evPadRow = addInfoRow(cZn, "Pads (enabled/total)")
 	UI.evCoinRow = addInfoRow(cZn, "My Coins")
 	UI.evStoreLvl = addInfoRow(cZn, "Store Level (attr)")
 	local btnForce = addButton(cZn, "Try Upgrade Now (manual)", C.gold, C.dark)
@@ -9804,7 +10442,9 @@ function EV.refresh()
 		end
 	end
 	set(UI.evZoneCount, cnt)
-	set(UI.evWatchRow, (EV.autoOn and "" or "off - ") .. tostring(EV.watchStatus))
+	set(UI.evWatchRow, (EV.autoOn and "" or "off - ") .. tostring(EV.watchStatus)
+		.. "  |  rainbow " .. EV.rainbowEta())
+	set(UI.evEtaRow, EV.rainbowEta())
 	set(UI.evErrRow, tostring(EV.errCount or 0))
 	set(UI.evLastErrRow, tostring(EV.lastErr or "none"))
 	if EV.selfTestReport then
@@ -9814,6 +10454,7 @@ function EV.refresh()
 		set(UI.evTestRow, "not run yet - press RUN SELF TEST")
 	end
 	set(UI.evUpStatus, (EV.autoUpgradeOn and "" or "off - ") .. tostring(EV.upgradeStatus))
+	set(UI.evPadRow, EV.padReport())
 	local cv = EV.coinValue()
 	if cv > 0 then
 		set(UI.evCoinRow, string.format("%s  (%s)", abbr(cv), tostring(EV.coinName)))
@@ -12191,6 +12832,11 @@ local function tickSecond()
 	if now - Rank.lastScan >= scanInterval and (Rank.lastScan > 0 or up >= 3) then
 		scanRanks()
 	end
+	-- League + Top Seller boards (Update 105). They are global boards, not
+	-- event-area boards, so they get their own slower scan (every 20s).
+	if now - (Rank.extraAt or 0) >= 20 and (Rank.extraAt > 0 or up >= 5) then
+		Rank.scanExtra()
+	end
 
 	if UI.Farm.lastZone ~= zoneName then
 		UI.Farm.lastZone = zoneName
@@ -12531,12 +13177,15 @@ function cleanup()
 	pendingQueue = {}
 
 	ScreenMode = nil
+	screenOn = false
+	UI.screenAfkThread = false
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
 
 	pcall(setAntiAfk, false)
 	env.HN_AntiAFK = nil
+	env.HN_Rank = nil
 	if UI.FarmX then
 		UI.FarmX.running = false
 		pcall(UI.FarmX.stop)
@@ -12692,7 +13341,7 @@ local function showWelcome()
 		Size = UDim2.new(1, -24, 0, 18),
 		Position = UDim2.fromOffset(12, 162),
 		BackgroundTransparency = 1,
-		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.19",
+		Text = tostring(player.DisplayName) .. "  -  Pet Simulator 99  -  v14.20",
 		TextColor3 = C.muted,
 		Font = FONT_MED,
 		TextSize = 11,
